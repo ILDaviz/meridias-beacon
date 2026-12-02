@@ -14,6 +14,9 @@ scalar DateTimeTz
 "A UTC datetime string in ISO 8601 format `Y-m-dTH:i:s.vZ`, e.g. `2020-04-20T13:53:12.000Z`."
 scalar DateTimeUtc
 
+"Can be used as an argument to upload files using https://github.com/jaydenseric/graphql-multipart-request-spec."
+scalar Upload
+
 "Directions for ordering a list of records."
 enum SortOrder {
     "Sort records in ascending order."
@@ -85,3 +88,121 @@ directive @mock(
     "Mock key used to look up the mocked resolver."
     key: String = "default"
 ) on FIELD_DEFINITION
+
+"Upload a file passed as an `Upload` scalar onto a `laravel::storage` disk and replace the argument with its stored path."
+directive @upload(
+    "Storage disk name (defaults to default disk, or `public` when `public: true`)."
+    disk: String
+    "Directory path prefix within the disk."
+    path: String = ""
+    "Store with public visibility / default to the `public` disk."
+    public: Boolean = false
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Bind a GraphQL scalar type to a registered custom scalar implementation."
+directive @scalar(
+    "The registered scalar class/struct name."
+    class: String!
+) on SCALAR
+
+"Assign an internal Rust/database value to a GraphQL enum value."
+directive @enum(
+    "The underlying internal value represented by this enum member."
+    value: String!
+) on ENUM_VALUE
+
+"Bind a custom `TypeResolver` to a GraphQL interface."
+directive @interface(
+    "The registered type resolver key or function."
+    resolveType: String!
+) on INTERFACE
+
+"Bind a custom `TypeResolver` to a GraphQL union."
+directive @union(
+    "The registered type resolver key or function."
+    resolveType: String!
+) on UNION
+
+"Resolve a field by invoking a method on the parent `GraphQLObject`."
+directive @method(
+    "The exact Rust method name to invoke on the parent object."
+    name: String!
+) on FIELD_DEFINITION
+
+"Dispatch a registered application event after the field resolves."
+directive @event(
+    "The registered event name or key to dispatch."
+    dispatch: String!
+) on FIELD_DEFINITION
+
+"Configure the resolver namespace prefix for a field or object type."
+directive @namespace(
+    "Namespace prefix for field resolvers."
+    field: String
+    "Namespace prefix for models."
+    models: String
+) on FIELD_DEFINITION | OBJECT
+
+"Indicate that resolver lookup should apply configured namespace prefixes."
+directive @namespaced on FIELD_DEFINITION | OBJECT
+
+"Hide a schema element in the listed application environments (e.g. `[\"production\"]`)."
+directive @hide(
+    "Environments in which this schema element should be hidden."
+    env: [String!]!
+) repeatable on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | FIELD_DEFINITION | OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+
+"Show a schema element only in the listed application environments (e.g. `[\"local\", \"testing\"]`)."
+directive @show(
+    "Environments in which this schema element should be visible."
+    env: [String!]!
+) repeatable on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | FIELD_DEFINITION | OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+
+"Trim leading and trailing whitespace from string arguments or input fields."
+directive @trim on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | FIELD_DEFINITION | INPUT_OBJECT
+
+"Sanitize string input values according to a named sanitization mode."
+directive @sanitize(
+    "Sanitization mode (e.g. `\"trim\"`, `\"strip_tags\"`, `\"lowercase\"`, `\"uppercase\"`)."
+    mode: String = "trim"
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | FIELD_DEFINITION | INPUT_OBJECT
+
+"Hash a string argument using `laravel::hash` (bcrypt)."
+directive @hash on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Convert empty string arguments (`\"\"`) to `null`."
+directive @convertEmptyStringsToNull on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | FIELD_DEFINITION | INPUT_OBJECT
+
+"Rename arguments on a field or input object."
+directive @renameArgs(
+    "Optional key-conversion case (`\"snake_case\"`, `\"camelCase\"`, or explicit JSON/key=value map)."
+    case: String
+    "Optional comma-separated `from:to` mapping list."
+    map: String
+) on FIELD_DEFINITION | INPUT_OBJECT
+
+"Drop this argument or input field before passing arguments to the resolver."
+directive @drop on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Drop named arguments on a field or input object before passing arguments to the resolver."
+directive @dropArgs(
+    "Argument names to drop."
+    names: [String!]
+) on FIELD_DEFINITION | INPUT_OBJECT
+
+"Spread the fields of an input object argument directly into its parent argument map."
+directive @spread on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Nest an argument under a sub-object key."
+directive @nest(
+    "Target parent key to nest into (optional; defaults to wrapping under its own key)."
+    into: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Inject a value from `GraphQLContext` into the field arguments."
+directive @inject(
+    "Context path to read (e.g. `\"user.id\"`, `\"user_id\"`, or an attribute name)."
+    context: String!
+    "Target argument name in the resolver argument map (defaults to the last segment of `context`)."
+    name: String
+) repeatable on FIELD_DEFINITION

@@ -1,21 +1,27 @@
 //! Executable GraphQL schema wrapper, `ResolveInfo`, and resolver/middleware/error-handler wiring.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use apollo_compiler::Schema;
 use apollo_compiler::ast::Directive;
+use apollo_compiler::schema::ExtendedType;
 use apollo_compiler::validation::{DiagnosticList, Valid};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
-use crate::directives::contracts::FieldMiddleware;
+use crate::config::{LighthouseConfig, NamespacesConfig};
+use crate::directives::contracts::{FieldMiddleware, TypeResolver};
 use crate::directives::mock::MockResolverService;
+use crate::directives::types::{ClientDirective, DetectDeprecatedUsage, ScalarDirective};
 use crate::error::{LighthouseError, Result};
 use crate::events::LifecycleEventBus;
-use crate::provider::LighthouseRegistry;
+use crate::provider::{EventDispatcherFn, LighthouseRegistry};
+use crate::scalars::{EnumRegistry, GraphQLEnum, GraphQLScalar, LaravelEnumType, ScalarRegistry};
 
 use super::ResolvedValue;
 use super::arguments::ArgumentSet;
@@ -51,6 +57,8 @@ pub struct ResolveInfo {
     pub argument_set: ArgumentSet,
     /// Coerced field arguments (exact SDL argument names, or `@rename`d Rust names).
     pub args: ArgumentMap,
+    /// Client-side directives attached to this executable field selection.
+    pub client_directives: Vec<ClientDirective>,
     /// Shared execution context (`HttpGraphQLContext` or `UserGraphQLContext`).
     pub context: Arc<dyn GraphQLContext>,
 }
@@ -72,6 +80,7 @@ impl ResolveInfo {
             variable_values: JsonMap::new(),
             argument_set: ArgumentSet::new(),
             args,
+            client_directives: Vec::new(),
             context: Arc::new(UserGraphQLContext::new()),
         }
     }
@@ -86,8 +95,17 @@ pub type FieldResolverFn =
 pub struct ExecutableSchema {
     schema: Valid<Schema>,
     resolvers: ResolverProvider,
+    scalars: ScalarRegistry,
+    enums: EnumRegistry,
+    type_resolvers: BTreeMap<String, Arc<dyn TypeResolver>>,
+    event_dispatchers: BTreeMap<String, EventDispatcherFn>,
+    app_env: String,
+    upload_local_root: Option<PathBuf>,
+    namespaces: NamespacesConfig,
+    namespaces_overridden: bool,
     mocks: MockResolverService,
     events: LifecycleEventBus,
+    deprecated_usage: DetectDeprecatedUsage,
     field_middlewares: Vec<Arc<dyn FieldMiddleware>>,
     directive_middlewares: BTreeMap<String, Vec<Arc<dyn FieldMiddleware>>>,
     error_handlers: Vec<Arc<dyn ErrorHandler>>,
@@ -101,7 +119,19 @@ impl fmt::Debug for ExecutableSchema {
         let mut dbg = f.debug_struct("ExecutableSchema");
         dbg.field("types_count", &self.schema.types.len())
             .field("resolvers", &self.resolvers.keys())
+            .field("scalars_count", &self.scalars.len())
+            .field("enums_count", &self.enums.len())
+            .field(
+                "type_resolvers",
+                &self.type_resolvers.keys().collect::<Vec<_>>(),
+            )
+            .field(
+                "event_dispatchers",
+                &self.event_dispatchers.keys().collect::<Vec<_>>(),
+            )
+            .field("app_env", &self.app_env)
             .field("mocks", &self.mocks)
+            .field("deprecated_usage", &self.deprecated_usage)
             .field("field_middlewares_count", &self.field_middlewares.len())
             .field("error_handlers_count", &self.error_handlers.len());
         #[cfg(feature = "database")]
@@ -112,7 +142,8 @@ impl fmt::Debug for ExecutableSchema {
 
 impl ExecutableSchema {
     /// Wraps an already-validated `apollo_compiler::Schema` together with resolvers,
-    /// mocks, events, field middlewares, and ORM models from `registry`.
+    /// scalars, enums, type resolvers, event dispatchers, mocks, events, field middlewares,
+    /// error handlers, and ORM models from `registry`.
     #[must_use]
     pub fn from_valid_schema(schema: Valid<Schema>, registry: &LighthouseRegistry) -> Self {
         let mut directive_middlewares: BTreeMap<String, Vec<Arc<dyn FieldMiddleware>>> =
@@ -128,15 +159,29 @@ impl ExecutableSchema {
             }
         }
 
+        let mut enums = EnumRegistry::from_lighthouse_registry(registry);
+        register_sdl_enums(&schema, &mut enums);
+
+        let introspection_filter = IntrospectionFilter::new().with_app_env(registry.app_env.clone());
+
         Self {
             schema,
             resolvers: ResolverProvider::from_registry(registry),
+            scalars: ScalarRegistry::from_lighthouse_registry(registry),
+            enums,
+            type_resolvers: registry.type_resolvers.clone(),
+            event_dispatchers: registry.event_dispatchers.clone(),
+            app_env: registry.app_env.clone(),
+            upload_local_root: registry.upload_local_root.clone(),
+            namespaces: NamespacesConfig::default(),
+            namespaces_overridden: false,
             mocks: registry.mocks.clone(),
             events: registry.events.clone(),
+            deprecated_usage: DetectDeprecatedUsage::new(),
             field_middlewares: registry.field_middlewares.clone(),
             directive_middlewares,
             error_handlers: registry.error_handlers.clone(),
-            introspection_filter: IntrospectionFilter::new(),
+            introspection_filter,
             #[cfg(feature = "database")]
             models: ModelRegistry::from_lighthouse_registry(registry),
         }
@@ -150,18 +195,30 @@ impl ExecutableSchema {
     }
 
     /// Parses and validates an SDL string without a [`LighthouseRegistry`]
-    /// (useful for unit tests; auto-discovers ORM models via `inventory` when `database` is enabled).
+    /// (useful for unit tests; auto-discovers ORM models, scalars, and enums via `inventory`).
     pub fn parse(sdl: &str) -> Result<Self> {
         let schema = parse_and_validate_sdl(sdl)?;
+        let mut enums = EnumRegistry::from_inventory();
+        register_sdl_enums(&schema, &mut enums);
+
         Ok(Self {
             schema,
             resolvers: ResolverProvider::new(),
+            scalars: ScalarRegistry::from_inventory(),
+            enums,
+            type_resolvers: BTreeMap::new(),
+            event_dispatchers: BTreeMap::new(),
+            app_env: "local".to_owned(),
+            upload_local_root: None,
+            namespaces: NamespacesConfig::default(),
+            namespaces_overridden: false,
             mocks: MockResolverService::new(),
             events: LifecycleEventBus::new(),
+            deprecated_usage: DetectDeprecatedUsage::new(),
             field_middlewares: Vec::new(),
             directive_middlewares: BTreeMap::new(),
             error_handlers: Vec::new(),
-            introspection_filter: IntrospectionFilter::new(),
+            introspection_filter: IntrospectionFilter::new().with_app_env("local"),
             #[cfg(feature = "database")]
             models: ModelRegistry::from_inventory(),
         })
@@ -180,6 +237,142 @@ impl ExecutableSchema {
     #[must_use]
     pub fn resolvers(&self) -> &ResolverProvider {
         &self.resolvers
+    }
+
+    /// Registers a [`GraphQLScalar`] under its own name.
+    pub fn register_scalar(&mut self, scalar: Arc<dyn GraphQLScalar>) {
+        self.scalars.register(scalar);
+    }
+
+    /// Registers a [`GraphQLScalar`] under an explicit SDL or `@scalar(class: ...)` name.
+    pub fn register_scalar_under(&mut self, name: impl Into<String>, scalar: Arc<dyn GraphQLScalar>) {
+        self.scalars.register_under(name, scalar);
+    }
+
+    /// Returns the [`ScalarRegistry`].
+    #[must_use]
+    pub fn scalars(&self) -> &ScalarRegistry {
+        &self.scalars
+    }
+
+    /// Returns a mutable reference to the [`ScalarRegistry`].
+    pub fn scalars_mut(&mut self) -> &mut ScalarRegistry {
+        &mut self.scalars
+    }
+
+    /// Resolves the [`GraphQLScalar`] implementation for an SDL scalar type name,
+    /// honoring `@scalar(class: ...)` if present on the scalar definition.
+    #[must_use]
+    pub fn scalar_for(&self, sdl_scalar_name: &str) -> Option<&Arc<dyn GraphQLScalar>> {
+        if let Some(ExtendedType::Scalar(scalar_def)) = self.schema.types.get(sdl_scalar_name)
+            && let Some(dir) = scalar_def.directives.get("scalar")
+            && let Some(scalar_dir) = ScalarDirective::from_directive(&dir.node)
+            && let Some(impl_ref) = self.scalars.get(&scalar_dir.class)
+        {
+            return Some(impl_ref);
+        }
+        self.scalars.get(sdl_scalar_name)
+    }
+
+    /// Registers a [`GraphQLEnum`] mapping.
+    pub fn register_enum(&mut self, enum_type: Arc<dyn GraphQLEnum>) {
+        self.enums.register(enum_type);
+    }
+
+    /// Returns the [`EnumRegistry`].
+    #[must_use]
+    pub fn enums(&self) -> &EnumRegistry {
+        &self.enums
+    }
+
+    /// Returns a mutable reference to the [`EnumRegistry`].
+    pub fn enums_mut(&mut self) -> &mut EnumRegistry {
+        &mut self.enums
+    }
+
+    /// Registers a custom [`TypeResolver`] under `name` (for `@interface` / `@union`).
+    pub fn register_type_resolver(
+        &mut self,
+        name: impl Into<String>,
+        resolver: Arc<dyn TypeResolver>,
+    ) {
+        self.type_resolvers.insert(name.into(), resolver);
+    }
+
+    /// Returns the registered custom [`TypeResolver`]s.
+    #[must_use]
+    pub fn type_resolvers(&self) -> &BTreeMap<String, Arc<dyn TypeResolver>> {
+        &self.type_resolvers
+    }
+
+    /// Registers an async `@event(dispatch: "...")` callback under `name`.
+    pub fn register_event_dispatcher<F, Fut>(
+        &mut self,
+        name: impl Into<String>,
+        dispatcher: F,
+    ) where
+        F: Fn(ResolvedValue, JsonValue) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.event_dispatchers.insert(
+            name.into(),
+            Arc::new(move |val, args| Box::pin(dispatcher(val, args))),
+        );
+    }
+
+    /// Returns all registered `@event` dispatchers.
+    #[must_use]
+    pub fn event_dispatchers(&self) -> &BTreeMap<String, EventDispatcherFn> {
+        &self.event_dispatchers
+    }
+
+    /// Sets the active application environment name for `@hide` / `@show` visibility checks.
+    pub fn set_app_env(&mut self, app_env: impl Into<String>) {
+        let env = app_env.into();
+        self.app_env = env.clone();
+        self.introspection_filter.app_env = Some(env);
+    }
+
+    /// Returns the active application environment name.
+    #[must_use]
+    pub fn app_env(&self) -> &str {
+        &self.app_env
+    }
+
+    /// Configures a local filesystem root override for `@upload` (useful in standalone tests).
+    pub fn set_upload_local_root(&mut self, root: impl Into<PathBuf>) {
+        self.upload_local_root = Some(root.into());
+    }
+
+    /// Returns the configured local filesystem root override for `@upload`, if any.
+    #[must_use]
+    pub fn upload_local_root(&self) -> Option<&PathBuf> {
+        self.upload_local_root.as_ref()
+    }
+
+    /// Overrides the [`NamespacesConfig`] used by `@namespaced`.
+    pub fn set_namespaces(&mut self, namespaces: NamespacesConfig) {
+        self.namespaces = namespaces;
+        self.namespaces_overridden = true;
+    }
+
+    /// Returns the effective [`NamespacesConfig`] (falling back to the active Laravel app's
+    /// `LighthouseConfig::namespaces` when not explicitly overridden).
+    #[must_use]
+    pub fn effective_namespaces(&self) -> Cow<'_, NamespacesConfig> {
+        if !self.namespaces_overridden
+            && laravel::context::Context::current().is_some()
+            && let Some(cfg) = laravel::config().get::<LighthouseConfig>()
+        {
+            return Cow::Owned(cfg.namespaces.clone());
+        }
+        Cow::Borrowed(&self.namespaces)
+    }
+
+    /// Returns the [`DetectDeprecatedUsage`] collector recording `@deprecated` usages.
+    #[must_use]
+    pub fn deprecated_usage(&self) -> &DetectDeprecatedUsage {
+        &self.deprecated_usage
     }
 
     /// Appends a global [`FieldMiddleware`] to the execution pipeline.
@@ -309,6 +502,20 @@ impl ExecutableSchema {
     #[cfg(feature = "database")]
     pub fn models_mut(&mut self) -> &mut ModelRegistry {
         &mut self.models
+    }
+}
+
+fn register_sdl_enums(schema: &Schema, enums: &mut EnumRegistry) {
+    for (name, ty) in &schema.types {
+        if let ExtendedType::Enum(enum_def) = ty
+            && enums.get(name.as_str()).is_none()
+            && enum_def
+                .values
+                .values()
+                .any(|val| val.directives.has("enum"))
+        {
+            enums.register(Arc::new(LaravelEnumType::from_schema_enum(enum_def)));
+        }
     }
 }
 

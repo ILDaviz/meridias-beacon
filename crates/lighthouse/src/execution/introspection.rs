@@ -3,13 +3,16 @@
 
 use std::collections::HashSet;
 
+use apollo_compiler::ast;
 use apollo_compiler::executable::Operation;
 use apollo_compiler::introspection::{check_max_depth, partial_execute};
 use apollo_compiler::response::JsonMap as ApolloJsonMap;
-use apollo_compiler::schema::ExtendedType;
+use apollo_compiler::schema::{DirectiveList as SchemaDirectiveList, ExtendedType};
 use apollo_compiler::validation::Valid;
-use apollo_compiler::{ExecutableDocument, Schema};
+use apollo_compiler::{ExecutableDocument, Node, Schema};
 use serde_json::{Map as JsonMap, Value as JsonValue};
+
+use crate::directives::types::{HideDirective, ShowDirective};
 
 use super::error_handler::GraphQLErrorItem;
 
@@ -20,6 +23,8 @@ pub struct IntrospectionFilter {
     pub hidden_types: HashSet<String>,
     /// Exact `"ParentType.fieldName"` coordinates to hide from `__Type.fields`.
     pub hidden_fields: HashSet<String>,
+    /// Active application environment used to evaluate `@hide(env: ...)` and `@show(env: ...)`.
+    pub app_env: Option<String>,
 }
 
 impl IntrospectionFilter {
@@ -27,6 +32,13 @@ impl IntrospectionFilter {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configures the active environment name for `@hide` / `@show` evaluation.
+    #[must_use]
+    pub fn with_app_env(mut self, env: impl Into<String>) -> Self {
+        self.app_env = Some(env.into());
+        self
     }
 
     /// Hides a GraphQL type from introspection.
@@ -40,29 +52,33 @@ impl IntrospectionFilter {
             .insert(format!("{type_name}.{field_name}"));
     }
 
-    /// Returns `true` if any types or fields are configured as hidden (or `@hide` is present).
+    /// Returns `true` if any types or fields are hidden (either explicitly or via `@hide`/`@show`).
     #[must_use]
     pub fn is_active(&self, schema: &Schema) -> bool {
         if !self.hidden_types.is_empty() || !self.hidden_fields.is_empty() {
             return true;
         }
-        has_hide_directives(schema)
+        has_visibility_directives(schema)
     }
 
-    /// Produces a filtered [`Valid<Schema>`] with hidden types and fields removed.
+    /// Produces a filtered [`Valid<Schema>`] with hidden types, fields, input fields,
+    /// and enum values removed.
     #[must_use]
     pub fn filter_schema(&self, schema: &Valid<Schema>) -> Valid<Schema> {
         if !self.is_active(schema) {
             return schema.clone();
         }
 
+        let env = self.app_env.as_deref().unwrap_or("local");
         let mut cloned = schema.as_ref().clone();
+        let mut removed_types: HashSet<String> = self.hidden_types.clone();
 
         cloned.types.retain(|name, ty| {
             if self.hidden_types.contains(name.as_str()) {
                 return false;
             }
-            if ty.directives().has("hide") {
+            if !is_schema_element_visible(ty.directives(), env) {
+                removed_types.insert(name.as_str().to_owned());
                 return false;
             }
             true
@@ -78,8 +94,8 @@ impl IntrospectionFilter {
                         obj.fields.retain(|field_name, field| {
                             let coord = format!("{ty_str}.{field_name}");
                             !self.hidden_fields.contains(&coord)
-                                && !field.directives.has("hide")
-                                && !self.hidden_types.contains(field.ty.inner_named_type().as_str())
+                                && is_ast_element_visible(&field.directives, env)
+                                && !removed_types.contains(field.ty.inner_named_type().as_str())
                         });
                     }
                     ExtendedType::Interface(node) => {
@@ -87,26 +103,27 @@ impl IntrospectionFilter {
                         iface.fields.retain(|field_name, field| {
                             let coord = format!("{ty_str}.{field_name}");
                             !self.hidden_fields.contains(&coord)
-                                && !field.directives.has("hide")
-                                && !self.hidden_types.contains(field.ty.inner_named_type().as_str())
+                                && is_ast_element_visible(&field.directives, env)
+                                && !removed_types.contains(field.ty.inner_named_type().as_str())
                         });
                     }
                     ExtendedType::Enum(node) => {
                         let enum_ty = node.make_mut();
                         enum_ty
                             .values
-                            .retain(|_, val| !val.directives.has("hide"));
+                            .retain(|_, val| is_ast_element_visible(&val.directives, env));
                     }
                     ExtendedType::InputObject(node) => {
                         let input = node.make_mut();
-                        input
-                            .fields
-                            .retain(|_, field| !field.directives.has("hide"));
+                        input.fields.retain(|_, field| {
+                            is_ast_element_visible(&field.directives, env)
+                                && !removed_types.contains(field.ty.inner_named_type().as_str())
+                        });
                     }
                     ExtendedType::Union(node) => {
                         let u = node.make_mut();
                         u.members
-                            .retain(|member| !self.hidden_types.contains(member.name.as_str()));
+                            .retain(|member| !removed_types.contains(member.name.as_str()));
                     }
                     ExtendedType::Scalar(_) => {}
                 }
@@ -117,29 +134,85 @@ impl IntrospectionFilter {
     }
 }
 
-fn has_hide_directives(schema: &Schema) -> bool {
+/// Evaluates `@hide` / `@show` visibility on a slice of AST directives in `app_env`.
+///
+/// A `@hide` directive with an empty `env` list hides unconditionally (backwards-compatible
+/// with schemas declaring `directive @hide on ...` without arguments).
+#[must_use]
+pub fn is_ast_element_visible(directives: &[Node<ast::Directive>], app_env: &str) -> bool {
+    eval_visibility(directives.iter().map(|d| &**d), app_env)
+}
+
+/// Evaluates `@hide` / `@show` visibility on a schema `DirectiveList` in `app_env`.
+#[must_use]
+pub fn is_schema_element_visible(directives: &SchemaDirectiveList, app_env: &str) -> bool {
+    eval_visibility(directives.iter().map(|d| &*d.node), app_env)
+}
+
+fn eval_visibility<'a>(directives: impl Iterator<Item = &'a ast::Directive>, app_env: &str) -> bool {
+    let mut has_show = false;
+    let mut show_matched = false;
+
+    for dir in directives {
+        match dir.name.as_str() {
+            "hide" => {
+                let hide = HideDirective::from_directive(dir);
+                if hide.env.is_empty() || hide.hides_in(app_env) {
+                    return false;
+                }
+            }
+            "show" => {
+                has_show = true;
+                if ShowDirective::from_directive(dir).shows_in(app_env) {
+                    show_matched = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    !has_show || show_matched
+}
+
+fn has_visibility_directives(schema: &Schema) -> bool {
     for ty in schema.types.values() {
-        if ty.directives().has("hide") {
+        if ty.directives().has("hide") || ty.directives().has("show") {
             return true;
         }
         match ty {
             ExtendedType::Object(obj) => {
-                if obj.fields.values().any(|f| f.directives.has("hide")) {
+                if obj
+                    .fields
+                    .values()
+                    .any(|f| f.directives.has("hide") || f.directives.has("show"))
+                {
                     return true;
                 }
             }
             ExtendedType::Interface(iface) => {
-                if iface.fields.values().any(|f| f.directives.has("hide")) {
+                if iface
+                    .fields
+                    .values()
+                    .any(|f| f.directives.has("hide") || f.directives.has("show"))
+                {
                     return true;
                 }
             }
             ExtendedType::Enum(enum_ty) => {
-                if enum_ty.values.values().any(|v| v.directives.has("hide")) {
+                if enum_ty
+                    .values
+                    .values()
+                    .any(|v| v.directives.has("hide") || v.directives.has("show"))
+                {
                     return true;
                 }
             }
             ExtendedType::InputObject(input) => {
-                if input.fields.values().any(|f| f.directives.has("hide")) {
+                if input
+                    .fields
+                    .values()
+                    .any(|f| f.directives.has("hide") || f.directives.has("show"))
+                {
                     return true;
                 }
             }

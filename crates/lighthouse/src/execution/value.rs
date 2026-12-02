@@ -32,6 +32,24 @@ pub trait GraphQLObject: Send + Sync + fmt::Debug {
     /// Exposes `self` as `&dyn Any` for typed downcasting in relation loaders,
     /// `@method`, and `@canRoot`.
     fn as_any(&self) -> &dyn Any;
+
+    /// Invokes a named method on this object (powers `@method(name: "...")`).
+    ///
+    /// Returns:
+    /// - `Ok(Some(value))` when the method exists and produced a value.
+    /// - `Ok(None)` when no method with that exact name exists (the default).
+    ///
+    /// The default implementation returns `Ok(None)`, so existing `GraphQLObject`
+    /// implementations keep compiling unchanged.
+    fn call_method(
+        &self,
+        method_name: &str,
+        args: &super::arguments::ArgumentSet,
+        ctx: &dyn super::context::GraphQLContext,
+    ) -> Result<Option<ResolvedValue>> {
+        let _ = (method_name, args, ctx);
+        Ok(None)
+    }
 }
 
 /// Hybrid value flowing between parent and child GraphQL resolvers.

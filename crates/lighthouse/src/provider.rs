@@ -14,10 +14,18 @@ use laravel::foundation::ServiceProvider;
 use serde_json::Value;
 
 use crate::config::LighthouseConfig;
-use crate::directives::{FieldMiddleware, MockResolverService};
+use crate::directives::{FieldMiddleware, MockResolverService, TypeResolver};
 use crate::error::Result;
 use crate::events::LifecycleEventBus;
-use crate::execution::ErrorHandler;
+use crate::execution::{ErrorHandler, ResolvedValue};
+use crate::scalars::{EnumRegistration, GraphQLEnum, GraphQLScalar};
+
+/// Boxed future returned by registered `@event` dispatchers.
+pub type BoxEventFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+
+/// Type-erased `@event` dispatcher callback receiving `(resolved_value, field_args)`.
+pub type EventDispatcherFn =
+    Arc<dyn Fn(ResolvedValue, Value) -> BoxEventFuture<'static> + Send + Sync + 'static>;
 
 /// Boxed future returned by registered GraphQL resolver callbacks.
 pub type BoxResolverFuture<'a> = Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
@@ -236,10 +244,14 @@ impl fmt::Debug for ComponentEntry {
 ///
 /// Registered in Laravel's service container as a shared instance during
 /// [`LighthouseServiceProvider::register`].
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct LighthouseRegistry {
     /// Optional inline schema SDL override (used by tests or `include_schema!`).
     pub inline_schema: Option<String>,
+    /// Application environment name used by `@hide` and `@show` (e.g. `"local"`, `"production"`).
+    pub app_env: String,
+    /// Optional local directory root override for `@upload`.
+    pub upload_local_root: Option<PathBuf>,
     /// Registered models keyed by exact name.
     pub models: BTreeMap<String, ComponentEntry>,
     /// Registered policies keyed by exact name.
@@ -248,6 +260,14 @@ pub struct LighthouseRegistry {
     pub directives: BTreeMap<String, ComponentEntry>,
     /// Registered scalars keyed by exact name.
     pub scalars: BTreeMap<String, ComponentEntry>,
+    /// Explicitly registered scalar instances keyed by SDL or class name.
+    pub scalar_instances: BTreeMap<String, Arc<dyn GraphQLScalar>>,
+    /// Registered GraphQL enum mappings keyed by exact SDL enum name.
+    pub enums: BTreeMap<String, Arc<dyn GraphQLEnum>>,
+    /// Registered custom `@interface` / `@union` type resolvers.
+    pub type_resolvers: BTreeMap<String, Arc<dyn TypeResolver>>,
+    /// Registered `@event` dispatchers keyed by event name.
+    pub event_dispatchers: BTreeMap<String, EventDispatcherFn>,
     /// Registered resolvers keyed by exact name.
     pub resolvers: BTreeMap<String, ResolverCallback>,
     /// Registered validators keyed by exact name.
@@ -264,14 +284,54 @@ pub struct LighthouseRegistry {
     pub error_handlers: Vec<Arc<dyn ErrorHandler>>,
 }
 
+impl Default for LighthouseRegistry {
+    fn default() -> Self {
+        Self {
+            inline_schema: None,
+            app_env: "local".to_owned(),
+            upload_local_root: None,
+            models: BTreeMap::new(),
+            policies: BTreeMap::new(),
+            directives: BTreeMap::new(),
+            scalars: BTreeMap::new(),
+            scalar_instances: BTreeMap::new(),
+            enums: BTreeMap::new(),
+            type_resolvers: BTreeMap::new(),
+            event_dispatchers: BTreeMap::new(),
+            resolvers: BTreeMap::new(),
+            validators: BTreeMap::new(),
+            subscriptions: BTreeMap::new(),
+            mocks: MockResolverService::new(),
+            events: LifecycleEventBus::new(),
+            field_middlewares: Vec::new(),
+            error_handlers: Vec::new(),
+        }
+    }
+}
+
 impl fmt::Debug for LighthouseRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LighthouseRegistry")
             .field("has_inline_schema", &self.inline_schema.is_some())
+            .field("app_env", &self.app_env)
+            .field("upload_local_root", &self.upload_local_root)
             .field("models", &self.models.keys().collect::<Vec<_>>())
             .field("policies", &self.policies.keys().collect::<Vec<_>>())
             .field("directives", &self.directives.keys().collect::<Vec<_>>())
             .field("scalars", &self.scalars.keys().collect::<Vec<_>>())
+            .field(
+                "scalar_instances",
+                &self.scalar_instances.keys().collect::<Vec<_>>(),
+            )
+            .field("enums", &self.enums.keys().collect::<Vec<_>>())
+            .field(
+                "type_resolvers",
+                &self.type_resolvers.keys().collect::<Vec<_>>(),
+            )
+            .field(
+                "event_dispatchers",
+                &self.event_dispatchers.keys().collect::<Vec<_>>(),
+            )
             .field("resolvers", &self.resolvers.keys().collect::<Vec<_>>())
             .field("validators", &self.validators.keys().collect::<Vec<_>>())
             .field("subscriptions", &self.subscriptions.keys().collect::<Vec<_>>())
@@ -292,11 +352,17 @@ pub struct LighthouseServiceProvider {
     schema_path: Option<PathBuf>,
     inline_schema: Option<String>,
     config_override: Option<LighthouseConfig>,
+    app_env_override: Option<String>,
+    upload_local_root: Option<PathBuf>,
     auto_discovery: bool,
     models: Vec<ComponentEntry>,
     policies: Vec<ComponentEntry>,
     directives: Vec<ComponentEntry>,
     scalars: Vec<ComponentEntry>,
+    scalar_instances: BTreeMap<String, Arc<dyn GraphQLScalar>>,
+    enums: BTreeMap<String, Arc<dyn GraphQLEnum>>,
+    type_resolvers: BTreeMap<String, Arc<dyn TypeResolver>>,
+    event_dispatchers: BTreeMap<String, EventDispatcherFn>,
     resolvers: BTreeMap<String, ResolverCallback>,
     mocks: MockResolverService,
     events: LifecycleEventBus,
@@ -334,17 +400,86 @@ impl LighthouseServiceProvider {
             schema_path: None,
             inline_schema: None,
             config_override: None,
+            app_env_override: None,
+            upload_local_root: None,
             auto_discovery: true,
             models: Vec::new(),
             policies: Vec::new(),
             directives: Vec::new(),
             scalars: Vec::new(),
+            scalar_instances: BTreeMap::new(),
+            enums: BTreeMap::new(),
+            type_resolvers: BTreeMap::new(),
+            event_dispatchers: BTreeMap::new(),
             resolvers: BTreeMap::new(),
             mocks: MockResolverService::new(),
             events: LifecycleEventBus::new(),
             field_middlewares: Vec::new(),
             error_handlers: Vec::new(),
         }
+    }
+
+    /// Overrides the application environment name used by `@hide` / `@show`.
+    #[must_use]
+    pub fn app_env(mut self, env: impl Into<String>) -> Self {
+        self.app_env_override = Some(env.into());
+        self
+    }
+
+    /// Configures a local filesystem root override for `@upload` (primarily for tests).
+    #[must_use]
+    pub fn upload_local_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.upload_local_root = Some(root.into());
+        self
+    }
+
+    /// Registers a concrete [`GraphQLScalar`] instance under an SDL/class name.
+    #[must_use]
+    pub fn register_scalar_instance(
+        mut self,
+        name: impl Into<String>,
+        scalar: impl GraphQLScalar + 'static,
+    ) -> Self {
+        self.scalar_instances.insert(name.into(), Arc::new(scalar));
+        self
+    }
+
+    /// Registers a [`GraphQLEnum`] mapping (supports `@enum(value: ...)`).
+    #[must_use]
+    pub fn register_enum(mut self, enum_type: impl GraphQLEnum + 'static) -> Self {
+        self.enums
+            .insert(enum_type.name().to_owned(), Arc::new(enum_type));
+        self
+    }
+
+    /// Registers a custom [`TypeResolver`] under `name` for `@interface` or `@union`.
+    #[must_use]
+    pub fn register_type_resolver(
+        mut self,
+        name: impl Into<String>,
+        resolver: impl TypeResolver + 'static,
+    ) -> Self {
+        self.type_resolvers
+            .insert(name.into(), Arc::new(resolver));
+        self
+    }
+
+    /// Registers an async `@event(dispatch: "...")` dispatcher callback under `name`.
+    #[must_use]
+    pub fn register_event_dispatcher<F, Fut>(
+        mut self,
+        name: impl Into<String>,
+        dispatcher: F,
+    ) -> Self
+    where
+        F: Fn(ResolvedValue, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.event_dispatchers.insert(
+            name.into(),
+            Arc::new(move |val, args| Box::pin(dispatcher(val, args))),
+        );
+        self
     }
 
     /// Attaches a shared [`MockResolverService`] (useful in tests with `@mock`).
@@ -479,6 +614,11 @@ impl LighthouseServiceProvider {
     pub fn build_registry(&self) -> LighthouseRegistry {
         let mut registry = LighthouseRegistry {
             inline_schema: self.inline_schema.clone(),
+            app_env: self
+                .app_env_override
+                .clone()
+                .unwrap_or_else(|| "local".to_owned()),
+            upload_local_root: self.upload_local_root.clone(),
             mocks: self.mocks.clone(),
             events: self.events.clone(),
             field_middlewares: self.field_middlewares.clone(),
@@ -527,6 +667,10 @@ impl LighthouseServiceProvider {
                     },
                 );
             }
+            for entry in inventory::iter::<EnumRegistration> {
+                let instance = (entry.factory)();
+                registry.enums.insert(entry.name.to_owned(), instance);
+            }
             for entry in inventory::iter::<ResolverRegistration> {
                 registry
                     .resolvers
@@ -568,6 +712,24 @@ impl LighthouseServiceProvider {
         for entry in &self.scalars {
             registry.scalars.insert(entry.name.clone(), entry.clone());
         }
+        for (name, scalar) in &self.scalar_instances {
+            registry
+                .scalar_instances
+                .insert(name.clone(), Arc::clone(scalar));
+        }
+        for (name, enum_type) in &self.enums {
+            registry.enums.insert(name.clone(), Arc::clone(enum_type));
+        }
+        for (name, type_resolver) in &self.type_resolvers {
+            registry
+                .type_resolvers
+                .insert(name.clone(), Arc::clone(type_resolver));
+        }
+        for (name, dispatcher) in &self.event_dispatchers {
+            registry
+                .event_dispatchers
+                .insert(name.clone(), Arc::clone(dispatcher));
+        }
         for (name, callback) in &self.resolvers {
             registry.resolvers.insert(name.clone(), Arc::clone(callback));
         }
@@ -590,7 +752,10 @@ impl ServiceProvider for LighthouseServiceProvider {
     }
 
     fn register(&self, app: &mut Registrar) {
-        let registry = self.build_registry();
+        let mut registry = self.build_registry();
+        if self.app_env_override.is_none() {
+            registry.app_env = app.config().app.env.as_str().to_owned();
+        }
         app.instance(registry.mocks.clone());
         app.instance(registry.events.clone());
         crate::http::register_graphql_endpoint(app, &registry);

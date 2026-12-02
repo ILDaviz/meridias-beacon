@@ -1,8 +1,8 @@
 //! Mutable Copy-on-Write wrapper around `apollo_compiler::Schema`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use apollo_compiler::ast::{DirectiveDefinition, FieldDefinition, InputValueDefinition};
+use apollo_compiler::ast::{self, DirectiveDefinition, FieldDefinition, InputValueDefinition};
 use apollo_compiler::schema::{Component, ExtendedType};
 use apollo_compiler::validation::{DiagnosticList, Valid};
 use apollo_compiler::{Node, Schema};
@@ -25,10 +25,59 @@ pub struct DocumentAST {
 
 impl DocumentAST {
     /// Parses `user_sdl` together with [`crate::DEFAULT_SCHEMA`] into a mutable [`DocumentAST`].
+    ///
+    /// Any type or directive explicitly redeclared by `user_sdl` (for example `scalar Upload` or
+    /// `scalar DateTime @scalar(...)`) takes precedence over the built-in entry in
+    /// [`crate::DEFAULT_SCHEMA`].
     pub fn from_sdl(user_sdl: &str) -> Result<Self> {
+        let mut default_doc = ast::Document::parse(crate::DEFAULT_SCHEMA, "default-schema.graphql")
+            .map_err(|with_errs| diagnostics_to_error(&with_errs.errors))?;
+        let user_doc = ast::Document::parse(user_sdl, "schema.graphql")
+            .map_err(|with_errs| diagnostics_to_error(&with_errs.errors))?;
+
+        let mut user_types: HashSet<&str> = HashSet::new();
+        let mut user_directives: HashSet<&str> = HashSet::new();
+        for def in &user_doc.definitions {
+            match def {
+                ast::Definition::ScalarTypeDefinition(d) => {
+                    user_types.insert(d.name.as_str());
+                }
+                ast::Definition::ObjectTypeDefinition(d) => {
+                    user_types.insert(d.name.as_str());
+                }
+                ast::Definition::InterfaceTypeDefinition(d) => {
+                    user_types.insert(d.name.as_str());
+                }
+                ast::Definition::UnionTypeDefinition(d) => {
+                    user_types.insert(d.name.as_str());
+                }
+                ast::Definition::EnumTypeDefinition(d) => {
+                    user_types.insert(d.name.as_str());
+                }
+                ast::Definition::InputObjectTypeDefinition(d) => {
+                    user_types.insert(d.name.as_str());
+                }
+                ast::Definition::DirectiveDefinition(d) => {
+                    user_directives.insert(d.name.as_str());
+                }
+                _ => {}
+            }
+        }
+
+        default_doc.definitions.retain(|def| match def {
+            ast::Definition::ScalarTypeDefinition(d) => !user_types.contains(d.name.as_str()),
+            ast::Definition::ObjectTypeDefinition(d) => !user_types.contains(d.name.as_str()),
+            ast::Definition::InterfaceTypeDefinition(d) => !user_types.contains(d.name.as_str()),
+            ast::Definition::UnionTypeDefinition(d) => !user_types.contains(d.name.as_str()),
+            ast::Definition::EnumTypeDefinition(d) => !user_types.contains(d.name.as_str()),
+            ast::Definition::InputObjectTypeDefinition(d) => !user_types.contains(d.name.as_str()),
+            ast::Definition::DirectiveDefinition(d) => !user_directives.contains(d.name.as_str()),
+            _ => true,
+        });
+
         let schema = Schema::builder()
-            .parse(crate::DEFAULT_SCHEMA, "default-schema.graphql")
-            .parse(user_sdl, "schema.graphql")
+            .add_ast(&default_doc)
+            .add_ast(&user_doc)
             .build()
             .map_err(|with_errs| diagnostics_to_error(&with_errs.errors))?;
 

@@ -266,9 +266,7 @@ async fn fragments_interfaces_unions_aliases_and_include_skip_directives() {
 #[laravel::test]
 async fn full_introspection_supports_schema_type_deprecated_and_hidden_items() {
     let sdl = r#"
-        directive @hide on OBJECT | FIELD_DEFINITION
-
-        type Secret @hide {
+        type Secret @hide(env: ["local"]) {
             token: String!
         }
 
@@ -425,7 +423,6 @@ async fn execute_batch_runs_operations_with_shared_context_and_default_response_
 fn argument_set_factory_and_partitioner_preserve_directives_and_nested_inputs() {
     let sdl = r#"
         directive @rules(apply: [String!]!) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
-        directive @spread on ARGUMENT_DEFINITION
 
         input ProfileInput {
             bio: String @rules(apply: ["max:500"])

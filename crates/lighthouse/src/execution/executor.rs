@@ -1,12 +1,15 @@
 //! Spec-compliant async GraphQL query & mutation executor supporting variables,
-//! fragments, `@include`/`@skip`, introspection, middleware chains, `@mock`, and batched queries.
+//! fragments, `@include`/`@skip`, introspection, middleware chains, `@mock`, batched queries,
+//! custom scalars, enums, argument directives, `@method`, `@event`, `@interface`/`@union`,
+//! `@namespace`/`@namespaced`, `@hide`/`@show`, `@deprecated` tracking, and `ClientDirective`.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use apollo_compiler::ast::{DirectiveList, NamedType, OperationType};
+use apollo_compiler::ast::{DirectiveList, NamedType, OperationType, Type as AstType};
 use apollo_compiler::executable::{Field, Selection, SelectionSet};
 use apollo_compiler::request::coerce_variable_values;
 use apollo_compiler::response::JsonMap as ApolloJsonMap;
@@ -15,20 +18,31 @@ use apollo_compiler::validation::Valid;
 use apollo_compiler::{ExecutableDocument, Schema};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
+use crate::directives::arguments::{ArgPipelineContext, apply_arg_directives};
 use crate::directives::contracts::{FieldMiddleware, FieldValue, NextField};
 use crate::directives::mock::MockDirective;
+use crate::directives::types::{
+    ClientDirectiveLocation, DeprecatedDirective, DeprecatedKind, DeprecatedUsage, EventDirective,
+    InterfaceDirective, MethodDirective, NamespaceDirective, NamespacedDirective, UnionDirective,
+    extract_client_directives,
+};
 use crate::error::{LighthouseError, Result};
 use crate::events::{
     BuildExtensionsResponse, EndExecution, ManipulateResult, StartExecution, dispatch,
     with_event_bus,
 };
+use crate::scalars::UploadedFile;
 
-use super::arguments::{ArgumentSet, ArgumentSetFactory, ast_value_to_json};
+use super::arguments::{Argument, ArgumentSet, ArgumentSetFactory, ArgumentType, ast_value_to_json};
 use super::context::{GraphQLContext, UserGraphQLContext};
 use super::error_handler::{ErrorPool, GraphQLErrorItem, GraphQLLocation};
-use super::introspection::execute_introspection;
+use super::introspection::{
+    execute_introspection, is_ast_element_visible, is_schema_element_visible,
+};
 use super::response::{BatchResponse, ExtensionsResponse, GraphQLResponse, SingleResponse};
-use super::schema::{ArgumentMap, ExecutableSchema, ResolveInfo, directive_string_arg};
+use super::schema::{
+    ArgumentMap, ExecutableSchema, FieldResolverFn, ResolveInfo, directive_string_arg,
+};
 use super::value::{Resolved, ResolvedValue};
 
 #[cfg(feature = "database")]
@@ -308,13 +322,20 @@ fn execute_selection_set<'a>(
     debug: bool,
 ) -> BoxExecFuture<'a, JsonValue> {
     Box::pin(async move {
-        let runtime_type = parent_type_name(parent, &selection_set.ty);
+        let runtime_type = match resolve_runtime_type(schema, &selection_set.ty, parent).await {
+            Ok(ty) => ty,
+            Err(err) => {
+                error_pool.record(&err, path, Vec::new(), schema.error_handlers(), debug);
+                return JsonValue::Null;
+            }
+        };
+
         let mut fields = Vec::new();
         collect_fields(
             schema.schema(),
             doc,
             selection_set,
-            runtime_type,
+            &runtime_type,
             variables,
             &mut fields,
         );
@@ -335,11 +356,26 @@ fn execute_selection_set<'a>(
             }
 
             if field.name == "__typename" {
-                map.insert(response_key, JsonValue::String(runtime_type.to_owned()));
+                map.insert(response_key, JsonValue::String(runtime_type.clone()));
                 continue;
             }
 
             let locations = field_location(doc, field);
+
+            if !is_field_visible(schema, field) {
+                let err = LighthouseError::Execution(format!(
+                    "Field `{}.{}` is hidden in environment `{}`",
+                    selection_set.ty,
+                    field.name,
+                    schema.app_env()
+                ));
+                error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+                map.insert(response_key, JsonValue::Null);
+                continue;
+            }
+
+            record_field_deprecation(schema, selection_set.ty.as_str(), field);
+
             let resolved = match resolve_field_with_middleware(
                 schema,
                 &selection_set.ty,
@@ -393,7 +429,6 @@ fn complete_value<'a>(
     Box::pin(async move {
         match value {
             ResolvedValue::Null => JsonValue::Null,
-            ResolvedValue::Scalar(v) => v.clone(),
             ResolvedValue::List(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for (idx, item) in items.iter().enumerate() {
@@ -415,28 +450,69 @@ fn complete_value<'a>(
                 }
                 JsonValue::Array(out)
             }
-            ResolvedValue::Map(_) | ResolvedValue::Object(_) => {
-                if field.selection_set.selections.is_empty() {
-                    value.into_scalar_json()
-                } else {
-                    let empty_intro = JsonMap::new();
-                    execute_selection_set(
-                        schema,
-                        doc,
-                        &field.selection_set,
-                        value,
-                        variables,
-                        &empty_intro,
-                        context,
-                        path,
-                        error_pool,
-                        debug,
-                    )
-                    .await
-                }
+            ResolvedValue::Map(_) | ResolvedValue::Object(_)
+                if !field.selection_set.selections.is_empty() =>
+            {
+                let empty_intro = JsonMap::new();
+                execute_selection_set(
+                    schema,
+                    doc,
+                    &field.selection_set,
+                    value,
+                    variables,
+                    &empty_intro,
+                    context,
+                    path,
+                    error_pool,
+                    debug,
+                )
+                .await
             }
+            leaf => serialize_leaf_value(schema, field, leaf, path, doc, error_pool, debug),
         }
     })
+}
+
+fn serialize_leaf_value(
+    schema: &ExecutableSchema,
+    field: &Field,
+    value: &ResolvedValue,
+    path: Vec<JsonValue>,
+    doc: &ExecutableDocument,
+    error_pool: &ErrorPool,
+    debug: bool,
+) -> JsonValue {
+    let inner_type_name = field.ty().inner_named_type().as_str();
+    match schema.schema().types.get(inner_type_name) {
+        Some(ExtendedType::Scalar(_)) => {
+            if let Some(scalar_impl) = schema.scalar_for(inner_type_name) {
+                match scalar_impl.serialize(value) {
+                    Ok(json) => return json,
+                    Err(err) => {
+                        error_pool.record(
+                            &err,
+                            path,
+                            field_location(doc, field),
+                            schema.error_handlers(),
+                            debug,
+                        );
+                        return JsonValue::Null;
+                    }
+                }
+            }
+            value.into_scalar_json()
+        }
+        Some(ExtendedType::Enum(_)) => {
+            let json = value.into_scalar_json();
+            if let Some(enum_impl) = schema.enums().get(inner_type_name)
+                && let Some(member) = enum_impl.to_graphql_name(&json)
+            {
+                return JsonValue::String(member.to_owned());
+            }
+            json
+        }
+        _ => value.into_scalar_json(),
+    }
 }
 
 async fn resolve_field_with_middleware(
@@ -448,8 +524,11 @@ async fn resolve_field_with_middleware(
     context: &Arc<dyn GraphQLContext>,
     path: &[JsonValue],
 ) -> Result<ResolvedValue> {
-    let argument_set = build_renamed_argument_set(schema.schema(), field, variables)?;
+    let argument_set =
+        prepare_field_arguments(schema, parent_type.as_str(), field, variables, context.as_ref())
+            .await?;
     let args = argument_set.to_value_map();
+    let client_directives = extract_client_directives(&field.directives, ClientDirectiveLocation::Field);
 
     let mut middlewares: Vec<Arc<dyn FieldMiddleware>> = schema.field_middlewares().to_vec();
     for dir in &field.definition.directives {
@@ -461,60 +540,65 @@ async fn resolve_field_with_middleware(
         );
     }
 
-    if middlewares.is_empty() {
-        return resolve_terminal_field(
+    let resolved = if middlewares.is_empty() {
+        resolve_terminal_field(
             schema,
             parent_type,
             field,
             parent,
             argument_set,
-            args,
+            args.clone(),
             variables,
+            client_directives,
             context,
             path,
         )
         .await
         .resolve()
-        .await;
-    }
+        .await?
+    } else {
+        let mut field_value = FieldValue::new(
+            parent.clone(),
+            parent_type.as_str(),
+            field.name.as_str(),
+            args.clone(),
+        )
+        .with_context(Arc::new(Arc::clone(context)));
 
-    let mut field_value = FieldValue::new(
-        parent.clone(),
-        parent_type.as_str(),
-        field.name.as_str(),
-        args,
-    )
-    .with_context(Arc::new(Arc::clone(context)));
+        if let Some(first_dir) = field.definition.directives.first() {
+            field_value = field_value.with_directive(first_dir.as_ref().clone());
+        }
 
-    if let Some(first_dir) = field.definition.directives.first() {
-        field_value = field_value.with_directive(first_dir.as_ref().clone());
-    }
+        let info_template = ResolveInfo {
+            parent_type: parent_type.to_string(),
+            field_name: field.name.to_string(),
+            return_type: field.ty().to_string(),
+            path: path.to_vec(),
+            selection_fields: field
+                .selection_set
+                .fields()
+                .map(|f| f.name.as_str().to_owned())
+                .collect(),
+            variable_values: variables.clone(),
+            argument_set,
+            args: field_value.args.clone(),
+            client_directives,
+            context: Arc::clone(context),
+        };
 
-    let info_template = ResolveInfo {
-        parent_type: parent_type.to_string(),
-        field_name: field.name.to_string(),
-        return_type: field.ty().to_string(),
-        path: path.to_vec(),
-        selection_fields: field
-            .selection_set
-            .fields()
-            .map(|f| f.name.as_str().to_owned())
-            .collect(),
-        variable_values: variables.clone(),
-        argument_set,
-        args: field_value.args.clone(),
-        context: Arc::clone(context),
+        run_middleware_chain(
+            &middlewares,
+            field_value,
+            schema,
+            parent_type,
+            field,
+            info_template,
+        )
+        .await?
     };
 
-    run_middleware_chain(
-        &middlewares,
-        field_value,
-        schema,
-        parent_type,
-        field,
-        info_template,
-    )
-    .await
+    dispatch_field_events(schema, parent_type.as_str(), field, &resolved, &args).await?;
+    Ok(resolved)
 }
 
 fn run_middleware_chain<'a>(
@@ -541,6 +625,7 @@ fn run_middleware_chain<'a>(
                 info_template.argument_set.clone(),
                 field_value.args,
                 &info_template.variable_values,
+                info_template.client_directives.clone(),
                 &info_template.context,
                 &info_template.path,
             )
@@ -560,6 +645,7 @@ async fn resolve_terminal_field(
     argument_set: ArgumentSet,
     args: ArgumentMap,
     variables: &JsonMap<String, JsonValue>,
+    client_directives: Vec<crate::directives::types::ClientDirective>,
     context: &Arc<dyn GraphQLContext>,
     path: &[JsonValue],
 ) -> Resolved {
@@ -577,6 +663,34 @@ async fn resolve_terminal_field(
         return Resolved::sync(schema.mocks().invoke(&key, fv).await);
     }
 
+    // 2. `@method(name: "...")` invokes a method on the parent `GraphQLObject`
+    if let Some(method_dir) = field.definition.directives.get("method") {
+        let Some(parsed) = MethodDirective::from_directive(method_dir) else {
+            return Resolved::sync(Err(LighthouseError::directive(format!(
+                "@method on `{}.{}` requires a `name` argument",
+                parent_type, field.name
+            ))));
+        };
+        let res = match parent {
+            ResolvedValue::Object(obj) => {
+                match obj.call_method(&parsed.method_name, &argument_set, context.as_ref()) {
+                    Ok(Some(val)) => Ok(val),
+                    Ok(None) => Err(LighthouseError::Execution(format!(
+                        "Method `{}` does not exist on Rust object `{}`",
+                        parsed.method_name,
+                        obj.type_name()
+                    ))),
+                    Err(err) => Err(err),
+                }
+            }
+            _ => Err(LighthouseError::Execution(format!(
+                "@method(name: \"{}\") on `{}.{}` requires a typed GraphQLObject parent",
+                parsed.method_name, parent_type, field.name
+            ))),
+        };
+        return Resolved::sync(res);
+    }
+
     let make_info = |args_map: ArgumentMap| ResolveInfo {
         parent_type: parent_type.to_string(),
         field_name: field.name.to_string(),
@@ -590,14 +704,15 @@ async fn resolve_terminal_field(
         variable_values: variables.clone(),
         argument_set: argument_set.clone(),
         args: args_map,
+        client_directives: client_directives.clone(),
         context: Arc::clone(context),
     };
 
-    // 2. Explicit `@field(resolver: "...")` directive
+    // 3. Explicit `@field(resolver: "...")` directive (with `@namespace` / `@namespaced`)
     if let Some(field_dir) = field.definition.directives.get("field")
         && let Some(resolver_name) = directive_string_arg(field_dir, "resolver")
     {
-        let Some(resolver) = schema.find_resolver(parent_type.as_str(), &resolver_name) else {
+        let Some(resolver) = resolve_namespaced_resolver(schema, parent_type.as_str(), field, &resolver_name) else {
             return Resolved::sync(Err(LighthouseError::directive(format!(
                 "Resolver `{resolver_name}` referenced by @field on `{}.{}` is not registered",
                 parent_type, field.name
@@ -607,18 +722,18 @@ async fn resolve_terminal_field(
         return Resolved::sync(resolver(parent.clone(), info).await);
     }
 
-    // 3. `@all` ORM directive
+    // 4. `@all` ORM directive
     if let Some(all_dir) = field.definition.directives.get("all") {
         return Resolved::sync(resolve_all_directive(schema, field, all_dir, &args).await);
     }
 
-    // 4. Registered custom resolver by coordinate (`Type.field`) or field name
-    if let Some(resolver) = schema.find_resolver(parent_type.as_str(), field.name.as_str()) {
+    // 5. Registered custom resolver by namespace, coordinate (`Type.field`), or field name
+    if let Some(resolver) = resolve_namespaced_resolver(schema, parent_type.as_str(), field, field.name.as_str()) {
         let info = make_info(args);
         return Resolved::sync(resolver(parent.clone(), info).await);
     }
 
-    // 5. Default property resolution on parent with strict exact name matching
+    // 6. Default property resolution on parent with strict exact name matching
     //    (unless overridden explicitly with `@rename(attribute: "...")`).
     let rust_attr = field
         .definition
@@ -640,6 +755,282 @@ async fn resolve_terminal_field(
         _ => Ok(ResolvedValue::Null),
     };
     Resolved::sync(res)
+}
+
+fn resolve_namespaced_resolver<'a>(
+    schema: &'a ExecutableSchema,
+    parent_type: &str,
+    field: &Field,
+    base_name: &str,
+) -> Option<&'a FieldResolverFn> {
+    let obj_directives = match schema.schema().types.get(parent_type) {
+        Some(ExtendedType::Object(obj)) => Some(&obj.directives),
+        _ => None,
+    };
+
+    // Field-level `@namespace` takes precedence over object-level `@namespace`.
+    let ns_dir = field
+        .definition
+        .directives
+        .get("namespace")
+        .map(|d| NamespaceDirective::from_directive(d))
+        .or_else(|| {
+            obj_directives
+                .and_then(|dirs| dirs.get("namespace"))
+                .map(|d| NamespaceDirective::from_directive(&d.node))
+        });
+
+    if let Some(ns) = ns_dir {
+        let qualified = ns.qualify_field_resolver(base_name);
+        if let Some(found) = schema.find_resolver(parent_type, &qualified) {
+            return Some(found);
+        }
+    }
+
+    let is_namespaced = field.definition.directives.has("namespaced")
+        || obj_directives.is_some_and(|dirs| dirs.has("namespaced"));
+
+    if is_namespaced {
+        let namespaces = schema.effective_namespaces();
+        let candidates: &[String] = match parent_type {
+            "Mutation" => &namespaces.mutations,
+            _ => &namespaces.queries,
+        };
+        for prefix in candidates {
+            let qualified = NamespacedDirective::qualify(prefix, base_name);
+            if let Some(found) = schema.find_resolver(parent_type, &qualified) {
+                return Some(found);
+            }
+        }
+    }
+
+    schema.find_resolver(parent_type, base_name)
+}
+
+async fn dispatch_field_events(
+    schema: &ExecutableSchema,
+    parent_type: &str,
+    field: &Field,
+    resolved: &ResolvedValue,
+    args: &ArgumentMap,
+) -> Result<()> {
+    for dir in field.definition.directives.get_all("event") {
+        let Some(event_dir) = EventDirective::from_directive(dir) else {
+            return Err(LighthouseError::directive(format!(
+                "@event on `{}.{}` requires a `dispatch` argument",
+                parent_type, field.name
+            )));
+        };
+
+        let Some(dispatcher) = schema.event_dispatchers().get(&event_dir.dispatch) else {
+            return Err(LighthouseError::directive(format!(
+                "Event dispatcher `{}` referenced by @event on `{}.{}` is not registered",
+                event_dir.dispatch, parent_type, field.name
+            )));
+        };
+
+        let args_json = JsonValue::Object(args.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        dispatcher(resolved.clone(), args_json).await?;
+    }
+    Ok(())
+}
+
+async fn prepare_field_arguments(
+    schema: &ExecutableSchema,
+    parent_type: &str,
+    field: &Field,
+    variables: &JsonMap<String, JsonValue>,
+    context: &dyn GraphQLContext,
+) -> Result<ArgumentSet> {
+    let mut set = ArgumentSetFactory::from_field(schema.schema(), field, variables)?;
+
+    let mut raw_map = JsonMap::new();
+    for arg_def in &field.definition.arguments {
+        let sdl_name = arg_def.name.as_str();
+        let ast_val = field
+            .specified_argument_by_name(sdl_name)
+            .or(arg_def.default_value.as_ref());
+
+        if field.specified_argument_by_name(sdl_name).is_some() {
+            if !is_ast_element_visible(&arg_def.directives, schema.app_env()) {
+                return Err(LighthouseError::Execution(format!(
+                    "Argument `{sdl_name}` on `{parent_type}.{}` is hidden in environment `{}`",
+                    field.name,
+                    schema.app_env()
+                )));
+            }
+            if let Some(dep_dir) = arg_def.directives.get("deprecated") {
+                schema.deprecated_usage().record(DeprecatedUsage {
+                    coordinate: format!("{parent_type}.{}({sdl_name}:)", field.name),
+                    kind: DeprecatedKind::Argument,
+                    reason: DeprecatedDirective::from_directive(dep_dir).reason,
+                });
+            }
+        }
+
+        let Some(ast_val) = ast_val else {
+            continue;
+        };
+        let Some(raw_json) = ast_value_to_json(ast_val, variables) else {
+            continue;
+        };
+
+        let coerced = coerce_input_value(
+            schema,
+            &arg_def.ty,
+            raw_json,
+            arg_def.directives.has("upload"),
+            context,
+        )?;
+        raw_map.insert(sdl_name.to_owned(), coerced);
+    }
+
+    let mut pipeline_ctx =
+        ArgPipelineContext::new(schema.schema(), context.uploads()).with_context(context);
+    if let Some(local_root) = schema.upload_local_root() {
+        pipeline_ctx = pipeline_ctx.with_upload_local_root(local_root);
+    }
+
+    let transformed_map = apply_arg_directives(
+        raw_map,
+        &field.definition.arguments,
+        &field.definition.directives,
+        &pipeline_ctx,
+    )
+    .await?;
+
+    // Sync ArgumentSet with transformed_map while keeping directive/type metadata where keys align.
+    let mut synced = ArgumentSet {
+        arguments: BTreeMap::new(),
+        directives: set.directives.clone(),
+    };
+    for (k, v) in transformed_map {
+        if let Some(mut existing) = set.arguments.remove(&k) {
+            existing.value = v;
+            synced.arguments.insert(k, existing);
+        } else {
+            synced.arguments.insert(
+                k.clone(),
+                Argument::simple(
+                    k,
+                    v,
+                    ArgumentType::Named(super::arguments::NamedType {
+                        name: "String".to_owned(),
+                        non_null: false,
+                    }),
+                ),
+            );
+        }
+    }
+
+    Ok(synced)
+}
+
+fn coerce_input_value(
+    schema: &ExecutableSchema,
+    ty: &AstType,
+    value: JsonValue,
+    has_upload_directive: bool,
+    context: &dyn GraphQLContext,
+) -> Result<JsonValue> {
+    if value.is_null() {
+        return Ok(JsonValue::Null);
+    }
+
+    match ty {
+        AstType::List(inner) | AstType::NonNullList(inner) => match value {
+            JsonValue::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(coerce_input_value(
+                        schema,
+                        inner,
+                        item,
+                        has_upload_directive,
+                        context,
+                    )?);
+                }
+                Ok(JsonValue::Array(out))
+            }
+            other => coerce_input_value(schema, inner, other, has_upload_directive, context),
+        },
+        AstType::Named(name) | AstType::NonNullNamed(name) => {
+            let type_name = name.as_str();
+            match schema.schema().types.get(type_name) {
+                Some(ExtendedType::InputObject(input_obj)) => {
+                    let JsonValue::Object(map) = value else {
+                        return Ok(value);
+                    };
+                    let mut out = JsonMap::new();
+                    for (k, v) in map {
+                        if let Some(field_def) = input_obj.fields.get(k.as_str()) {
+                            if !is_ast_element_visible(&field_def.directives, schema.app_env()) {
+                                return Err(LighthouseError::Execution(format!(
+                                    "Input field `{}.{k}` is hidden in environment `{}`",
+                                    input_obj.name,
+                                    schema.app_env()
+                                )));
+                            }
+                            if let Some(dep_dir) = field_def.directives.get("deprecated") {
+                                schema.deprecated_usage().record(DeprecatedUsage {
+                                    coordinate: format!("{}.{k}", input_obj.name),
+                                    kind: DeprecatedKind::InputField,
+                                    reason: DeprecatedDirective::from_directive(dep_dir).reason,
+                                });
+                            }
+                            let coerced = coerce_input_value(
+                                schema,
+                                &field_def.ty,
+                                v,
+                                field_def.directives.has("upload"),
+                                context,
+                            )?;
+                            out.insert(k, coerced);
+                        } else {
+                            out.insert(k, v);
+                        }
+                    }
+                    Ok(JsonValue::Object(out))
+                }
+                Some(ExtendedType::Enum(enum_def)) => {
+                    if let JsonValue::String(member) = &value {
+                        if let Some(enum_val_def) = enum_def.values.get(member.as_str())
+                            && let Some(dep_dir) = enum_val_def.directives.get("deprecated")
+                        {
+                            schema.deprecated_usage().record(DeprecatedUsage {
+                                coordinate: format!("{}.{member}", enum_def.name),
+                                kind: DeprecatedKind::EnumValue,
+                                reason: DeprecatedDirective::from_directive(dep_dir).reason,
+                            });
+                        }
+                        if let Some(enum_impl) = schema.enums().get(enum_def.name.as_str())
+                            && let Some(mapped) = enum_impl.resolve_graphql_name(member)
+                        {
+                            return Ok(mapped);
+                        }
+                    }
+                    Ok(value)
+                }
+                Some(ExtendedType::Scalar(_)) => {
+                    if type_name == "Upload" {
+                        if has_upload_directive {
+                            // Validate the upload descriptor exists while preserving `{ "__upload__": true, ... }`
+                            // for `@upload` in `apply_arg_directives`.
+                            let _ = UploadedFile::from_json_and_uploads(&value, context.uploads())?;
+                            return Ok(value);
+                        }
+                        let hydrated = UploadedFile::from_json_and_uploads(&value, context.uploads())?;
+                        return Ok(serde_json::to_value(hydrated)?);
+                    }
+                    if let Some(scalar_impl) = schema.scalar_for(type_name) {
+                        return scalar_impl.parse_value(&value);
+                    }
+                    Ok(value)
+                }
+                _ => Ok(value),
+            }
+        }
+    }
 }
 
 #[cfg(feature = "database")]
@@ -706,27 +1097,72 @@ fn build_eq_filters(field: &Field, args: &ArgumentMap) -> Vec<ModelFilter> {
     filters
 }
 
-fn build_renamed_argument_set(
-    schema: &Schema,
-    field: &Field,
-    variables: &JsonMap<String, JsonValue>,
-) -> Result<ArgumentSet> {
-    let mut set = ArgumentSetFactory::from_field(schema, field, variables)?;
-    let renames: Vec<(String, String)> = field
-        .definition
-        .arguments
-        .iter()
-        .filter_map(|arg_def| {
-            let dir = arg_def.directives.get("rename")?;
-            let target = directive_string_arg(dir, "attribute")?;
-            Some((arg_def.name.as_str().to_owned(), target))
-        })
-        .collect();
-
-    for (from, to) in renames {
-        set.rename(&from, to);
+fn is_field_visible(schema: &ExecutableSchema, field: &Field) -> bool {
+    let env = schema.app_env();
+    if !is_ast_element_visible(&field.definition.directives, env) {
+        return false;
     }
-    Ok(set)
+    let inner_ty = field.ty().inner_named_type().as_str();
+    if let Some(ty) = schema.schema().types.get(inner_ty)
+        && !is_schema_element_visible(ty.directives(), env)
+    {
+        return false;
+    }
+    true
+}
+
+fn record_field_deprecation(schema: &ExecutableSchema, parent_type: &str, field: &Field) {
+    if let Some(dep_dir) = field.definition.directives.get("deprecated") {
+        schema.deprecated_usage().record(DeprecatedUsage {
+            coordinate: format!("{parent_type}.{}", field.name),
+            kind: DeprecatedKind::Field,
+            reason: DeprecatedDirective::from_directive(dep_dir).reason,
+        });
+    }
+}
+
+async fn resolve_runtime_type(
+    schema: &ExecutableSchema,
+    selection_ty: &NamedType,
+    parent: &ResolvedValue,
+) -> Result<String> {
+    let ty_name = selection_ty.as_str();
+    match schema.schema().types.get(ty_name) {
+        Some(ExtendedType::Interface(iface)) => {
+            let resolver_key = iface
+                .directives
+                .get("interface")
+                .and_then(|dir| InterfaceDirective::from_directive(&dir.node))
+                .map(|d| d.resolve_type);
+            let resolver = resolver_key
+                .as_deref()
+                .and_then(|k| schema.type_resolvers().get(k))
+                .or_else(|| schema.type_resolvers().get(ty_name));
+            if let Some(tr) = resolver
+                && let Some(resolved) = tr.resolve_type(parent, ty_name).await?
+            {
+                return Ok(resolved);
+            }
+        }
+        Some(ExtendedType::Union(union_ty)) => {
+            let resolver_key = union_ty
+                .directives
+                .get("union")
+                .and_then(|dir| UnionDirective::from_directive(&dir.node))
+                .map(|d| d.resolve_type);
+            let resolver = resolver_key
+                .as_deref()
+                .and_then(|k| schema.type_resolvers().get(k))
+                .or_else(|| schema.type_resolvers().get(ty_name));
+            if let Some(tr) = resolver
+                && let Some(resolved) = tr.resolve_type(parent, ty_name).await?
+            {
+                return Ok(resolved);
+            }
+        }
+        _ => {}
+    }
+    Ok(parent_type_name(parent, ty_name).to_owned())
 }
 
 fn collect_fields<'doc>(
@@ -850,3 +1286,6 @@ fn field_location(doc: &ExecutableDocument, field: &Field) -> Vec<GraphQLLocatio
         .into_iter()
         .collect()
 }
+
+/// Ensures `Any` stays imported for trait-object contexts.
+fn _type_check_any(_: &dyn Any) {}

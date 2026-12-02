@@ -6,6 +6,7 @@ use apollo_compiler::schema::ExtendedType;
 use apollo_compiler::validation::Valid;
 
 use crate::ast::{ASTHelper, DocumentAST};
+use crate::directives::arguments::{SanitizeDirective, SanitizeMode};
 use crate::error::{LighthouseError, Result};
 
 use super::directive_locator::DirectiveLocator;
@@ -94,6 +95,13 @@ fn validate_lighthouse_directives(
             ExtendedType::Interface(iface) => {
                 for dir in &iface.directives.0 {
                     check_directive_known(schema, locator, &dir.node, type_name.as_str())?;
+                    if dir.name == "interface" {
+                        validate_non_empty_required_string(
+                            &dir.node,
+                            "resolveType",
+                            type_name.as_str(),
+                        )?;
+                    }
                 }
                 for (field_name, field) in &iface.fields {
                     let coord = format!("{type_name}.{field_name}");
@@ -112,6 +120,9 @@ fn validate_lighthouse_directives(
             ExtendedType::InputObject(input) => {
                 for dir in &input.directives.0 {
                     check_directive_known(schema, locator, &dir.node, type_name.as_str())?;
+                    if dir.name == "sanitize" {
+                        validate_sanitize_directive(&dir.node, type_name.as_str())?;
+                    }
                 }
                 for (field_name, field) in &input.fields {
                     let coord = format!("{type_name}.{field_name}");
@@ -124,11 +135,25 @@ fn validate_lighthouse_directives(
             ExtendedType::Scalar(s) => {
                 for dir in &s.directives.0 {
                     check_directive_known(schema, locator, &dir.node, type_name.as_str())?;
+                    if dir.name == "scalar" {
+                        validate_non_empty_required_string(
+                            &dir.node,
+                            "class",
+                            type_name.as_str(),
+                        )?;
+                    }
                 }
             }
             ExtendedType::Union(u) => {
                 for dir in &u.directives.0 {
                     check_directive_known(schema, locator, &dir.node, type_name.as_str())?;
+                    if dir.name == "union" {
+                        validate_non_empty_required_string(
+                            &dir.node,
+                            "resolveType",
+                            type_name.as_str(),
+                        )?;
+                    }
                 }
             }
             ExtendedType::Enum(e) => {
@@ -139,6 +164,9 @@ fn validate_lighthouse_directives(
                     let coord = format!("{type_name}.{val_name}");
                     for dir in &val.directives {
                         check_directive_known(schema, locator, dir, &coord)?;
+                        if dir.name == "enum" {
+                            validate_non_empty_required_string(dir, "value", &coord)?;
+                        }
                     }
                 }
             }
@@ -174,6 +202,10 @@ fn validate_field_directive(
     match dir.name.as_str() {
         "rename" => validate_non_empty_required_string(dir, "attribute", coord),
         "field" => validate_non_empty_required_string(dir, "resolver", coord),
+        "method" => validate_non_empty_required_string(dir, "name", coord),
+        "event" => validate_non_empty_required_string(dir, "dispatch", coord),
+        "inject" => validate_non_empty_required_string(dir, "context", coord),
+        "sanitize" => validate_sanitize_directive(dir, coord),
         "all" => {
             validate_non_empty_optional_string(dir, "model", coord)?;
             if !ASTHelper::is_list(field_ty) {
@@ -201,8 +233,20 @@ fn validate_arg_or_input_directive(dir: &Directive, coord: &str) -> Result<()> {
     match dir.name.as_str() {
         "rename" => validate_non_empty_required_string(dir, "attribute", coord),
         "eq" => validate_non_empty_optional_string(dir, "key", coord),
+        "upload" => validate_non_empty_optional_string(dir, "disk", coord),
+        "sanitize" => validate_sanitize_directive(dir, coord),
         _ => Ok(()),
     }
+}
+
+fn validate_sanitize_directive(dir: &Directive, coord: &str) -> Result<()> {
+    let parsed = SanitizeDirective::from_directive(dir);
+    if let SanitizeMode::Custom(other) = parsed.mode {
+        return Err(LighthouseError::directive(format!(
+            "Unsupported @sanitize mode `{other}` on `{coord}`"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_object_return_type(

@@ -6,10 +6,10 @@
 
 | Area | Totale in `nuwave/lighthouse` | Stato |
 | :--- | :--- | :--- |
-| Fasi di sviluppo | 13 fasi (Fase 0 → Fase 12) + Milestone 0.5 (Vertical Slice ORM) | 4 / 14 |
-| Direttive SDL built-in | **119 direttive** | 1 / 119 |
+| Fasi di sviluppo | 13 fasi (Fase 0 → Fase 12) + Milestone 0.5 (Vertical Slice ORM) | 5 / 14 |
+| Direttive SDL built-in | **119 direttive** | 25 / 119 |
 | Eventi lifecycle | 12 eventi (`StartRequest` → `EndRequest`) | 12 / 12 |
-| Scalari built-in | 6 scalari (`Date`, `DateTime`, `DateTimeTz`, `DateTimeUtc`, `Upload`, `DateScalar` base) | 0 / 6 |
+| Scalari built-in | 6 scalari (`Date`, `DateTime`, `DateTimeTz`, `DateTimeUtc`, `Upload`, `DateScalar` base) | 6 / 6 |
 | Comandi CLI (`lighthouse:*`) | 16 comandi eseguibili + generatori base & stubs | 0 / 16 |
 | Broadcaster Subscriptions | 4 driver (`reverb`, `pusher`, `echo`, `log`) | 0 / 4 |
 | Moduli di Testing | 7 componenti principali | 6 / 7 |
@@ -147,37 +147,37 @@
 
 ## Fase 3 — Scalari, Tipi Avanzati, Direttive Generali & Argomenti
 
-- [ ] **Scalari Built-in & Proc-Macro**
-  - [ ] Base `DateScalar` + scalari `Date`, `DateTime`, `DateTimeTz`, `DateTimeUtc` (interop con `laravel::time` / `jiff` / `chrono`)
-  - [ ] Scalare `Upload` + supporto spec **GraphQL Multipart Request** (`operations`, `map`, file parts)
-  - [ ] Direttiva `@upload` (salvataggio su `laravel::storage` / filesystem disk, path, visibility, public)
-  - [ ] Proc-macro `#[lighthouse::scalar]`, `#[lighthouse::enum_type]`, `#[lighthouse::resolver]`, `#[lighthouse::directive]`
-- [ ] **Direttive su Tipi, Campi & Namespace**
-  - [ ] `@scalar` (binding scalare custom)
-  - [ ] `@enum` + `LaravelEnumType` (mapping enum Rust su enum GraphQL con valori custom)
-  - [ ] `@interface` (type resolver per GraphQL `interface`)
-  - [ ] `@union` (type resolver per GraphQL `union`)
-  - [ ] `@field` (binding esplicito a funzione/resolver Rust)
-  - [ ] `@method` (invocazione metodo su tipo/modello parent)
-  - [ ] `@event` (dispatch automatico di un evento `laravel::event` dopo la risoluzione)
-  - [ ] `@namespace` & `@namespaced` (risoluzione prefissi/moduli configurabili)
-  - [ ] `@hide` & `@show` (visibilità condizionale campi/argomenti per environment o condizione)
-- [ ] **Deprecation & Client Directives**
-  - [ ] `@deprecated` (su campi, enum values, argomenti, input fields)
-  - [ ] `DetectDeprecatedUsage` & `DeprecatedUsage`
-  - [ ] `ClientDirective` (gestione e ispezione direttive client-side)
-- [ ] **Direttive di Trasformazione & Sanitizzazione Argomenti**
-  - [ ] `@trim` (rimozione whitespace su stringhe/array)
-  - [ ] `@sanitize` (sanitizzazione configurabile su stringhe)
-  - [ ] `@hash` (hashing tramite `laravel::hash`, es. bcrypt/argon2 su password)
-  - [ ] `@convertEmptyStringsToNull` (su argomento, input field o globale)
-  - [ ] `@rename` (rinomina campo di risposta o argomento)
-  - [ ] `@renameArgs` (rinomina argomenti secondo convenzione/mappa)
-  - [ ] `@drop` & `@dropArgs` (rimozione argomenti prima della persistenza/risoluzione)
-  - [ ] `@spread` (appiattimento argomenti di input object nell'oggetto padre)
-  - [ ] `@nest` (annidamento di un sottoinsieme di argomenti)
-  - [ ] `@inject` (iniezione valori da `GraphQLContext`, es. `user.id`, nell'input)
-- [ ] **Criterio di completamento Fase 3**: Tutti gli scalari e le direttive di trasformazione/risoluzione testati end-to-end, incluso upload multipart su storage temporaneo.
+- [x] **Scalari Built-in & Proc-Macro**
+  - [x] Base `DateScalar` + scalari `Date`, `DateTime`, `DateTimeTz`, `DateTimeUtc` (interop con `laravel::time` / `jiff` / `chrono`)
+  - [x] Scalare `Upload` + supporto spec **GraphQL Multipart Request** (`operations`, `map`, file parts)
+  - [x] Direttiva `@upload` (salvataggio su `laravel::storage` / filesystem disk, path, visibility, public)
+  - [x] Proc-macro `#[lighthouse::scalar]`, `#[lighthouse::enum_type]`, `#[lighthouse::resolver]`, `#[lighthouse::directive]`
+- [x] **Direttive su Tipi, Campi & Namespace**
+  - [x] `@scalar` (binding scalare custom)
+  - [x] `@enum` + `LaravelEnumType` (mapping enum Rust su enum GraphQL con valori custom)
+  - [x] `@interface` (type resolver per GraphQL `interface`)
+  - [x] `@union` (type resolver per GraphQL `union`)
+  - [x] `@field` (binding esplicito a funzione/resolver Rust)
+  - [x] `@method` (invocazione metodo su tipo/modello parent)
+  - [x] `@event` (dispatch automatico di un evento `laravel::event` dopo la risoluzione)
+  - [x] `@namespace` & `@namespaced` (risoluzione prefissi/moduli configurabili)
+  - [x] `@hide` & `@show` (visibilità condizionale campi/argomenti per environment o condizione)
+- [x] **Deprecation & Client Directives**
+  - [x] `@deprecated` (su campi, enum values, argomenti, input fields)
+  - [x] `DetectDeprecatedUsage` & `DeprecatedUsage`
+  - [x] `ClientDirective` (gestione e ispezione direttive client-side)
+- [x] **Direttive di Trasformazione & Sanitizzazione Argomenti**
+  - [x] `@trim` (rimozione whitespace su stringhe/array)
+  - [x] `@sanitize` (sanitizzazione configurabile su stringhe)
+  - [x] `@hash` (hashing tramite `laravel::hash`, es. bcrypt/argon2 su password)
+  - [x] `@convertEmptyStringsToNull` (su argomento, input field o globale)
+  - [x] `@rename` (rinomina campo di risposta o argomento)
+  - [x] `@renameArgs` (rinomina argomenti secondo convenzione/mappa)
+  - [x] `@drop` & `@dropArgs` (rimozione argomenti prima della persistenza/risoluzione)
+  - [x] `@spread` (appiattimento argomenti di input object nell'oggetto padre)
+  - [x] `@nest` (annidamento di un sottoinsieme di argomenti)
+  - [x] `@inject` (iniezione valori da `GraphQLContext`, es. `user.id`, nell'input)
+- [x] **Criterio di completamento Fase 3**: Tutti gli scalari e le direttive di trasformazione/risoluzione testati end-to-end, incluso upload multipart su storage temporaneo.
 
 ---
 
@@ -518,34 +518,34 @@
 - [ ] `@forceDelete` (Fase 7)
 
 ### 6. Tipi, Risoluzione, Visibilità & File (12)
-- [ ] `@scalar` (Fase 3)
-- [ ] `@enum` (Fase 3)
-- [ ] `@interface` (Fase 3)
-- [ ] `@union` (Fase 3)
-- [ ] `@field` (Fase 3)
-- [ ] `@method` (Fase 3)
-- [ ] `@event` (Fase 3)
-- [ ] `@namespace` (Fase 3)
-- [ ] `@namespaced` (Fase 3)
-- [ ] `@hide` (Fase 3)
-- [ ] `@show` (Fase 3)
-- [ ] `@deprecated` (Fase 3)
+- [x] `@scalar` (Fase 3)
+- [x] `@enum` (Fase 3)
+- [x] `@interface` (Fase 3)
+- [x] `@union` (Fase 3)
+- [x] `@field` (Fase 3)
+- [x] `@method` (Fase 3)
+- [x] `@event` (Fase 3)
+- [x] `@namespace` (Fase 3)
+- [x] `@namespaced` (Fase 3)
+- [x] `@hide` (Fase 3)
+- [x] `@show` (Fase 3)
+- [x] `@deprecated` (Fase 3)
 
 ### 7. Trasformazione & Manipolazione Argomenti (11)
-- [ ] `@trim` (Fase 3)
-- [ ] `@sanitize` (Fase 3)
-- [ ] `@hash` (Fase 3)
-- [ ] `@convertEmptyStringsToNull` (Fase 3)
-- [ ] `@rename` (Fase 3)
-- [ ] `@renameArgs` (Fase 3)
-- [ ] `@drop` (Fase 3)
-- [ ] `@dropArgs` (Fase 3)
-- [ ] `@spread` (Fase 3)
-- [ ] `@nest` (Fase 3)
-- [ ] `@inject` (Fase 3)
+- [x] `@trim` (Fase 3)
+- [x] `@sanitize` (Fase 3)
+- [x] `@hash` (Fase 3)
+- [x] `@convertEmptyStringsToNull` (Fase 3)
+- [x] `@rename` (Fase 3)
+- [x] `@renameArgs` (Fase 3)
+- [x] `@drop` (Fase 3)
+- [x] `@dropArgs` (Fase 3)
+- [x] `@spread` (Fase 3)
+- [x] `@nest` (Fase 3)
+- [x] `@inject` (Fase 3)
 
 ### 8. Upload, Validazione, Sicurezza & Rate Limiting (7)
-- [ ] `@upload` (Fase 3)
+- [x] `@upload` (Fase 3)
 - [ ] `@complexity` (Fase 4)
 - [ ] `@throttle` (Fase 4)
 - [ ] `@rules` (Fase 4)

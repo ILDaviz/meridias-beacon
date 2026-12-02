@@ -11,6 +11,7 @@ pub mod http;
 #[cfg(feature = "database")]
 pub mod orm;
 pub mod provider;
+pub mod scalars;
 pub mod schema;
 pub mod testing;
 
@@ -29,8 +30,12 @@ pub use directives::{
 };
 pub use error::{ClientSafe, LighthouseError, Result};
 pub use events::{LifecycleEvent, LifecycleEventBus};
-pub use lighthouse_macros::{include_schema, model};
+pub use lighthouse_macros::{directive, enum_type, include_schema, model, resolver, scalar};
 pub use provider::{LighthouseRegistry, LighthouseServiceProvider};
+pub use scalars::{
+    Date, DateFormat, DateScalar, DateTime, DateTimeTz, DateTimeUtc, EnumRegistry, GraphQLEnum,
+    GraphQLScalar, LaravelEnumType, ScalarRegistry, Upload, UploadedFile,
+};
 pub use schema::{
     DirectiveLocator, RootType, SchemaBuilder, SchemaPrinter, SchemaSourceProvider,
     SchemaStitcher, SchemaValidator, TypeRegistry,
@@ -60,6 +65,11 @@ pub mod prelude {
         LighthouseRegistry, LighthouseServiceProvider, RegisteredDirective, RegisteredModel,
         RegisteredPolicy, RegisteredScalar,
     };
+    pub use crate::scalars::{
+        Date, DateFormat, DateScalar, DateTime, DateTimeTz, DateTimeUtc, EnumRegistration,
+        EnumRegistry, EnumVariantMeta, GraphQLEnum, GraphQLScalar, LaravelEnumType,
+        ScalarRegistry, Upload, UploadedFile,
+    };
     pub use crate::schema::{
         BuiltSchema, DirectiveEntry, DirectiveLocator, DirectiveOrigin, FileSchemaSourceProvider,
         InMemorySchemaSourceProvider, RegisteredType, RootType, SchemaBuilder, SchemaPrintOptions,
@@ -70,5 +80,5 @@ pub mod prelude {
         GraphQLTestResponseExt, MakesGraphQLRequests, MockableResolver, MocksResolvers,
         RefreshesSchemaCache, RethrowingErrorHandler, TestSchemaProvider, UsesTestSchema,
     };
-    pub use lighthouse_macros::{include_schema, model};
+    pub use lighthouse_macros::{directive, enum_type, include_schema, model, resolver, scalar};
 }

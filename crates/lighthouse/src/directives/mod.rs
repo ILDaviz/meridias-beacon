@@ -1,8 +1,16 @@
-//! GraphQL directive contracts and built-in directives (`@mock`, ...).
+//! GraphQL directive contracts and built-in directives (`@mock`, `@upload`, arg/type directives).
 
+pub mod arguments;
 pub mod contracts;
 pub mod mock;
+pub mod types;
+pub mod upload;
 
+pub use arguments::{
+    ArgPipelineContext, ConvertEmptyStringsToNullDirective, DropArgsDirective, DropDirective,
+    HashDirective, InjectDirective, NestDirective, RenameArgsDirective, RenameDirective,
+    SanitizeDirective, SanitizeMode, SpreadDirective, TrimDirective, apply_arg_directives,
+};
 pub use contracts::{
     ArgBuilderDirective, ArgDirective, ArgDirectiveForArray, ArgResolver, ArgSanitizerDirective,
     ArgTransformerDirective, ArgTraversalDirective, BoxDirectiveFuture, ComplexityResolverDirective,
@@ -11,3 +19,11 @@ pub use contracts::{
     TransformArgsDirective, TypeMiddleware, TypeResolver, TypeValue,
 };
 pub use mock::{MockCall, MockDirective, MockResolverFn, MockResolverService};
+pub use types::{
+    ClientDirective, ClientDirectiveLocation, DeprecatedDirective, DeprecatedKind, DeprecatedUsage,
+    DetectDeprecatedUsage, EnumDirective, EventDirective, FieldDirective, HideDirective,
+    InterfaceDirective, MethodDirective, NamespaceDirective, NamespacedDirective, ScalarDirective,
+    ShowDirective, UnionDirective, extract_client_directives, is_schema_visible_in_env,
+    is_visible_in_env,
+};
+pub use upload::UploadDirective;
