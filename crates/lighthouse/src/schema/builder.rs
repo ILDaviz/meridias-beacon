@@ -10,6 +10,7 @@ use apollo_compiler::validation::Valid;
 use crate::ast::{ASTBuilder, ASTCache, CachedAST, DocumentAST};
 use crate::error::Result;
 use crate::execution::ExecutableSchema;
+use crate::pagination::PaginationManipulator;
 use crate::provider::LighthouseRegistry;
 
 use super::directive_locator::DirectiveLocator;
@@ -164,6 +165,8 @@ impl SchemaBuilder {
         let mut document = DocumentAST::from_sdl(stitched_sdl)?;
 
         let mut ast_builder = ASTBuilder::new();
+        PaginationManipulator::from_config(&self.registry.pagination)
+            .register_on_builder(&mut ast_builder);
         self.locator.populate_ast_builder(&mut ast_builder);
         ast_builder.manipulate(&mut document)?;
 
@@ -183,6 +186,8 @@ impl SchemaBuilder {
     fn compute_fingerprint(&self, stitched_sdl: &str) -> String {
         let mut hasher = DefaultHasher::new();
         crate::DEFAULT_SCHEMA.hash(&mut hasher);
+        self.registry.pagination.default_count.hash(&mut hasher);
+        self.registry.pagination.max_count.hash(&mut hasher);
         stitched_sdl.hash(&mut hasher);
         for name in self.locator.names() {
             name.hash(&mut hasher);

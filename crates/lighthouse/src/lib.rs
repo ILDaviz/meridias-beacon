@@ -10,6 +10,7 @@ pub mod execution;
 pub mod http;
 #[cfg(feature = "database")]
 pub mod orm;
+pub mod pagination;
 pub mod provider;
 pub mod scalars;
 pub mod schema;
@@ -36,9 +37,17 @@ pub use lighthouse_macros::{
 };
 #[cfg(feature = "database")]
 pub use orm::{
-    AggregateFunction, BindDefinition, BindDirective, BuilderInvocation, ColumnDescriptor,
-    ErasedModel, GraphQLModel, ModelAdapter, ModelBinding, ModelFilter, ModelRegistry,
-    PendingBinding, QuerySpec, RelationDescriptor, RelationKind, ScopeInvocation,
+    AggregateFunction, AggregateModelsLoader, AnnotatedObject, BatchKey, BatchLoaderRegistry,
+    BindDefinition, BindDirective, BuilderInvocation, ColumnDescriptor, CountModelsLoader,
+    ErasedModel, GraphQLModel, LoadedRelation, ModelAdapter, ModelBinding, ModelFilter,
+    ModelRegistry, ModelsLoader, PaginatedModelsLoader, PendingBinding, PivotObject, QueryCounter,
+    QuerySpec, RelationBatchLoader, RelationDescriptor, RelationKind, RelationSpec,
+    ScopeInvocation, SimpleModelsLoader,
+};
+pub use pagination::{
+    ConnectionField, Cursor, PageInfo, PaginationArgs, PaginationManipulator, PaginationType,
+    PaginationWindow, PaginatorField, PaginatorInfo, SimplePaginatorField, SimplePaginatorInfo,
+    ZeroPerPageLengthAwarePaginator, ZeroPerPagePaginator, paginate_slice,
 };
 pub use provider::{LighthouseRegistry, LighthouseServiceProvider};
 pub use scalars::{
@@ -81,9 +90,17 @@ pub mod prelude {
     pub use crate::events::{GraphQLEvent, LifecycleEvent, LifecycleEventBus};
     #[cfg(feature = "database")]
     pub use crate::orm::{
-        AggregateFunction, BindDefinition, BindDirective, BuilderInvocation, ColumnDescriptor,
-        ErasedModel, GraphQLModel, ModelAdapter, ModelBinding, ModelFilter, ModelRegistry,
-        PendingBinding, QuerySpec, RelationDescriptor, RelationKind, ScopeInvocation,
+        AggregateFunction, AggregateModelsLoader, AnnotatedObject, BatchKey, BatchLoaderRegistry,
+        BindDefinition, BindDirective, BuilderInvocation, ColumnDescriptor, CountModelsLoader,
+        ErasedModel, GraphQLModel, LoadedRelation, ModelAdapter, ModelBinding, ModelFilter,
+        ModelRegistry, ModelsLoader, PaginatedModelsLoader, PendingBinding, PivotObject,
+        QueryCounter, QuerySpec, RelationBatchLoader, RelationDescriptor, RelationKind,
+        RelationSpec, ScopeInvocation, SimpleModelsLoader,
+    };
+    pub use crate::pagination::{
+        ConnectionField, Cursor, PageInfo, PaginationArgs, PaginationManipulator, PaginationType,
+        PaginationWindow, PaginatorField, PaginatorInfo, SimplePaginatorField, SimplePaginatorInfo,
+        ZeroPerPageLengthAwarePaginator, ZeroPerPagePaginator, paginate_slice,
     };
     pub use crate::provider::{
         LighthouseRegistry, LighthouseServiceProvider, RegisteredDirective, RegisteredModel,

@@ -8,6 +8,7 @@ use apollo_compiler::validation::Valid;
 use crate::ast::{ASTHelper, DocumentAST};
 use crate::directives::arguments::{SanitizeDirective, SanitizeMode};
 use crate::error::{LighthouseError, Result};
+use crate::pagination::PaginationType;
 use crate::validation::{
     ComplexityDirective, RulesDirective, RulesForArrayDirective, ThrottleDirective,
     ValidatorDirective,
@@ -242,6 +243,18 @@ fn validate_field_directive(
         }
         "count" => validate_count_directive(dir, field_ty, coord),
         "aggregate" => validate_aggregate_directive(dir, field_ty, coord),
+        "paginate" => validate_paginate_directive(schema, dir, field_ty, coord),
+        "belongsTo" | "hasOne" | "hasOneThrough" | "morphOne" => {
+            validate_singular_relation_directive(schema, dir, field_ty, coord, true)
+        }
+        "morphTo" => validate_singular_relation_directive(schema, dir, field_ty, coord, false),
+        "hasMany" | "belongsToMany" | "hasManyThrough" | "morphMany" | "morphToMany"
+        | "morphedByMany" => validate_collection_relation_directive(schema, dir, field_ty, coord),
+        "with" | "withCount" | "withRelation" => {
+            validate_non_empty_required_string(dir, "relation", coord)?;
+            validate_non_empty_string_list(dir, "scopes", coord)
+        }
+        "lazyLoad" => validate_required_non_empty_string_list(dir, "relations", coord),
         "scope" => validate_non_empty_required_string(dir, "name", coord),
         "builder" => validate_non_empty_required_string(dir, "method", coord),
         "withoutGlobalScopes" => validate_non_empty_string_list(dir, "exclude", coord),
@@ -463,6 +476,196 @@ fn validate_non_empty_string_list(dir: &Directive, arg_name: &str, coord: &str) 
         }
     }
     Ok(())
+}
+
+fn validate_required_non_empty_string_list(
+    dir: &Directive,
+    arg_name: &str,
+    coord: &str,
+) -> Result<()> {
+    let Some(val) = dir.specified_argument_by_name(arg_name) else {
+        return Err(LighthouseError::directive(format!(
+            "@{} on `{coord}` requires a non-empty `{arg_name}` list",
+            dir.name
+        )));
+    };
+    let Some(items) = val.as_list() else {
+        return Err(LighthouseError::directive(format!(
+            "@{} argument `{arg_name}` on `{coord}` must be a list of strings",
+            dir.name
+        )));
+    };
+    if items.is_empty() {
+        return Err(LighthouseError::directive(format!(
+            "@{} argument `{arg_name}` on `{coord}` cannot be empty",
+            dir.name
+        )));
+    }
+    for item in items {
+        if item.as_str().is_none_or(|s| s.trim().is_empty()) {
+            return Err(LighthouseError::directive(format!(
+                "@{} argument `{arg_name}` entries on `{coord}` cannot be empty",
+                dir.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_paginate_directive(
+    schema: &Schema,
+    dir: &Directive,
+    field_ty: &apollo_compiler::ast::Type,
+    coord: &str,
+) -> Result<()> {
+    validate_non_empty_optional_string(dir, "model", coord)?;
+    validate_non_empty_optional_string(dir, "builder", coord)?;
+    validate_non_empty_optional_string(dir, "edgeType", coord)?;
+    validate_non_empty_string_list(dir, "scopes", coord)?;
+    validate_pagination_args_on_directive(dir, coord)?;
+    validate_paginated_or_list_object_return_type(
+        schema,
+        field_ty,
+        true,
+        "@paginate",
+        coord,
+    )
+}
+
+fn validate_singular_relation_directive(
+    schema: &Schema,
+    dir: &Directive,
+    field_ty: &apollo_compiler::ast::Type,
+    coord: &str,
+    allow_scopes: bool,
+) -> Result<()> {
+    validate_non_empty_optional_string(dir, "relation", coord)?;
+    if allow_scopes {
+        validate_non_empty_string_list(dir, "scopes", coord)?;
+    }
+    if ASTHelper::is_list(field_ty) {
+        return Err(LighthouseError::directive(format!(
+            "@{} on `{coord}` cannot return a list type",
+            dir.name
+        )));
+    }
+    validate_object_return_type(schema, field_ty, &format!("@{}", dir.name), coord)
+}
+
+fn validate_collection_relation_directive(
+    schema: &Schema,
+    dir: &Directive,
+    field_ty: &apollo_compiler::ast::Type,
+    coord: &str,
+) -> Result<()> {
+    validate_non_empty_optional_string(dir, "relation", coord)?;
+    validate_non_empty_optional_string(dir, "edgeType", coord)?;
+    validate_non_empty_string_list(dir, "scopes", coord)?;
+    let has_pagination_type = validate_pagination_args_on_directive(dir, coord)?;
+    validate_paginated_or_list_object_return_type(
+        schema,
+        field_ty,
+        has_pagination_type,
+        &format!("@{}", dir.name),
+        coord,
+    )
+}
+
+fn validate_pagination_args_on_directive(dir: &Directive, coord: &str) -> Result<bool> {
+    let mut has_type = false;
+    if let Some(ty_val) = dir.specified_argument_by_name("type") {
+        has_type = true;
+        let raw = match ty_val.as_ref() {
+            apollo_compiler::ast::Value::Enum(name) => Some(name.as_str().to_owned()),
+            apollo_compiler::ast::Value::String(s) => Some(s.to_string()),
+            apollo_compiler::ast::Value::Null => {
+                has_type = false;
+                None
+            }
+            _ => {
+                return Err(LighthouseError::directive(format!(
+                    "@{} `type` argument on `{coord}` must be a PaginationType",
+                    dir.name
+                )));
+            }
+        };
+        if let Some(name) = raw {
+            PaginationType::from_graphql_name(&name)?;
+        }
+    }
+
+    let mut default_count = None;
+    let mut max_count = None;
+    for (arg_name, min_val) in [("defaultCount", 0_i64), ("maxCount", 1_i64)] {
+        if let Some(val) = dir.specified_argument_by_name(arg_name) {
+            match val.as_ref() {
+                apollo_compiler::ast::Value::Int(i) => {
+                    let parsed = i.as_str().parse::<i64>().map_err(|err| {
+                        LighthouseError::directive(format!(
+                            "Invalid `{arg_name}` integer on `@{}` ({coord}): {err}",
+                            dir.name
+                        ))
+                    })?;
+                    if parsed < min_val {
+                        return Err(LighthouseError::directive(format!(
+                            "@{} `{arg_name}` on `{coord}` must be >= {min_val}",
+                            dir.name
+                        )));
+                    }
+                    if arg_name == "defaultCount" {
+                        default_count = Some(parsed);
+                    } else {
+                        max_count = Some(parsed);
+                    }
+                }
+                apollo_compiler::ast::Value::Null => {}
+                other => {
+                    return Err(LighthouseError::directive(format!(
+                        "@{} `{arg_name}` on `{coord}` expects an Int, got {other:?}",
+                        dir.name
+                    )));
+                }
+            }
+        }
+    }
+
+    if let (Some(def), Some(max)) = (default_count, max_count)
+        && def > max
+    {
+        return Err(LighthouseError::directive(format!(
+            "@{} `defaultCount` ({def}) on `{coord}` cannot exceed `maxCount` ({max})",
+            dir.name
+        )));
+    }
+
+    Ok(has_type)
+}
+
+fn validate_paginated_or_list_object_return_type(
+    schema: &Schema,
+    field_ty: &apollo_compiler::ast::Type,
+    allow_paginated_wrapper: bool,
+    directive_label: &str,
+    coord: &str,
+) -> Result<()> {
+    if ASTHelper::is_list(field_ty) {
+        return validate_object_return_type(schema, field_ty, directive_label, coord);
+    }
+
+    if allow_paginated_wrapper {
+        let named = ASTHelper::unwrap_named_type(field_ty);
+        if (named.ends_with("Paginator")
+            || named.ends_with("SimplePaginator")
+            || named.ends_with("Connection"))
+            && matches!(schema.types.get(named), Some(ExtendedType::Object(_)))
+        {
+            return Ok(());
+        }
+    }
+
+    Err(LighthouseError::directive(format!(
+        "{directive_label} on `{coord}` requires a list of object types"
+    )))
 }
 
 fn validate_complexity_directive(dir: &Directive, coord: &str) -> Result<()> {

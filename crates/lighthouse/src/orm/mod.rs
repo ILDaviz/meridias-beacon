@@ -10,12 +10,17 @@
 //! - [`bind`] implementing `@bind` (`BindDirective`, `BindDefinition`, `ModelBinding`,
 //!   `PendingBinding`, and `bind::validation`).
 
+pub mod batch_loader;
 pub mod bind;
 pub mod filters;
+pub mod models_loader;
+pub mod relations;
 
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -25,7 +30,12 @@ use serde_json::Value as JsonValue;
 
 use crate::error::{LighthouseError, Result};
 use crate::execution::{GraphQLObject, ResolvedValue};
+use crate::pagination::{
+    ConnectionField, PaginationArgs, PaginationType, PaginatorField, SimplePaginatorField,
+    ZeroPerPageLengthAwarePaginator, ZeroPerPagePaginator,
+};
 
+pub use batch_loader::{BatchKey, BatchLoaderRegistry, RelationBatchLoader};
 pub use bind::{
     BIND_DIRECTIVE_SDL, BindDefinition, BindDirective, ModelBinding, PendingBinding,
     collect_pending_bindings, resolve_bindings,
@@ -34,6 +44,26 @@ pub use filters::{
     BuilderInvocation, ModelFilter, QuerySpec, ScopeInvocation, apply_filters, extract_query_spec,
     filter_to_condition, json_to_db_value,
 };
+pub use models_loader::{
+    AggregateModelsLoader, CountModelsLoader, LoadedRelation, ModelsLoader, PaginatedModelsLoader,
+    SimpleModelsLoader,
+};
+pub use relations::{
+    AnnotatedObject, PivotObject, QueryCounter, RelationSpec, key_to_string, to_snake_case,
+};
+
+/// Boxed future returned by custom `@paginate(builder: "...")` callbacks.
+pub type BoxPaginatedFuture<'a> = Pin<Box<dyn Future<Output = Result<ResolvedValue>> + Send + 'a>>;
+
+/// Type-erased custom paginated builder callback for `@paginate(builder: "...")`.
+///
+/// Receives `(coerced_args, validated_pagination_args)` and returns a paginated [`ResolvedValue`].
+pub type PaginatedBuilderFn = Arc<
+    dyn Fn(BTreeMap<String, JsonValue>, PaginationArgs) -> BoxPaginatedFuture<'static>
+        + Send
+        + Sync
+        + 'static,
+>;
 
 /// Metadata describing a single database column on a [`GraphQLModel`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +205,21 @@ pub trait GraphQLModel: Model + GraphQLObject + Sized + 'static {
     /// Returns descriptors for ORM relations declared on this model (populated by `#[lighthouse::model]`).
     fn relations() -> Vec<RelationDescriptor> {
         Vec::new()
+    }
+
+    /// Returns enriched [`RelationSpec`]s (with key/pivot/through/morph overrides) for all relations.
+    ///
+    /// Defaults to converting [`Self::relations`] using Laravel naming conventions.
+    fn relation_specs() -> Vec<RelationSpec> {
+        Self::relations()
+            .into_iter()
+            .map(RelationSpec::from_descriptor)
+            .collect()
+    }
+
+    /// Returns the polymorphic type discriminator name (defaults to `Self::META.morph`).
+    fn morph_name() -> &'static str {
+        Self::META.morph
     }
 
     /// Returns `true` when this model manages `created_at` / `updated_at` timestamps.
@@ -435,6 +480,19 @@ pub trait ErasedModel: Send + Sync + fmt::Debug {
     /// Returns descriptors for ORM relations declared on this model.
     fn relations(&self) -> Vec<RelationDescriptor>;
 
+    /// Returns enriched [`RelationSpec`]s declared or registered on this model.
+    fn relation_specs(&self) -> Vec<RelationSpec>;
+
+    /// Looks up a single [`RelationSpec`] by exact relation name.
+    fn relation_spec(&self, name: &str) -> Option<RelationSpec> {
+        self.relation_specs()
+            .into_iter()
+            .find(|spec| spec.name == name)
+    }
+
+    /// Returns the polymorphic morph type name (e.g. `"post"`).
+    fn morph_name(&self) -> &'static str;
+
     /// Returns whether this model tracks timestamps.
     fn has_timestamps(&self) -> bool;
 
@@ -449,8 +507,27 @@ pub trait ErasedModel: Send + Sync + fmt::Debug {
         builders: BTreeMap<String, ErasedBuilderCallback>,
     ) -> Arc<dyn ErasedModel>;
 
+    /// Returns a cloned adapter enriched with additional runtime [`RelationSpec`] overrides.
+    fn with_relations(&self, relations: BTreeMap<String, RelationSpec>) -> Arc<dyn ErasedModel>;
+
     /// Executes an `@all`-style query using a full [`QuerySpec`].
     async fn query_all(&self, spec: &QuerySpec) -> Result<Vec<Arc<dyn GraphQLObject>>>;
+
+    /// Batch-fetches rows where `column IN (values)` together with `spec` constraints.
+    async fn fetch_by_column_in(
+        &self,
+        column: &str,
+        values: &[JsonValue],
+        spec: &QuerySpec,
+    ) -> Result<Vec<Arc<dyn GraphQLObject>>>;
+
+    /// Executes a paginated query (`PAGINATOR`, `SIMPLE`, or `CONNECTION`), honoring `first: 0`
+    /// zero-per-page fast paths without fetching rows.
+    async fn fetch_paginated(
+        &self,
+        spec: &QuerySpec,
+        pagination: &PaginationArgs,
+    ) -> Result<ResolvedValue>;
 
     /// Legacy convenience wrapper for `@all` delegating to [`ErasedModel::query_all`].
     async fn fetch_all(
@@ -511,6 +588,7 @@ pub struct ModelAdapter<M: GraphQLModel> {
     scopes: BTreeMap<String, ErasedScopeCallback>,
     global_scopes: BTreeMap<String, ErasedGlobalScopeCallback>,
     builders: BTreeMap<String, ErasedBuilderCallback>,
+    relations: BTreeMap<String, RelationSpec>,
     _marker: std::marker::PhantomData<fn() -> M>,
 }
 
@@ -525,6 +603,7 @@ impl<M: GraphQLModel> fmt::Debug for ModelAdapter<M> {
                 &self.global_scopes.keys().collect::<Vec<_>>(),
             )
             .field("builders", &self.builders.keys().collect::<Vec<_>>())
+            .field("relations", &self.relations.keys().collect::<Vec<_>>())
             .finish()
     }
 }
@@ -537,13 +616,18 @@ impl<M: GraphQLModel> Default for ModelAdapter<M> {
 
 impl<M: GraphQLModel> ModelAdapter<M> {
     /// Creates a new adapter for model `M`, automatically merging `inventory`-discovered
-    /// scopes, global scopes, and builders registered for `M::model_name()`.
+    /// scopes, global scopes, builders, and `M::relation_specs()`.
     #[must_use]
     pub fn new() -> Self {
         let target = M::model_name();
         let mut scopes: BTreeMap<String, ErasedScopeCallback> = BTreeMap::new();
         let mut global_scopes: BTreeMap<String, ErasedGlobalScopeCallback> = BTreeMap::new();
         let mut builders: BTreeMap<String, ErasedBuilderCallback> = BTreeMap::new();
+        let mut relations: BTreeMap<String, RelationSpec> = BTreeMap::new();
+
+        for spec in M::relation_specs() {
+            relations.insert(spec.name.clone(), spec);
+        }
 
         for reg in inventory::iter::<ScopeRegistration> {
             if (reg.model_name)() == target {
@@ -565,8 +649,16 @@ impl<M: GraphQLModel> ModelAdapter<M> {
             scopes,
             global_scopes,
             builders,
+            relations,
             _marker: std::marker::PhantomData,
         }
+    }
+
+    /// Registers (or overrides) a [`RelationSpec`] on this model adapter.
+    #[must_use]
+    pub fn with_relation(mut self, spec: RelationSpec) -> Self {
+        self.relations.insert(spec.name.clone(), spec);
+        self
     }
 
     /// Registers a no-argument query scope (`fn(Builder<M>) -> Builder<M>`).
@@ -714,6 +806,18 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
         M::relations()
     }
 
+    fn relation_specs(&self) -> Vec<RelationSpec> {
+        self.relations.values().cloned().collect()
+    }
+
+    fn relation_spec(&self, name: &str) -> Option<RelationSpec> {
+        self.relations.get(name).cloned()
+    }
+
+    fn morph_name(&self) -> &'static str {
+        M::morph_name()
+    }
+
     fn has_timestamps(&self) -> bool {
         M::has_timestamps()
     }
@@ -735,6 +839,12 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
         Arc::new(next)
     }
 
+    fn with_relations(&self, relations: BTreeMap<String, RelationSpec>) -> Arc<dyn ErasedModel> {
+        let mut next = self.clone();
+        next.relations.extend(relations);
+        Arc::new(next)
+    }
+
     async fn query_all(&self, spec: &QuerySpec) -> Result<Vec<Arc<dyn GraphQLObject>>> {
         let query = self.build_query(spec)?;
         let rows: Vec<M> = query
@@ -746,6 +856,134 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
             .into_iter()
             .map(|row| Arc::new(row) as Arc<dyn GraphQLObject>)
             .collect())
+    }
+
+    async fn fetch_by_column_in(
+        &self,
+        column: &str,
+        values: &[JsonValue],
+        spec: &QuerySpec,
+    ) -> Result<Vec<Arc<dyn GraphQLObject>>> {
+        if values.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut batch_spec = spec.clone();
+        batch_spec.filters.push(ModelFilter::In {
+            column: column.to_owned(),
+            values: values.to_vec(),
+        });
+        self.query_all(&batch_spec).await
+    }
+
+    async fn fetch_paginated(
+        &self,
+        spec: &QuerySpec,
+        pagination: &PaginationArgs,
+    ) -> Result<ResolvedValue> {
+        let mut base_spec = spec.clone();
+        base_spec.limit = None;
+
+        // Zero-per-page fast path (`first: 0` / `last: 0`): skip fetching any rows!
+        if pagination.is_zero_per_page() {
+            return match pagination.pagination_type {
+                PaginationType::Simple => {
+                    Ok(ZeroPerPagePaginator::new(pagination.page).to_resolved_value())
+                }
+                PaginationType::Paginator => {
+                    let total = self.fetch_count(&base_spec).await? as usize;
+                    Ok(ZeroPerPageLengthAwarePaginator::new(total, pagination.page)
+                        .to_paginator_value())
+                }
+                PaginationType::Connection => {
+                    let total = self.fetch_count(&base_spec).await? as usize;
+                    Ok(ZeroPerPageLengthAwarePaginator::new(total, pagination.page)
+                        .to_connection_value())
+                }
+            };
+        }
+
+        match pagination.pagination_type {
+            PaginationType::Simple => {
+                let window = pagination.resolve_window(None)?;
+                let fetch_limit = window.limit.saturating_add(1) as u64;
+                let query = self
+                    .build_query(&base_spec)?
+                    .offset(window.offset as u64)
+                    .limit(fetch_limit);
+                let mut rows: Vec<M> = query.get().await.map_err(|err| {
+                    LighthouseError::Execution(format!("Database simple pagination failed: {err}"))
+                })?;
+
+                let has_more = rows.len() > window.limit;
+                if has_more {
+                    rows.truncate(window.limit);
+                }
+                let items: Vec<ResolvedValue> = rows
+                    .into_iter()
+                    .map(|r| ResolvedValue::Object(Arc::new(r)))
+                    .collect();
+                Ok(SimplePaginatorField::build(
+                    items,
+                    has_more,
+                    pagination.per_page(),
+                    window.current_page,
+                ))
+            }
+            PaginationType::Paginator => {
+                let total = self.fetch_count(&base_spec).await? as usize;
+                let window = pagination.resolve_window(Some(total))?;
+                let query = self
+                    .build_query(&base_spec)?
+                    .offset(window.offset as u64)
+                    .limit(window.limit as u64);
+                let rows: Vec<M> = query.get().await.map_err(|err| {
+                    LighthouseError::Execution(format!("Database paginator query failed: {err}"))
+                })?;
+                let items: Vec<ResolvedValue> = rows
+                    .into_iter()
+                    .map(|r| ResolvedValue::Object(Arc::new(r)))
+                    .collect();
+                Ok(PaginatorField::build(
+                    items,
+                    total,
+                    pagination.per_page(),
+                    window.current_page,
+                ))
+            }
+            PaginationType::Connection => {
+                let total = self.fetch_count(&base_spec).await? as usize;
+                let window = pagination.resolve_window(Some(total))?;
+                let rows: Vec<M> = if window.limit == 0 {
+                    Vec::new()
+                } else {
+                    let query = self
+                        .build_query(&base_spec)?
+                        .offset(window.offset as u64)
+                        .limit(window.limit as u64);
+                    query.get().await.map_err(|err| {
+                        LighthouseError::Execution(format!(
+                            "Database connection pagination failed: {err}"
+                        ))
+                    })?
+                };
+                let count = rows.len();
+                let has_next = window.offset.saturating_add(count) < total;
+                let has_prev = window.offset > 0;
+                let items: Vec<ResolvedValue> = rows
+                    .into_iter()
+                    .map(|r| ResolvedValue::Object(Arc::new(r)))
+                    .collect();
+                Ok(ConnectionField::build(
+                    items,
+                    window.offset,
+                    total,
+                    pagination.per_page(),
+                    window.current_page,
+                    has_next,
+                    has_prev,
+                ))
+            }
+        }
     }
 
     async fn fetch_first(&self, spec: &QuerySpec) -> Result<Option<Arc<dyn GraphQLObject>>> {
@@ -909,10 +1147,26 @@ impl ErasedModelHandle {
     }
 }
 
-/// Registry mapping exact Rust/SDL model names to [`ErasedModel`] adapters.
-#[derive(Debug, Clone, Default)]
+/// Registry mapping exact Rust/SDL model names to [`ErasedModel`] adapters,
+/// polymorphic morph aliases, and custom `@paginate(builder: "...")` builders.
+#[derive(Clone, Default)]
 pub struct ModelRegistry {
     models: BTreeMap<String, Arc<dyn ErasedModel>>,
+    morph_map: BTreeMap<String, String>,
+    paginated_builders: BTreeMap<String, PaginatedBuilderFn>,
+}
+
+impl fmt::Debug for ModelRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelRegistry")
+            .field("models", &self.models.keys().collect::<Vec<_>>())
+            .field("morph_map", &self.morph_map)
+            .field(
+                "paginated_builders",
+                &self.paginated_builders.keys().collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 impl ModelRegistry {
@@ -924,7 +1178,7 @@ impl ModelRegistry {
 
     /// Creates a [`ModelRegistry`] populated with all `#[lighthouse::model]` types
     /// discovered via `inventory` (along with their `inventory`-discovered scopes,
-    /// global scopes, and builders).
+    /// global scopes, builders, and default morph aliases).
     #[must_use]
     pub fn from_inventory() -> Self {
         let mut out = Self::new();
@@ -932,15 +1186,15 @@ impl ModelRegistry {
             if let Some(meta) = (entry.metadata)()
                 && let Some(handle) = meta.downcast_ref::<ErasedModelHandle>()
             {
-                out.models
-                    .insert(entry.name.to_owned(), Arc::clone(&handle.0));
+                out.insert_model_and_default_morphs(entry.name.to_owned(), Arc::clone(&handle.0));
             }
         }
         out
     }
 
     /// Extracts all ORM-backed models from a [`crate::provider::LighthouseRegistry`] and
-    /// merges explicitly registered scopes, global scopes, and custom `@builder` callbacks.
+    /// merges explicitly registered scopes, global scopes, custom `@builder` callbacks,
+    /// relations, morph aliases, and custom `@paginate(builder: "...")` callbacks.
     #[must_use]
     pub fn from_lighthouse_registry(registry: &crate::provider::LighthouseRegistry) -> Self {
         let mut out = Self::new();
@@ -974,23 +1228,77 @@ impl ModelRegistry {
                         extra_builders,
                     );
                 }
-                out.models.insert(name.clone(), adapter);
+                if let Some(extra_relations) = registry.model_relations.get(name)
+                    && !extra_relations.is_empty()
+                {
+                    adapter = adapter.with_relations(extra_relations.clone());
+                }
+                out.insert_model_and_default_morphs(name.clone(), adapter);
             }
         }
+        for (alias, model_name) in &registry.morph_map {
+            out.morph_map.insert(alias.clone(), model_name.clone());
+        }
+        for (name, builder) in &registry.paginated_builders {
+            out.paginated_builders
+                .insert(name.clone(), Arc::clone(builder));
+        }
         out
+    }
+
+    fn insert_model_and_default_morphs(&mut self, name: String, adapter: Arc<dyn ErasedModel>) {
+        self.morph_map
+            .entry(adapter.morph_name().to_owned())
+            .or_insert_with(|| name.clone());
+        self.morph_map
+            .entry(name.clone())
+            .or_insert_with(|| name.clone());
+        self.morph_map
+            .entry(adapter.table_name().to_owned())
+            .or_insert_with(|| name.clone());
+        self.models.insert(name, adapter);
     }
 
     /// Explicitly registers (or overrides) a [`GraphQLModel`] type `M`.
     pub fn register<M: GraphQLModel>(&mut self) {
         let adapter: Arc<dyn ErasedModel> = Arc::new(ModelAdapter::<M>::new());
-        self.models
-            .insert(adapter.model_name().to_owned(), adapter);
+        self.insert_model_and_default_morphs(adapter.model_name().to_owned(), adapter);
     }
 
-    /// Explicitly registers a custom [`ErasedModel`] adapter (e.g. with explicit scopes/builders).
+    /// Explicitly registers a custom [`ErasedModel`] adapter (e.g. with explicit scopes/builders/relations).
     pub fn register_adapter(&mut self, adapter: Arc<dyn ErasedModel>) {
-        self.models
-            .insert(adapter.model_name().to_owned(), adapter);
+        self.insert_model_and_default_morphs(adapter.model_name().to_owned(), adapter);
+    }
+
+    /// Registers an explicit polymorphic morph alias (e.g. `"post"` -> `"Post"`).
+    pub fn register_morph(&mut self, morph_alias: impl Into<String>, model_name: impl Into<String>) {
+        self.morph_map.insert(morph_alias.into(), model_name.into());
+    }
+
+    /// Resolves a polymorphic `morph_type` string to its registered [`ErasedModel`].
+    #[must_use]
+    pub fn resolve_morph(&self, morph_type: &str) -> Option<&Arc<dyn ErasedModel>> {
+        if let Some(mapped) = self.morph_map.get(morph_type)
+            && let Some(model) = self.models.get(mapped)
+        {
+            return Some(model);
+        }
+        self.models.get(morph_type)
+    }
+
+    /// Registers a custom `@paginate(builder: "...")` callback.
+    pub fn register_paginated_builder(
+        &mut self,
+        name: impl Into<String>,
+        builder: PaginatedBuilderFn,
+    ) {
+        self.paginated_builders.insert(name.into(), builder);
+    }
+
+    /// Looks up a registered custom `@paginate(builder: "...")` callback.
+    #[must_use]
+    pub fn paginated_builder(&self, name: &str) -> Option<&PaginatedBuilderFn> {
+        self.paginated_builders.get(name)
     }
 
     /// Looks up a registered model by its exact name.

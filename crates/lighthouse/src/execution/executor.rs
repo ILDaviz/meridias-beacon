@@ -50,7 +50,8 @@ use super::value::{Resolved, ResolvedValue};
 use super::schema::{directive_bool_arg, directive_enum_or_string_arg};
 #[cfg(feature = "database")]
 use crate::orm::{
-    AggregateFunction, ErasedModel, ModelBinding, extract_query_spec, resolve_bindings,
+    AggregateFunction, BatchLoaderRegistry, ErasedModel, ModelBinding, extract_query_spec,
+    resolve_bindings,
 };
 
 /// Boxed future used for recursive selection-set execution.
@@ -286,6 +287,11 @@ async fn execute_inner(
         error_pool.push_raw(err);
     }
 
+    #[cfg(feature = "database")]
+    let batch_registry = schema
+        .effective_batchload_relations()
+        .then(BatchLoaderRegistry::new);
+
     let data = execute_selection_set(
         schema,
         &doc,
@@ -296,6 +302,8 @@ async fn execute_inner(
         &context,
         Vec::new(),
         &error_pool,
+        #[cfg(feature = "database")]
+        batch_registry.as_ref(),
         debug,
     )
     .await;
@@ -333,6 +341,7 @@ fn execute_selection_set<'a>(
     context: &'a Arc<dyn GraphQLContext>,
     path: Vec<JsonValue>,
     error_pool: &'a ErrorPool,
+    #[cfg(feature = "database")] batch_registry: Option<&'a BatchLoaderRegistry>,
     debug: bool,
 ) -> BoxExecFuture<'a, JsonValue> {
     Box::pin(async move {
@@ -398,6 +407,8 @@ fn execute_selection_set<'a>(
                 variables,
                 context,
                 &field_path,
+                #[cfg(feature = "database")]
+                batch_registry,
             )
             .await
             {
@@ -409,6 +420,60 @@ fn execute_selection_set<'a>(
                 }
             };
 
+            #[cfg(feature = "database")]
+            let resolved = match super::batching::apply_eager_load_directives(
+                schema,
+                field,
+                resolved,
+                batch_registry,
+            )
+            .await
+            {
+                Ok(val) => val,
+                Err(err) => {
+                    error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+                    map.insert(response_key, JsonValue::Null);
+                    continue;
+                }
+            };
+
+            #[cfg(not(feature = "database"))]
+            if !field.definition.directives.has("mock")
+                && let Some(eager_dir) = field.definition.directives.iter().find(|d| {
+                    matches!(
+                        d.name.as_str(),
+                        "with" | "withCount" | "withRelation" | "lazyLoad"
+                    )
+                })
+            {
+                let err = LighthouseError::directive(format!(
+                    "@{} on field `{}` requires the `database` feature on `lighthouse`",
+                    eager_dir.name, field.name
+                ));
+                error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+                map.insert(response_key, JsonValue::Null);
+                continue;
+            }
+
+            #[cfg(feature = "database")]
+            if let Some(reg) = batch_registry
+                && !field.selection_set.selections.is_empty()
+                && let Err(err) = super::batching::prime_selection_cohorts_for_value(
+                    schema,
+                    doc,
+                    &field.selection_set,
+                    &resolved,
+                    variables,
+                    context,
+                    reg,
+                )
+                .await
+            {
+                error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+                map.insert(response_key, JsonValue::Null);
+                continue;
+            }
+
             let completed = complete_value(
                 schema,
                 doc,
@@ -418,6 +483,8 @@ fn execute_selection_set<'a>(
                 context,
                 field_path,
                 error_pool,
+                #[cfg(feature = "database")]
+                batch_registry,
                 debug,
             )
             .await;
@@ -438,6 +505,7 @@ fn complete_value<'a>(
     context: &'a Arc<dyn GraphQLContext>,
     path: Vec<JsonValue>,
     error_pool: &'a ErrorPool,
+    #[cfg(feature = "database")] batch_registry: Option<&'a BatchLoaderRegistry>,
     debug: bool,
 ) -> BoxExecFuture<'a, JsonValue> {
     Box::pin(async move {
@@ -457,6 +525,8 @@ fn complete_value<'a>(
                         context,
                         item_path,
                         error_pool,
+                        #[cfg(feature = "database")]
+                        batch_registry,
                         debug,
                     )
                     .await;
@@ -478,6 +548,8 @@ fn complete_value<'a>(
                     context,
                     path,
                     error_pool,
+                    #[cfg(feature = "database")]
+                    batch_registry,
                     debug,
                 )
                 .await
@@ -529,6 +601,7 @@ fn serialize_leaf_value(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_field_with_middleware(
     schema: &ExecutableSchema,
     parent_type: &NamedType,
@@ -537,6 +610,7 @@ async fn resolve_field_with_middleware(
     variables: &JsonMap<String, JsonValue>,
     context: &Arc<dyn GraphQLContext>,
     path: &[JsonValue],
+    #[cfg(feature = "database")] batch_registry: Option<&BatchLoaderRegistry>,
 ) -> Result<ResolvedValue> {
     let argument_set =
         prepare_field_arguments(schema, parent_type.as_str(), field, variables, context.as_ref())
@@ -616,6 +690,8 @@ async fn resolve_field_with_middleware(
             client_directives,
             #[cfg(feature = "database")]
             bound_models,
+            #[cfg(feature = "database")]
+            batch_registry,
             context,
             path,
         )
@@ -661,6 +737,8 @@ async fn resolve_field_with_middleware(
             parent_type,
             field,
             info_template,
+            #[cfg(feature = "database")]
+            batch_registry,
         )
         .await?
     };
@@ -676,11 +754,21 @@ fn run_middleware_chain<'a>(
     parent_type: &'a NamedType,
     field: &'a Field,
     mut info_template: ResolveInfo,
+    #[cfg(feature = "database")] batch_registry: Option<&'a BatchLoaderRegistry>,
 ) -> BoxExecFuture<'a, Result<ResolvedValue>> {
     Box::pin(async move {
         if let Some((first, rest)) = middlewares.split_first() {
             let next = NextField::new(move |fv| {
-                run_middleware_chain(rest, fv, schema, parent_type, field, info_template)
+                run_middleware_chain(
+                    rest,
+                    fv,
+                    schema,
+                    parent_type,
+                    field,
+                    info_template,
+                    #[cfg(feature = "database")]
+                    batch_registry,
+                )
             });
             first.handle_field(field_value, next).await
         } else {
@@ -696,6 +784,8 @@ fn run_middleware_chain<'a>(
                 info_template.client_directives.clone(),
                 #[cfg(feature = "database")]
                 info_template.bound_models,
+                #[cfg(feature = "database")]
+                batch_registry,
                 &info_template.context,
                 &info_template.path,
             )
@@ -717,6 +807,7 @@ async fn resolve_terminal_field(
     variables: &JsonMap<String, JsonValue>,
     client_directives: Vec<crate::directives::types::ClientDirective>,
     #[cfg(feature = "database")] bound_models: BTreeMap<String, ModelBinding>,
+    #[cfg(feature = "database")] batch_registry: Option<&BatchLoaderRegistry>,
     context: &Arc<dyn GraphQLContext>,
     path: &[JsonValue],
 ) -> Resolved {
@@ -795,7 +886,7 @@ async fn resolve_terminal_field(
         return Resolved::sync(resolver(parent.clone(), info).await);
     }
 
-    // 4. Fase 5 ORM query directives (`@all`, `@find`, `@first`, `@count`, `@aggregate`)
+    // 4. Fase 5 & 6 ORM query, pagination, and relation directives
     if let Some(all_dir) = field.definition.directives.get("all") {
         return Resolved::sync(resolve_all_directive(schema, field, all_dir, &argument_set).await);
     }
@@ -806,12 +897,100 @@ async fn resolve_terminal_field(
         return Resolved::sync(resolve_first_directive(schema, field, first_dir, &argument_set).await);
     }
     if let Some(count_dir) = field.definition.directives.get("count") {
-        return Resolved::sync(resolve_count_directive(schema, field, count_dir, &argument_set).await);
+        return Resolved::sync(
+            resolve_count_directive(
+                schema,
+                parent_type.as_str(),
+                field,
+                count_dir,
+                parent,
+                &argument_set,
+                &args,
+                #[cfg(feature = "database")]
+                batch_registry,
+            )
+            .await,
+        );
     }
     if let Some(agg_dir) = field.definition.directives.get("aggregate") {
         return Resolved::sync(
-            resolve_aggregate_directive(schema, field, agg_dir, &argument_set).await,
+            resolve_aggregate_directive(
+                schema,
+                parent_type.as_str(),
+                field,
+                agg_dir,
+                parent,
+                &argument_set,
+                &args,
+                #[cfg(feature = "database")]
+                batch_registry,
+            )
+            .await,
         );
+    }
+    if let Some(paginate_dir) = field.definition.directives.get("paginate") {
+        #[cfg(feature = "database")]
+        {
+            return Resolved::sync(
+                super::batching::resolve_paginate_directive(
+                    schema,
+                    field,
+                    paginate_dir,
+                    &argument_set,
+                    &args,
+                )
+                .await,
+            );
+        }
+        #[cfg(not(feature = "database"))]
+        {
+            let _ = paginate_dir;
+            return Resolved::sync(Err(LighthouseError::directive(format!(
+                "@paginate on field `{}` requires the `database` feature on `lighthouse`",
+                field.name
+            ))));
+        }
+    }
+    #[cfg(feature = "database")]
+    if let Some((rel_dir, rel_kind)) =
+        super::batching::find_relation_directive(&field.definition.directives)
+    {
+        return Resolved::sync(
+            super::batching::resolve_relation_directive(
+                schema,
+                parent_type.as_str(),
+                field,
+                rel_dir,
+                rel_kind,
+                parent,
+                &argument_set,
+                &args,
+                batch_registry,
+            )
+            .await,
+        );
+    }
+    #[cfg(not(feature = "database"))]
+    if let Some(rel_dir) = field.definition.directives.iter().find(|d| {
+        matches!(
+            d.name.as_str(),
+            "belongsTo"
+                | "hasOne"
+                | "hasMany"
+                | "belongsToMany"
+                | "hasOneThrough"
+                | "hasManyThrough"
+                | "morphTo"
+                | "morphOne"
+                | "morphMany"
+                | "morphToMany"
+                | "morphedByMany"
+        )
+    }) {
+        return Resolved::sync(Err(LighthouseError::directive(format!(
+            "@{} on field `{}` requires the `database` feature on `lighthouse`",
+            rel_dir.name, field.name
+        ))));
     }
 
     // 5. Registered custom resolver by namespace, coordinate (`Type.field`), or field name
@@ -922,7 +1101,7 @@ async fn dispatch_field_events(
     Ok(())
 }
 
-async fn prepare_field_arguments(
+pub(super) async fn prepare_field_arguments(
     schema: &ExecutableSchema,
     parent_type: &str,
     field: &Field,
@@ -1258,19 +1437,31 @@ async fn resolve_first_directive(
 }
 
 #[cfg(feature = "database")]
+#[allow(clippy::too_many_arguments)]
 async fn resolve_count_directive(
     schema: &ExecutableSchema,
+    parent_type: &str,
     field: &Field,
     count_dir: &apollo_compiler::ast::Directive,
+    parent: &ResolvedValue,
     argument_set: &ArgumentSet,
+    args: &ArgumentMap,
+    batch_registry: Option<&BatchLoaderRegistry>,
 ) -> Result<ResolvedValue> {
-    if directive_string_arg(count_dir, "relation").is_some()
+    if let Some(relation_name) = directive_string_arg(count_dir, "relation")
         && directive_string_arg(count_dir, "model").is_none()
     {
-        return Err(LighthouseError::directive(format!(
-            "@count(relation: ...) on field `{}` requires relation support (Fase 6)",
-            field.name
-        )));
+        return super::batching::resolve_relation_count_directive(
+            schema,
+            parent_type,
+            field,
+            &relation_name,
+            parent,
+            argument_set,
+            args,
+            batch_registry,
+        )
+        .await;
     }
     let model = resolve_model_for_directive(schema, field, count_dir, false)?;
     let spec = extract_query_spec(&field.definition.directives, argument_set, model.primary_key())?;
@@ -1279,21 +1470,17 @@ async fn resolve_count_directive(
 }
 
 #[cfg(feature = "database")]
+#[allow(clippy::too_many_arguments)]
 async fn resolve_aggregate_directive(
     schema: &ExecutableSchema,
+    parent_type: &str,
     field: &Field,
     agg_dir: &apollo_compiler::ast::Directive,
+    parent: &ResolvedValue,
     argument_set: &ArgumentSet,
+    args: &ArgumentMap,
+    batch_registry: Option<&BatchLoaderRegistry>,
 ) -> Result<ResolvedValue> {
-    if directive_string_arg(agg_dir, "relation").is_some()
-        && directive_string_arg(agg_dir, "model").is_none()
-    {
-        return Err(LighthouseError::directive(format!(
-            "@aggregate(relation: ...) on field `{}` requires relation support (Fase 6)",
-            field.name
-        )));
-    }
-    let model = resolve_model_for_directive(schema, field, agg_dir, false)?;
     let column = directive_string_arg(agg_dir, "column").ok_or_else(|| {
         LighthouseError::directive(format!(
             "@aggregate on field `{}` requires a `column` argument",
@@ -1307,6 +1494,25 @@ async fn resolve_aggregate_directive(
         ))
     })?;
     let function = AggregateFunction::from_graphql_name(&fn_raw)?;
+
+    if let Some(relation_name) = directive_string_arg(agg_dir, "relation")
+        && directive_string_arg(agg_dir, "model").is_none()
+    {
+        return super::batching::resolve_relation_aggregate_directive(
+            schema,
+            parent_type,
+            field,
+            &relation_name,
+            function,
+            &column,
+            parent,
+            argument_set,
+            args,
+            batch_registry,
+        )
+        .await;
+    }
+    let model = resolve_model_for_directive(schema, field, agg_dir, false)?;
     let spec = extract_query_spec(&field.definition.directives, argument_set, model.primary_key())?;
     let value = model.fetch_aggregate(function, &column, &spec).await?;
     Ok(ResolvedValue::from_json(value))
@@ -1352,11 +1558,15 @@ async fn resolve_first_directive(
 }
 
 #[cfg(not(feature = "database"))]
+#[allow(clippy::too_many_arguments)]
 async fn resolve_count_directive(
     _schema: &ExecutableSchema,
+    _parent_type: &str,
     field: &Field,
     _count_dir: &apollo_compiler::ast::Directive,
+    _parent: &ResolvedValue,
     _argument_set: &ArgumentSet,
+    _args: &ArgumentMap,
 ) -> Result<ResolvedValue> {
     Err(LighthouseError::directive(format!(
         "@count on field `{}` requires the `database` feature on `lighthouse`",
@@ -1365,11 +1575,15 @@ async fn resolve_count_directive(
 }
 
 #[cfg(not(feature = "database"))]
+#[allow(clippy::too_many_arguments)]
 async fn resolve_aggregate_directive(
     _schema: &ExecutableSchema,
+    _parent_type: &str,
     field: &Field,
     _agg_dir: &apollo_compiler::ast::Directive,
+    _parent: &ResolvedValue,
     _argument_set: &ArgumentSet,
+    _args: &ArgumentMap,
 ) -> Result<ResolvedValue> {
     Err(LighthouseError::directive(format!(
         "@aggregate on field `{}` requires the `database` feature on `lighthouse`",
@@ -1377,7 +1591,7 @@ async fn resolve_aggregate_directive(
     )))
 }
 
-fn is_field_visible(schema: &ExecutableSchema, field: &Field) -> bool {
+pub(super) fn is_field_visible(schema: &ExecutableSchema, field: &Field) -> bool {
     let env = schema.app_env();
     if !is_ast_element_visible(&field.definition.directives, env) {
         return false;
@@ -1401,13 +1615,14 @@ fn record_field_deprecation(schema: &ExecutableSchema, parent_type: &str, field:
     }
 }
 
-async fn resolve_runtime_type(
+pub(super) async fn resolve_runtime_type(
     schema: &ExecutableSchema,
     selection_ty: &NamedType,
     parent: &ResolvedValue,
 ) -> Result<String> {
     let ty_name = selection_ty.as_str();
     match schema.schema().types.get(ty_name) {
+        Some(ExtendedType::Object(_)) => return Ok(ty_name.to_owned()),
         Some(ExtendedType::Interface(iface)) => {
             let resolver_key = iface
                 .directives
@@ -1422,6 +1637,11 @@ async fn resolve_runtime_type(
                 && let Some(resolved) = tr.resolve_type(parent, ty_name).await?
             {
                 return Ok(resolved);
+            }
+            if let ResolvedValue::Object(obj) = parent
+                && let Some(matched) = find_concrete_type_for_object(schema, obj.type_name(), Some(ty_name), None)
+            {
+                return Ok(matched);
             }
         }
         Some(ExtendedType::Union(union_ty)) => {
@@ -1439,13 +1659,59 @@ async fn resolve_runtime_type(
             {
                 return Ok(resolved);
             }
+            if let ResolvedValue::Object(obj) = parent
+                && let Some(matched) =
+                    find_concrete_type_for_object(schema, obj.type_name(), None, Some(union_ty))
+            {
+                return Ok(matched);
+            }
         }
         _ => {}
     }
     Ok(parent_type_name(parent, ty_name).to_owned())
 }
 
-fn collect_fields<'doc>(
+fn find_concrete_type_for_object(
+    schema: &ExecutableSchema,
+    rust_type_name: &str,
+    interface_name: Option<&str>,
+    union_ty: Option<&apollo_compiler::schema::UnionType>,
+) -> Option<String> {
+    let matches_container = |obj: &apollo_compiler::schema::ObjectType| {
+        if let Some(iface) = interface_name {
+            return obj
+                .implements_interfaces
+                .iter()
+                .any(|i| i.name.as_str() == iface);
+        }
+        if let Some(u) = union_ty {
+            return u.members.iter().any(|m| m.name.as_str() == obj.name.as_str());
+        }
+        true
+    };
+
+    if let Some(ExtendedType::Object(obj)) = schema.schema().types.get(rust_type_name)
+        && matches_container(obj)
+    {
+        return Some(rust_type_name.to_owned());
+    }
+
+    for (name, ty) in &schema.schema().types {
+        if let ExtendedType::Object(obj) = ty
+            && matches_container(obj)
+            && obj
+                .directives
+                .get("model")
+                .and_then(|d| directive_string_arg(&d.node, "class"))
+                .is_some_and(|class| class == rust_type_name)
+        {
+            return Some(name.as_str().to_owned());
+        }
+    }
+    None
+}
+
+pub(super) fn collect_fields<'doc>(
     schema: &Schema,
     doc: &'doc Valid<ExecutableDocument>,
     selection_set: &'doc SelectionSet,

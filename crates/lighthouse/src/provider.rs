@@ -13,7 +13,7 @@ use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 use serde_json::Value;
 
-use crate::config::{LighthouseConfig, SecurityConfig};
+use crate::config::{LighthouseConfig, PaginationConfig, SecurityConfig};
 use crate::directives::{
     ComplexityResolverDirective, FieldMiddleware, MockResolverService, TypeResolver,
 };
@@ -270,6 +270,19 @@ pub struct LighthouseRegistry {
     /// Explicitly registered custom `@builder` callbacks keyed by `model_name -> method_name`.
     #[cfg(feature = "database")]
     pub model_builders: BTreeMap<String, BTreeMap<String, crate::orm::ErasedBuilderCallback>>,
+    /// Explicitly registered [`RelationSpec`](crate::orm::RelationSpec) overrides keyed by `model_name -> relation_name`.
+    #[cfg(feature = "database")]
+    pub model_relations: BTreeMap<String, BTreeMap<String, crate::orm::RelationSpec>>,
+    /// Polymorphic morph aliases mapping `morph_type` -> exact registered model name.
+    #[cfg(feature = "database")]
+    pub morph_map: BTreeMap<String, String>,
+    /// Explicitly registered custom `@paginate(builder: "...")` callbacks.
+    #[cfg(feature = "database")]
+    pub paginated_builders: BTreeMap<String, crate::orm::PaginatedBuilderFn>,
+    /// Active pagination defaults (`default_count`, `max_count`).
+    pub pagination: PaginationConfig,
+    /// Whether relation batch loading (anti-N+1) is enabled.
+    pub batchload_relations: bool,
     /// Registered policies keyed by exact name.
     pub policies: BTreeMap<String, ComponentEntry>,
     /// Registered directives keyed by exact name.
@@ -325,6 +338,14 @@ impl Default for LighthouseRegistry {
             model_global_scopes: BTreeMap::new(),
             #[cfg(feature = "database")]
             model_builders: BTreeMap::new(),
+            #[cfg(feature = "database")]
+            model_relations: BTreeMap::new(),
+            #[cfg(feature = "database")]
+            morph_map: BTreeMap::new(),
+            #[cfg(feature = "database")]
+            paginated_builders: BTreeMap::new(),
+            pagination: PaginationConfig::default(),
+            batchload_relations: true,
             policies: BTreeMap::new(),
             directives: BTreeMap::new(),
             scalars: BTreeMap::new(),
@@ -408,6 +429,8 @@ pub struct LighthouseServiceProvider {
     inline_schema: Option<String>,
     config_override: Option<LighthouseConfig>,
     security_override: Option<SecurityConfig>,
+    pagination_override: Option<PaginationConfig>,
+    batchload_relations_override: Option<bool>,
     app_env_override: Option<String>,
     upload_local_root: Option<PathBuf>,
     auto_discovery: bool,
@@ -418,6 +441,12 @@ pub struct LighthouseServiceProvider {
     model_global_scopes: BTreeMap<String, BTreeMap<String, crate::orm::ErasedGlobalScopeCallback>>,
     #[cfg(feature = "database")]
     model_builders: BTreeMap<String, BTreeMap<String, crate::orm::ErasedBuilderCallback>>,
+    #[cfg(feature = "database")]
+    model_relations: BTreeMap<String, BTreeMap<String, crate::orm::RelationSpec>>,
+    #[cfg(feature = "database")]
+    morph_map: BTreeMap<String, String>,
+    #[cfg(feature = "database")]
+    paginated_builders: BTreeMap<String, crate::orm::PaginatedBuilderFn>,
     policies: Vec<ComponentEntry>,
     directives: Vec<ComponentEntry>,
     scalars: Vec<ComponentEntry>,
@@ -469,6 +498,8 @@ impl LighthouseServiceProvider {
             inline_schema: None,
             config_override: None,
             security_override: None,
+            pagination_override: None,
+            batchload_relations_override: None,
             app_env_override: None,
             upload_local_root: None,
             auto_discovery: true,
@@ -479,6 +510,12 @@ impl LighthouseServiceProvider {
             model_global_scopes: BTreeMap::new(),
             #[cfg(feature = "database")]
             model_builders: BTreeMap::new(),
+            #[cfg(feature = "database")]
+            model_relations: BTreeMap::new(),
+            #[cfg(feature = "database")]
+            morph_map: BTreeMap::new(),
+            #[cfg(feature = "database")]
+            paginated_builders: BTreeMap::new(),
             policies: Vec::new(),
             directives: Vec::new(),
             scalars: Vec::new(),
@@ -713,6 +750,83 @@ impl LighthouseServiceProvider {
             .entry(M::model_name().to_owned())
             .or_default()
             .insert(name.into(), cb);
+        self
+    }
+
+    /// Explicitly registers a [`RelationSpec`](crate::orm::RelationSpec) override on model `M`.
+    #[cfg(feature = "database")]
+    #[must_use]
+    pub fn register_relation<M: crate::orm::GraphQLModel>(
+        mut self,
+        spec: crate::orm::RelationSpec,
+    ) -> Self {
+        self.model_relations
+            .entry(M::model_name().to_owned())
+            .or_default()
+            .insert(spec.name.clone(), spec);
+        self
+    }
+
+    /// Explicitly registers a [`RelationSpec`](crate::orm::RelationSpec) override by exact model name.
+    #[cfg(feature = "database")]
+    #[must_use]
+    pub fn register_relation_for(
+        mut self,
+        model_name: impl Into<String>,
+        spec: crate::orm::RelationSpec,
+    ) -> Self {
+        self.model_relations
+            .entry(model_name.into())
+            .or_default()
+            .insert(spec.name.clone(), spec);
+        self
+    }
+
+    /// Registers a polymorphic morph alias (e.g. `"post"` -> `"Post"`) for `@morphTo`.
+    #[cfg(feature = "database")]
+    #[must_use]
+    pub fn register_morph_type(
+        mut self,
+        alias: impl Into<String>,
+        model_name: impl Into<String>,
+    ) -> Self {
+        self.morph_map.insert(alias.into(), model_name.into());
+        self
+    }
+
+    /// Registers a custom `@paginate(builder: "...")` async pagination callback.
+    #[cfg(feature = "database")]
+    #[must_use]
+    pub fn register_paginated_builder<F, Fut>(
+        mut self,
+        name: impl Into<String>,
+        builder: F,
+    ) -> Self
+    where
+        F: Fn(BTreeMap<String, Value>, crate::pagination::PaginationArgs) -> Fut
+            + Send
+            + Sync
+            + 'static,
+        Fut: Future<Output = Result<ResolvedValue>> + Send + 'static,
+    {
+        self.paginated_builders.insert(
+            name.into(),
+            Arc::new(move |args, pagination| Box::pin(builder(args, pagination))),
+        );
+        self
+    }
+
+    /// Overrides default pagination settings (`default_count`, `max_count`).
+    #[must_use]
+    pub fn pagination(mut self, pagination: PaginationConfig) -> Self {
+        self.pagination_override = Some(pagination);
+        self
+    }
+
+    /// Enables or disables anti-N+1 relation batch loading (`true` by default).
+    #[must_use]
+    pub fn batchload_relations(mut self, enabled: bool) -> Self {
+        self.batchload_relations_override = Some(enabled);
         self
     }
 
@@ -966,6 +1080,31 @@ impl LighthouseServiceProvider {
                     .or_default()
                     .extend(builders.iter().map(|(k, v)| (k.clone(), Arc::clone(v))));
             }
+            for (model_name, relations) in &self.model_relations {
+                registry
+                    .model_relations
+                    .entry(model_name.clone())
+                    .or_default()
+                    .extend(relations.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+            for (alias, model_name) in &self.morph_map {
+                registry.morph_map.insert(alias.clone(), model_name.clone());
+            }
+            for (name, builder) in &self.paginated_builders {
+                registry
+                    .paginated_builders
+                    .insert(name.clone(), Arc::clone(builder));
+            }
+        }
+        if let Some(pag) = &self.pagination_override {
+            registry.pagination = pag.clone();
+        } else if let Some(cfg) = &self.config_override {
+            registry.pagination = cfg.pagination.clone();
+        }
+        if let Some(bl) = self.batchload_relations_override {
+            registry.batchload_relations = bl;
+        } else if let Some(cfg) = &self.config_override {
+            registry.batchload_relations = cfg.batchload_relations;
         }
         for entry in &self.policies {
             registry.policies.insert(entry.name.clone(), entry.clone());
@@ -1046,6 +1185,14 @@ impl ServiceProvider for LighthouseServiceProvider {
         if let Some(security) = &self.security_override {
             config.section_mut::<LighthouseConfig>().security = security.clone();
         }
+
+        if let Some(pagination) = &self.pagination_override {
+            config.section_mut::<LighthouseConfig>().pagination = pagination.clone();
+        }
+
+        if let Some(batchload) = self.batchload_relations_override {
+            config.section_mut::<LighthouseConfig>().batchload_relations = batchload;
+        }
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -1053,8 +1200,15 @@ impl ServiceProvider for LighthouseServiceProvider {
         if self.app_env_override.is_none() {
             registry.app_env = app.config().app.env.as_str().to_owned();
         }
+        let cfg = app.config().section::<LighthouseConfig>();
         if self.security_override.is_none() {
-            registry.security = app.config().section::<LighthouseConfig>().security.clone();
+            registry.security = cfg.security.clone();
+        }
+        if self.pagination_override.is_none() {
+            registry.pagination = cfg.pagination.clone();
+        }
+        if self.batchload_relations_override.is_none() {
+            registry.batchload_relations = cfg.batchload_relations;
         }
         app.instance(registry.mocks.clone());
         app.instance(registry.events.clone());

@@ -6,8 +6,8 @@
 
 | Area | Totale in `nuwave/lighthouse` | Stato |
 | :--- | :--- | :--- |
-| Fasi di sviluppo | 13 fasi (Fase 0 → Fase 12) + Milestone 0.5 (Vertical Slice ORM) | 7 / 14 |
-| Direttive SDL built-in | **119 direttive** | 54 / 119 |
+| Fasi di sviluppo | 13 fasi (Fase 0 → Fase 12) + Milestone 0.5 (Vertical Slice ORM) | 8 / 14 |
+| Direttive SDL built-in | **119 direttive** | 70 / 119 |
 | Eventi lifecycle | 12 eventi (`StartRequest` → `EndRequest`) | 12 / 12 |
 | Scalari built-in | 6 scalari (`Date`, `DateTime`, `DateTimeTz`, `DateTimeUtc`, `Upload`, `DateScalar` base) | 6 / 6 |
 | Comandi CLI (`lighthouse:*`) | 16 comandi eseguibili + generatori base & stubs | 0 / 16 |
@@ -244,39 +244,39 @@
 
 ## Fase 6 — Relazioni, Prevenzione N+1 (BatchLoader) & Paginazione
 
-- [ ] **Infrastruttura Batching anti-N+1**
-  - [ ] `BatchLoaderRegistry` (per richiesta GraphQL, key deterministica per campo/argomenti/selezione)
-  - [ ] `RelationBatchLoader`
-  - [ ] `ModelsLoader` trait + implementazioni:
-    - [ ] `SimpleModelsLoader`
-    - [ ] `CountModelsLoader`
-    - [ ] `AggregateModelsLoader`
-    - [ ] `PaginatedModelsLoader`
-- [ ] **Tutte le Direttive Relazionali & Eager Loading**
-  - [ ] `@belongsTo`
-  - [ ] `@hasOne`
-  - [ ] `@hasMany` (con supporto `type: PAGINATOR | SIMPLE | CONNECTION`, `@where`, `@orderBy`, `@limit`)
-  - [ ] `@belongsToMany` (incl. accesso dati `pivot` e `edge`)
-  - [ ] `@hasOneThrough`
-  - [ ] `@hasManyThrough`
-  - [ ] `@morphTo`
-  - [ ] `@morphOne`
-  - [ ] `@morphMany`
-  - [ ] `@morphToMany`
-  - [ ] `@morphedByMany`
-  - [ ] `@with` (eager loading esplicito di relazioni prima della risoluzione)
-  - [ ] `@withCount` (eager loading conteggio relazioni)
-  - [ ] `@withRelation` (base/custom eager loading relazione)
-  - [ ] `@lazyLoad` (lazy eager loading dopo la risoluzione del modello)
-- [ ] **Paginazione Completa (`@paginate`)**
-  - [ ] `PaginationType`: `PAGINATOR`, `SIMPLE`, `CONNECTION`
-  - [ ] `PaginationManipulator` (generazione automatica in AST di `*Paginator`, `PaginatorInfo`, `*SimplePaginator`, `SimplePaginatorInfo`, `*Connection`, `*Edge`, `PageInfo`)
-  - [ ] `PaginatorField` & `SimplePaginatorField`
-  - [ ] `ConnectionField` & `Cursor` (encode/decode cursore Relay base64, `first`/`after`, `last`/`before`)
-  - [ ] `PaginationArgs` (`defaultCount`, `maxCount`)
-  - [ ] `ZeroPerPagePaginator` & `ZeroPerPageLengthAwarePaginator` (`first: 0` restituisce metadata `total` senza righe)
-  - [ ] Paginazione su root query, relazioni `@hasMany`/`@belongsToMany`/`@morphMany` e custom builder
-- [ ] **Criterio di completamento Fase 6**: Test di conteggio query SQL reali (verifica 2 query invece di N+1 su alberi annidati), test su tutte le 11 relazioni incluse polimorfiche e pivot, e test su tutti e 3 i tipi di paginazione.
+- [x] **Infrastruttura Batching anti-N+1**
+  - [x] `BatchLoaderRegistry` (per richiesta GraphQL, key deterministica per campo/argomenti/selezione)
+  - [x] `RelationBatchLoader`
+  - [x] `ModelsLoader` trait + implementazioni:
+    - [x] `SimpleModelsLoader`
+    - [x] `CountModelsLoader`
+    - [x] `AggregateModelsLoader`
+    - [x] `PaginatedModelsLoader`
+- [x] **Tutte le Direttive Relazionali & Eager Loading**
+  - [x] `@belongsTo`
+  - [x] `@hasOne`
+  - [x] `@hasMany` (con supporto `type: PAGINATOR | SIMPLE | CONNECTION`, `@where`, `@orderBy`, `@limit`)
+  - [x] `@belongsToMany` (incl. accesso dati `pivot` e `edge`)
+  - [x] `@hasOneThrough`
+  - [x] `@hasManyThrough`
+  - [x] `@morphTo`
+  - [x] `@morphOne`
+  - [x] `@morphMany`
+  - [x] `@morphToMany`
+  - [x] `@morphedByMany`
+  - [x] `@with` (eager loading esplicito di relazioni prima della risoluzione)
+  - [x] `@withCount` (eager loading conteggio relazioni)
+  - [x] `@withRelation` (base/custom eager loading relazione)
+  - [x] `@lazyLoad` (lazy eager loading dopo la risoluzione del modello)
+- [x] **Paginazione Completa (`@paginate`)**
+  - [x] `PaginationType`: `PAGINATOR`, `SIMPLE`, `CONNECTION`
+  - [x] `PaginationManipulator` (generazione automatica in AST di `*Paginator`, `PaginatorInfo`, `*SimplePaginator`, `SimplePaginatorInfo`, `*Connection`, `*Edge`, `PageInfo`)
+  - [x] `PaginatorField` & `SimplePaginatorField`
+  - [x] `ConnectionField` & `Cursor` (encode/decode cursore Relay base64, `first`/`after`, `last`/`before`)
+  - [x] `PaginationArgs` (`defaultCount`, `maxCount`)
+  - [x] `ZeroPerPagePaginator` & `ZeroPerPageLengthAwarePaginator` (`first: 0` restituisce metadata `total` senza righe)
+  - [x] Paginazione su root query, relazioni `@hasMany`/`@belongsToMany`/`@morphMany` e custom builder
+- [x] **Criterio di completamento Fase 6**: Test di conteggio query SQL reali (verifica 2 query invece di N+1 su alberi annidati), test su tutte le 11 relazioni incluse polimorfiche e pivot, e test su tutti e 3 i tipi di paginazione.
 
 ---
 
@@ -485,24 +485,24 @@
 
 ### 3. Ordinamento & Paginazione (2)
 - [ ] `@orderBy` (Fase 8)
-- [ ] `@paginate` (Fase 6)
+- [x] `@paginate` (Fase 6)
 
 ### 4. Relazioni & Eager Loading (15)
-- [ ] `@belongsTo` (Fase 6)
-- [ ] `@hasOne` (Fase 6)
-- [ ] `@hasMany` (Fase 6)
-- [ ] `@belongsToMany` (Fase 6)
-- [ ] `@hasOneThrough` (Fase 6)
-- [ ] `@hasManyThrough` (Fase 6)
-- [ ] `@morphTo` (Fase 6)
-- [ ] `@morphOne` (Fase 6)
-- [ ] `@morphMany` (Fase 6)
-- [ ] `@morphToMany` (Fase 6)
-- [ ] `@morphedByMany` (Fase 6)
-- [ ] `@with` (Fase 6)
-- [ ] `@withCount` (Fase 6)
-- [ ] `@withRelation` (Fase 6)
-- [ ] `@lazyLoad` (Fase 6)
+- [x] `@belongsTo` (Fase 6)
+- [x] `@hasOne` (Fase 6)
+- [x] `@hasMany` (Fase 6)
+- [x] `@belongsToMany` (Fase 6)
+- [x] `@hasOneThrough` (Fase 6)
+- [x] `@hasManyThrough` (Fase 6)
+- [x] `@morphTo` (Fase 6)
+- [x] `@morphOne` (Fase 6)
+- [x] `@morphMany` (Fase 6)
+- [x] `@morphToMany` (Fase 6)
+- [x] `@morphedByMany` (Fase 6)
+- [x] `@with` (Fase 6)
+- [x] `@withCount` (Fase 6)
+- [x] `@withRelation` (Fase 6)
+- [x] `@lazyLoad` (Fase 6)
 
 ### 5. Mutations & Soft Deletes (11)
 - [ ] `@create` (Fase 7)

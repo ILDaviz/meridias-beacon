@@ -1,0 +1,932 @@
+//! Batched relation loaders (`ModelsLoader` trait + `SimpleModelsLoader`,
+//! `CountModelsLoader`, `AggregateModelsLoader`, `PaginatedModelsLoader`) executing
+//! minimal SQL queries across all 11 relation kinds to eliminate N+1 queries.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use laravel::db::{col, table};
+use serde_json::Value as JsonValue;
+
+use crate::error::{LighthouseError, Result};
+use crate::execution::{GraphQLObject, ResolvedValue};
+use crate::pagination::{
+    PaginationArgs, PaginationType, ZeroPerPageLengthAwarePaginator, ZeroPerPagePaginator,
+    paginate_slice,
+};
+
+use super::filters::{ModelFilter, QuerySpec, json_to_db_value};
+use super::relations::{
+    DynamicRow, PivotObject, RelationSpec, extract_object_field_json, key_to_string,
+};
+use super::{AggregateFunction, ErasedModel, ModelRegistry, RelationKind};
+
+/// Result loaded by a [`ModelsLoader`] for a single parent object in a cohort.
+#[derive(Debug, Clone)]
+pub enum LoadedRelation {
+    /// Singular relation result (`@belongsTo`, `@hasOne`, `@hasOneThrough`, `@morphTo`, `@morphOne`).
+    Single(Option<Arc<dyn GraphQLObject>>),
+    /// Collection relation result (`@hasMany`, `@belongsToMany`, `@hasManyThrough`, `@morphMany`, `@morphToMany`, `@morphedByMany`).
+    Many(Vec<Arc<dyn GraphQLObject>>),
+    /// Batched count result (`@count(relation: ...)` / `@withCount`).
+    Count(u64),
+    /// Batched aggregate result (`@aggregate(relation: ...)`).
+    Aggregate(JsonValue),
+    /// Batched paginated relation result (`@hasMany(type: ...)` etc.).
+    Paginated(ResolvedValue),
+}
+
+impl LoadedRelation {
+    /// Converts this loaded relation value into a GraphQL [`ResolvedValue`].
+    #[must_use]
+    pub fn into_resolved_value(self) -> ResolvedValue {
+        match self {
+            Self::Single(Some(obj)) => ResolvedValue::Object(obj),
+            Self::Single(None) => ResolvedValue::Null,
+            Self::Many(items) => {
+                ResolvedValue::List(items.into_iter().map(ResolvedValue::Object).collect())
+            }
+            Self::Count(n) => ResolvedValue::from(n as i64),
+            Self::Aggregate(v) => ResolvedValue::from_json(v),
+            Self::Paginated(v) => v,
+        }
+    }
+}
+
+/// Core batching loader trait matching `nuwave/lighthouse`'s `ModelsLoader`.
+///
+/// Given a cohort of `parents`, executes batched SQL queries and returns one
+/// [`LoadedRelation`] per parent, aligned 1:1 with `parents`.
+#[async_trait]
+pub trait ModelsLoader: Send + Sync + fmt::Debug {
+    /// Batch-loads the relation for all `parents` in a single cohort.
+    async fn load(
+        &self,
+        parents: &[Arc<dyn GraphQLObject>],
+        models: &ModelRegistry,
+    ) -> Result<Vec<LoadedRelation>>;
+}
+
+/// Batched loader for all 11 standard & polymorphic relation kinds.
+#[derive(Debug, Clone)]
+pub struct SimpleModelsLoader {
+    /// Exact registered parent model name (e.g. `"User"`, `"Post"`).
+    pub parent_model: String,
+    /// Full relation specification.
+    pub relation: RelationSpec,
+    /// Query constraints (filters, scopes, builders, global scopes, per-parent limit).
+    pub spec: QuerySpec,
+}
+
+impl SimpleModelsLoader {
+    /// Creates a new [`SimpleModelsLoader`].
+    #[must_use]
+    pub fn new(
+        parent_model: impl Into<String>,
+        relation: RelationSpec,
+        spec: QuerySpec,
+    ) -> Self {
+        Self {
+            parent_model: parent_model.into(),
+            relation,
+            spec,
+        }
+    }
+
+    async fn load_grouped_items(
+        &self,
+        parents: &[Arc<dyn GraphQLObject>],
+        models: &ModelRegistry,
+        apply_per_parent_limit: bool,
+    ) -> Result<Vec<Vec<Arc<dyn GraphQLObject>>>> {
+        if parents.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let parent_meta = models.get(&self.parent_model);
+        let parent_pk = parent_meta.map(|m| m.primary_key()).unwrap_or("id");
+        let parent_morph = parent_meta
+            .map(|m| m.morph_name().to_owned())
+            .unwrap_or_else(|| super::relations::to_snake_case(&self.parent_model));
+
+        // Strip SQL-level limit when batch-loading multiple parents so one parent doesn't starve siblings;
+        // enforce `spec.limit` per parent in memory after grouping.
+        let mut batch_spec = self.spec.clone();
+        let per_parent_limit = if apply_per_parent_limit {
+            batch_spec.limit.take().map(|l| l as usize)
+        } else {
+            batch_spec.limit = None;
+            None
+        };
+
+        let mut grouped: Vec<Vec<Arc<dyn GraphQLObject>>> = match self.relation.kind {
+            RelationKind::BelongsTo => {
+                self.load_belongs_to(parents, models, &batch_spec).await?
+            }
+            RelationKind::HasOne | RelationKind::HasMany => {
+                self.load_has_one_or_many(parents, parent_pk, models, &batch_spec)
+                    .await?
+            }
+            RelationKind::MorphOne | RelationKind::MorphMany => {
+                self.load_morph_one_or_many(parents, parent_pk, &parent_morph, models, &batch_spec)
+                    .await?
+            }
+            RelationKind::MorphTo => {
+                self.load_morph_to(parents, models, &batch_spec).await?
+            }
+            RelationKind::BelongsToMany => {
+                self.load_pivot_many(parents, parent_pk, None, models, &batch_spec)
+                    .await?
+            }
+            RelationKind::MorphToMany => {
+                let morph_col = self.relation.effective_morph_type();
+                self.load_pivot_many(
+                    parents,
+                    parent_pk,
+                    Some((morph_col, parent_morph)),
+                    models,
+                    &batch_spec,
+                )
+                .await?
+            }
+            RelationKind::MorphedByMany => {
+                let target_model = resolve_target_model(&self.relation, models)?;
+                let target_morph = target_model.morph_name().to_owned();
+                let morph_col = self.relation.effective_morph_type();
+                self.load_pivot_many(
+                    parents,
+                    parent_pk,
+                    Some((morph_col, target_morph)),
+                    models,
+                    &batch_spec,
+                )
+                .await?
+            }
+            RelationKind::HasOneThrough | RelationKind::HasManyThrough => {
+                self.load_through(parents, parent_pk, models, &batch_spec)
+                    .await?
+            }
+        };
+
+        if let Some(limit) = per_parent_limit {
+            for bucket in &mut grouped {
+                bucket.truncate(limit);
+            }
+        }
+
+        Ok(grouped)
+    }
+
+    async fn load_belongs_to(
+        &self,
+        parents: &[Arc<dyn GraphQLObject>],
+        models: &ModelRegistry,
+        spec: &QuerySpec,
+    ) -> Result<Vec<Vec<Arc<dyn GraphQLObject>>>> {
+        let target = resolve_target_model(&self.relation, models)?;
+        let fk = self.relation.effective_belongs_to_fk();
+        let owner_key = self.relation.effective_owner_key(target.primary_key());
+
+        let parent_fk_vals: Vec<JsonValue> = parents
+            .iter()
+            .map(|p| extract_object_field_json(p.as_ref(), &fk))
+            .collect();
+        let unique_keys = dedup_non_null_keys(&parent_fk_vals);
+        if unique_keys.is_empty() {
+            return Ok(vec![Vec::new(); parents.len()]);
+        }
+
+        let related = target.fetch_by_column_in(owner_key, &unique_keys, spec).await?;
+        let mut by_key: HashMap<String, Arc<dyn GraphQLObject>> = HashMap::new();
+        for item in related {
+            let k = key_to_string(&extract_object_field_json(item.as_ref(), owner_key));
+            by_key.entry(k).or_insert(item);
+        }
+
+        Ok(parent_fk_vals
+            .iter()
+            .map(|fk_val| {
+                if fk_val.is_null() {
+                    Vec::new()
+                } else {
+                    by_key
+                        .get(&key_to_string(fk_val))
+                        .cloned()
+                        .into_iter()
+                        .collect()
+                }
+            })
+            .collect())
+    }
+
+    async fn load_has_one_or_many(
+        &self,
+        parents: &[Arc<dyn GraphQLObject>],
+        parent_pk: &str,
+        models: &ModelRegistry,
+        spec: &QuerySpec,
+    ) -> Result<Vec<Vec<Arc<dyn GraphQLObject>>>> {
+        let target = resolve_target_model(&self.relation, models)?;
+        let local_key = self.relation.effective_local_key(parent_pk);
+        let fk = self.relation.effective_has_fk(&self.parent_model);
+
+        let parent_keys: Vec<JsonValue> = parents
+            .iter()
+            .map(|p| extract_object_field_json(p.as_ref(), local_key))
+            .collect();
+        let unique_keys = dedup_non_null_keys(&parent_keys);
+        if unique_keys.is_empty() {
+            return Ok(vec![Vec::new(); parents.len()]);
+        }
+
+        let related = target.fetch_by_column_in(&fk, &unique_keys, spec).await?;
+        let mut grouped: HashMap<String, Vec<Arc<dyn GraphQLObject>>> = HashMap::new();
+        for item in related {
+            let k = key_to_string(&extract_object_field_json(item.as_ref(), &fk));
+            grouped.entry(k).or_default().push(item);
+        }
+
+        Ok(parent_keys
+            .iter()
+            .map(|pk_val| {
+                if pk_val.is_null() {
+                    Vec::new()
+                } else {
+                    grouped
+                        .get(&key_to_string(pk_val))
+                        .cloned()
+                        .unwrap_or_default()
+                }
+            })
+            .collect())
+    }
+
+    async fn load_morph_one_or_many(
+        &self,
+        parents: &[Arc<dyn GraphQLObject>],
+        parent_pk: &str,
+        parent_morph: &str,
+        models: &ModelRegistry,
+        spec: &QuerySpec,
+    ) -> Result<Vec<Vec<Arc<dyn GraphQLObject>>>> {
+        let target = resolve_target_model(&self.relation, models)?;
+        let local_key = self.relation.effective_local_key(parent_pk);
+        let morph_type_col = self.relation.effective_morph_type();
+        let morph_id_col = self.relation.effective_morph_id();
+
+        let parent_keys: Vec<JsonValue> = parents
+            .iter()
+            .map(|p| extract_object_field_json(p.as_ref(), local_key))
+            .collect();
+        let unique_keys = dedup_non_null_keys(&parent_keys);
+        if unique_keys.is_empty() {
+            return Ok(vec![Vec::new(); parents.len()]);
+        }
+
+        let mut morph_spec = spec.clone();
+        morph_spec.filters.push(ModelFilter::Eq {
+            column: morph_type_col,
+            value: JsonValue::String(parent_morph.to_owned()),
+        });
+
+        let related = target
+            .fetch_by_column_in(&morph_id_col, &unique_keys, &morph_spec)
+            .await?;
+        let mut grouped: HashMap<String, Vec<Arc<dyn GraphQLObject>>> = HashMap::new();
+        for item in related {
+            let k = key_to_string(&extract_object_field_json(item.as_ref(), &morph_id_col));
+            grouped.entry(k).or_default().push(item);
+        }
+
+        Ok(parent_keys
+            .iter()
+            .map(|pk_val| {
+                if pk_val.is_null() {
+                    Vec::new()
+                } else {
+                    grouped
+                        .get(&key_to_string(pk_val))
+                        .cloned()
+                        .unwrap_or_default()
+                }
+            })
+            .collect())
+    }
+
+    async fn load_morph_to(
+        &self,
+        parents: &[Arc<dyn GraphQLObject>],
+        models: &ModelRegistry,
+        spec: &QuerySpec,
+    ) -> Result<Vec<Vec<Arc<dyn GraphQLObject>>>> {
+        let morph_type_col = self.relation.effective_morph_type();
+        let morph_id_col = self.relation.effective_morph_id();
+
+        // Group parent indices by their morph_type discriminator so we issue 1 SQL query per distinct target type!
+        let mut by_type: BTreeMap<String, Vec<(usize, JsonValue)>> = BTreeMap::new();
+        for (idx, parent) in parents.iter().enumerate() {
+            let ty_val = extract_object_field_json(parent.as_ref(), &morph_type_col);
+            let id_val = extract_object_field_json(parent.as_ref(), &morph_id_col);
+            if let Some(ty_str) = ty_val.as_str()
+                && !ty_str.is_empty()
+                && !id_val.is_null()
+            {
+                by_type
+                    .entry(ty_str.to_owned())
+                    .or_default()
+                    .push((idx, id_val));
+            }
+        }
+
+        let mut results: Vec<Vec<Arc<dyn GraphQLObject>>> = vec![Vec::new(); parents.len()];
+
+        for (morph_type_str, entries) in by_type {
+            let target = models.resolve_morph(&morph_type_str).ok_or_else(|| {
+                LighthouseError::directive(format!(
+                    "Unregistered morph target `{morph_type_str}` for @morphTo relation `{}`.",
+                    self.relation.name
+                ))
+            })?;
+            let target_pk = target.primary_key();
+            let raw_ids: Vec<JsonValue> = entries.iter().map(|(_, id)| id.clone()).collect();
+            let unique_ids = dedup_non_null_keys(&raw_ids);
+            if unique_ids.is_empty() {
+                continue;
+            }
+
+            let related = target.fetch_by_column_in(target_pk, &unique_ids, spec).await?;
+            let mut by_id: HashMap<String, Arc<dyn GraphQLObject>> = HashMap::new();
+            for item in related {
+                let k = key_to_string(&extract_object_field_json(item.as_ref(), target_pk));
+                by_id.entry(k).or_insert(item);
+            }
+
+            for (parent_idx, id_val) in entries {
+                if let Some(found) = by_id.get(&key_to_string(&id_val)) {
+                    results[parent_idx].push(Arc::clone(found));
+                }
+            }
+        }
+
+        Ok(results)
+    }
+
+    async fn load_pivot_many(
+        &self,
+        parents: &[Arc<dyn GraphQLObject>],
+        parent_pk: &str,
+        morph_filter: Option<(String, String)>,
+        models: &ModelRegistry,
+        spec: &QuerySpec,
+    ) -> Result<Vec<Vec<Arc<dyn GraphQLObject>>>> {
+        let target = resolve_target_model(&self.relation, models)?;
+        let local_key = self.relation.effective_local_key(parent_pk);
+        let owner_key = self.relation.effective_owner_key(target.primary_key());
+        let pivot_table = self
+            .relation
+            .effective_pivot_table(&self.parent_model, target.model_name());
+        let foreign_pivot_key = self
+            .relation
+            .effective_foreign_pivot_key(&self.parent_model);
+        let related_pivot_key = self
+            .relation
+            .effective_related_pivot_key(target.model_name());
+
+        let parent_keys: Vec<JsonValue> = parents
+            .iter()
+            .map(|p| extract_object_field_json(p.as_ref(), local_key))
+            .collect();
+        let unique_parent_keys = dedup_non_null_keys(&parent_keys);
+        if unique_parent_keys.is_empty() {
+            return Ok(vec![Vec::new(); parents.len()]);
+        }
+
+        // Batched Query 1: read matching pivot rows for all parents in the cohort.
+        let db_parent_keys: Vec<_> = unique_parent_keys.iter().map(json_to_db_value).collect();
+        let mut pivot_query = table(pivot_table.as_str())
+            .filter(col(&foreign_pivot_key).is_in(db_parent_keys));
+        if let Some((morph_col, morph_val)) = morph_filter {
+            pivot_query = pivot_query.filter(col(&morph_col).eq(morph_val));
+        }
+
+        let pivot_rows: Vec<DynamicRow> = pivot_query.get().await.map_err(|err| {
+            LighthouseError::Execution(format!(
+                "Failed to batch-load pivot table `{pivot_table}` for relation `{}`: {err}",
+                self.relation.name
+            ))
+        })?;
+
+        if pivot_rows.is_empty() {
+            return Ok(vec![Vec::new(); parents.len()]);
+        }
+
+        let related_keys_raw: Vec<JsonValue> = pivot_rows
+            .iter()
+            .filter_map(|r| r.columns.get(&related_pivot_key).cloned())
+            .collect();
+        let unique_related_keys = dedup_non_null_keys(&related_keys_raw);
+        if unique_related_keys.is_empty() {
+            return Ok(vec![Vec::new(); parents.len()]);
+        }
+
+        // Batched Query 2: fetch all related target models matching the collected related keys.
+        let related_models = target
+            .fetch_by_column_in(owner_key, &unique_related_keys, spec)
+            .await?;
+        let mut target_by_key: HashMap<String, Arc<dyn GraphQLObject>> = HashMap::new();
+        for item in related_models {
+            let k = key_to_string(&extract_object_field_json(item.as_ref(), owner_key));
+            target_by_key.entry(k).or_insert(item);
+        }
+
+        // Group pivot-wrapped related models by parent key.
+        let mut grouped: HashMap<String, Vec<Arc<dyn GraphQLObject>>> = HashMap::new();
+        for prow in pivot_rows {
+            let Some(p_val) = prow.columns.get(&foreign_pivot_key) else {
+                continue;
+            };
+            let Some(r_val) = prow.columns.get(&related_pivot_key) else {
+                continue;
+            };
+            let r_key = key_to_string(r_val);
+            let Some(related_obj) = target_by_key.get(&r_key) else {
+                continue;
+            };
+
+            let mut pivot_map = BTreeMap::new();
+            for (col_name, col_val) in &prow.columns {
+                if self.relation.pivot_columns.is_empty()
+                    || self.relation.pivot_columns.iter().any(|c| c == col_name)
+                    || col_name == &foreign_pivot_key
+                    || col_name == &related_pivot_key
+                {
+                    pivot_map.insert(col_name.clone(), ResolvedValue::from_json(col_val.clone()));
+                }
+            }
+
+            let wrapped: Arc<dyn GraphQLObject> =
+                Arc::new(PivotObject::new(Arc::clone(related_obj), pivot_map));
+            grouped
+                .entry(key_to_string(p_val))
+                .or_default()
+                .push(wrapped);
+        }
+
+        Ok(parent_keys
+            .iter()
+            .map(|pk_val| {
+                if pk_val.is_null() {
+                    Vec::new()
+                } else {
+                    grouped
+                        .get(&key_to_string(pk_val))
+                        .cloned()
+                        .unwrap_or_default()
+                }
+            })
+            .collect())
+    }
+
+    async fn load_through(
+        &self,
+        parents: &[Arc<dyn GraphQLObject>],
+        parent_pk: &str,
+        models: &ModelRegistry,
+        spec: &QuerySpec,
+    ) -> Result<Vec<Vec<Arc<dyn GraphQLObject>>>> {
+        let target = resolve_target_model(&self.relation, models)?;
+        let through_table = self.relation.through_table.as_deref().ok_or_else(|| {
+            LighthouseError::directive(format!(
+                "Through relation `{}` requires `through_table` metadata.",
+                self.relation.name
+            ))
+        })?;
+
+        let local_key = self.relation.effective_local_key(parent_pk);
+        let first_key = self
+            .relation
+            .first_key
+            .clone()
+            .unwrap_or_else(|| format!("{}_id", super::relations::to_snake_case(&self.parent_model)));
+        let second_local_key = self
+            .relation
+            .second_local_key
+            .as_deref()
+            .unwrap_or("id");
+        let second_key = self.relation.second_key.clone().ok_or_else(|| {
+            LighthouseError::directive(format!(
+                "Through relation `{}` requires `second_key` metadata.",
+                self.relation.name
+            ))
+        })?;
+
+        let parent_keys: Vec<JsonValue> = parents
+            .iter()
+            .map(|p| extract_object_field_json(p.as_ref(), local_key))
+            .collect();
+        let unique_parent_keys = dedup_non_null_keys(&parent_keys);
+        if unique_parent_keys.is_empty() {
+            return Ok(vec![Vec::new(); parents.len()]);
+        }
+
+        // Batched Query 1: read matching intermediate rows.
+        let db_parent_keys: Vec<_> = unique_parent_keys.iter().map(json_to_db_value).collect();
+        let through_rows: Vec<DynamicRow> = table(through_table)
+            .filter(col(&first_key).is_in(db_parent_keys))
+            .get()
+            .await
+            .map_err(|err| {
+                LighthouseError::Execution(format!(
+                    "Failed to batch-load through table `{through_table}` for relation `{}`: {err}",
+                    self.relation.name
+                ))
+            })?;
+
+        if through_rows.is_empty() {
+            return Ok(vec![Vec::new(); parents.len()]);
+        }
+
+        let through_ids_raw: Vec<JsonValue> = through_rows
+            .iter()
+            .filter_map(|r| r.columns.get(second_local_key).cloned())
+            .collect();
+        let unique_through_ids = dedup_non_null_keys(&through_ids_raw);
+        if unique_through_ids.is_empty() {
+            return Ok(vec![Vec::new(); parents.len()]);
+        }
+
+        // Batched Query 2: fetch all final target models referencing those intermediate rows.
+        let related_models = target
+            .fetch_by_column_in(&second_key, &unique_through_ids, spec)
+            .await?;
+
+        let mut target_by_through: HashMap<String, Vec<Arc<dyn GraphQLObject>>> = HashMap::new();
+        for item in related_models {
+            let k = key_to_string(&extract_object_field_json(item.as_ref(), &second_key));
+            target_by_through.entry(k).or_default().push(item);
+        }
+
+        let mut grouped: HashMap<String, Vec<Arc<dyn GraphQLObject>>> = HashMap::new();
+        for trow in through_rows {
+            let Some(p_val) = trow.columns.get(&first_key) else {
+                continue;
+            };
+            let Some(t_val) = trow.columns.get(second_local_key) else {
+                continue;
+            };
+            if let Some(items) = target_by_through.get(&key_to_string(t_val)) {
+                grouped
+                    .entry(key_to_string(p_val))
+                    .or_default()
+                    .extend(items.iter().cloned());
+            }
+        }
+
+        Ok(parent_keys
+            .iter()
+            .map(|pk_val| {
+                if pk_val.is_null() {
+                    Vec::new()
+                } else {
+                    grouped
+                        .get(&key_to_string(pk_val))
+                        .cloned()
+                        .unwrap_or_default()
+                }
+            })
+            .collect())
+    }
+}
+
+#[async_trait]
+impl ModelsLoader for SimpleModelsLoader {
+    async fn load(
+        &self,
+        parents: &[Arc<dyn GraphQLObject>],
+        models: &ModelRegistry,
+    ) -> Result<Vec<LoadedRelation>> {
+        let grouped = self.load_grouped_items(parents, models, true).await?;
+        let singular = self.relation.is_singular();
+        Ok(grouped
+            .into_iter()
+            .map(|mut items| {
+                if singular {
+                    LoadedRelation::Single(if items.is_empty() {
+                        None
+                    } else {
+                        Some(items.remove(0))
+                    })
+                } else {
+                    LoadedRelation::Many(items)
+                }
+            })
+            .collect())
+    }
+}
+
+/// Batched loader computing per-parent relation counts (`@count(relation: ...)` / `@withCount`).
+#[derive(Debug, Clone)]
+pub struct CountModelsLoader {
+    /// Exact registered parent model name.
+    pub parent_model: String,
+    /// Target relation specification.
+    pub relation: RelationSpec,
+    /// Query filters/scopes applied to the counted relation.
+    pub spec: QuerySpec,
+}
+
+impl CountModelsLoader {
+    /// Creates a new [`CountModelsLoader`].
+    #[must_use]
+    pub fn new(
+        parent_model: impl Into<String>,
+        relation: RelationSpec,
+        spec: QuerySpec,
+    ) -> Self {
+        Self {
+            parent_model: parent_model.into(),
+            relation,
+            spec,
+        }
+    }
+}
+
+#[async_trait]
+impl ModelsLoader for CountModelsLoader {
+    async fn load(
+        &self,
+        parents: &[Arc<dyn GraphQLObject>],
+        models: &ModelRegistry,
+    ) -> Result<Vec<LoadedRelation>> {
+        let simple = SimpleModelsLoader::new(
+            self.parent_model.clone(),
+            self.relation.clone(),
+            self.spec.clone(),
+        );
+        let grouped = simple.load_grouped_items(parents, models, false).await?;
+        Ok(grouped
+            .into_iter()
+            .map(|items| LoadedRelation::Count(items.len() as u64))
+            .collect())
+    }
+}
+
+/// Batched loader computing per-parent relation aggregates (`@aggregate(relation: ...)`).
+#[derive(Debug, Clone)]
+pub struct AggregateModelsLoader {
+    /// Exact registered parent model name.
+    pub parent_model: String,
+    /// Target relation specification.
+    pub relation: RelationSpec,
+    /// Aggregate function (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`).
+    pub function: AggregateFunction,
+    /// Target column on the related model.
+    pub column: String,
+    /// Query filters/scopes applied to the related model.
+    pub spec: QuerySpec,
+}
+
+impl AggregateModelsLoader {
+    /// Creates a new [`AggregateModelsLoader`].
+    #[must_use]
+    pub fn new(
+        parent_model: impl Into<String>,
+        relation: RelationSpec,
+        function: AggregateFunction,
+        column: impl Into<String>,
+        spec: QuerySpec,
+    ) -> Self {
+        Self {
+            parent_model: parent_model.into(),
+            relation,
+            function,
+            column: column.into(),
+            spec,
+        }
+    }
+}
+
+#[async_trait]
+impl ModelsLoader for AggregateModelsLoader {
+    async fn load(
+        &self,
+        parents: &[Arc<dyn GraphQLObject>],
+        models: &ModelRegistry,
+    ) -> Result<Vec<LoadedRelation>> {
+        let simple = SimpleModelsLoader::new(
+            self.parent_model.clone(),
+            self.relation.clone(),
+            self.spec.clone(),
+        );
+        let grouped = simple.load_grouped_items(parents, models, false).await?;
+        Ok(grouped
+            .into_iter()
+            .map(|items| {
+                LoadedRelation::Aggregate(compute_aggregate_over_objects(
+                    &items,
+                    self.function,
+                    &self.column,
+                ))
+            })
+            .collect())
+    }
+}
+
+/// Batched loader returning per-parent paginated relation results (`PAGINATOR`, `SIMPLE`, `CONNECTION`).
+#[derive(Debug, Clone)]
+pub struct PaginatedModelsLoader {
+    /// Exact registered parent model name.
+    pub parent_model: String,
+    /// Target relation specification.
+    pub relation: RelationSpec,
+    /// Query filters/scopes applied to the related model.
+    pub spec: QuerySpec,
+    /// Validated pagination arguments.
+    pub pagination: PaginationArgs,
+}
+
+impl PaginatedModelsLoader {
+    /// Creates a new [`PaginatedModelsLoader`].
+    #[must_use]
+    pub fn new(
+        parent_model: impl Into<String>,
+        relation: RelationSpec,
+        spec: QuerySpec,
+        pagination: PaginationArgs,
+    ) -> Self {
+        Self {
+            parent_model: parent_model.into(),
+            relation,
+            spec,
+            pagination,
+        }
+    }
+}
+
+#[async_trait]
+impl ModelsLoader for PaginatedModelsLoader {
+    async fn load(
+        &self,
+        parents: &[Arc<dyn GraphQLObject>],
+        models: &ModelRegistry,
+    ) -> Result<Vec<LoadedRelation>> {
+        if parents.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Zero-per-page fast path (`first: 0`): skip row fetches for Simple, or use CountModelsLoader for totals.
+        if self.pagination.is_zero_per_page() {
+            if self.pagination.pagination_type == PaginationType::Simple {
+                return Ok((0..parents.len())
+                    .map(|_| {
+                        LoadedRelation::Paginated(
+                            ZeroPerPagePaginator::new(self.pagination.page).to_resolved_value(),
+                        )
+                    })
+                    .collect());
+            }
+
+            let counter = CountModelsLoader::new(
+                self.parent_model.clone(),
+                self.relation.clone(),
+                self.spec.clone(),
+            );
+            let counts = counter.load(parents, models).await?;
+            return Ok(counts
+                .into_iter()
+                .map(|loaded| {
+                    let total = match loaded {
+                        LoadedRelation::Count(n) => n as usize,
+                        _ => 0,
+                    };
+                    let pag = ZeroPerPageLengthAwarePaginator::new(total, self.pagination.page);
+                    let val = match self.pagination.pagination_type {
+                        PaginationType::Connection => pag.to_connection_value(),
+                        _ => pag.to_paginator_value(),
+                    };
+                    LoadedRelation::Paginated(val)
+                })
+                .collect());
+        }
+
+        let simple = SimpleModelsLoader::new(
+            self.parent_model.clone(),
+            self.relation.clone(),
+            self.spec.clone(),
+        );
+        let grouped = simple.load_grouped_items(parents, models, false).await?;
+
+        let mut out = Vec::with_capacity(grouped.len());
+        for items in grouped {
+            let resolved_items: Vec<ResolvedValue> =
+                items.into_iter().map(ResolvedValue::Object).collect();
+            let paginated = paginate_slice(resolved_items, &self.pagination)?;
+            out.push(LoadedRelation::Paginated(paginated));
+        }
+        Ok(out)
+    }
+}
+
+fn resolve_target_model<'a>(
+    relation: &RelationSpec,
+    models: &'a ModelRegistry,
+) -> Result<&'a Arc<dyn ErasedModel>> {
+    models.get(&relation.target).ok_or_else(|| {
+        LighthouseError::directive(format!(
+            "Target model `{}` for relation `{}` is not registered.",
+            relation.target, relation.name
+        ))
+    })
+}
+
+fn dedup_non_null_keys(values: &[JsonValue]) -> Vec<JsonValue> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for v in values {
+        if v.is_null() {
+            continue;
+        }
+        let k = key_to_string(v);
+        if seen.insert(k) {
+            out.push(v.clone());
+        }
+    }
+    out
+}
+
+fn compute_aggregate_over_objects(
+    items: &[Arc<dyn GraphQLObject>],
+    function: AggregateFunction,
+    column: &str,
+) -> JsonValue {
+    let values: Vec<JsonValue> = if column == "*" {
+        items.iter().map(|_| JsonValue::from(1)).collect()
+    } else {
+        items
+            .iter()
+            .map(|obj| extract_object_field_json(obj.as_ref(), column))
+            .filter(|v| !v.is_null())
+            .collect()
+    };
+
+    match function {
+        AggregateFunction::Count => JsonValue::from(values.len() as u64),
+        AggregateFunction::Sum => {
+            if values.is_empty() {
+                return JsonValue::Null;
+            }
+            let nums: Vec<f64> = values.iter().filter_map(JsonValue::as_f64).collect();
+            if nums.is_empty() {
+                return JsonValue::Null;
+            }
+            let sum: f64 = nums.iter().sum();
+            float_or_int_json(sum)
+        }
+        AggregateFunction::Avg => {
+            let nums: Vec<f64> = values.iter().filter_map(JsonValue::as_f64).collect();
+            if nums.is_empty() {
+                return JsonValue::Null;
+            }
+            let sum: f64 = nums.iter().sum();
+            JsonValue::from(sum / (nums.len() as f64))
+        }
+        AggregateFunction::Min => {
+            let nums: Vec<f64> = values.iter().filter_map(JsonValue::as_f64).collect();
+            if !nums.is_empty() {
+                let min = nums.into_iter().fold(f64::INFINITY, f64::min);
+                return float_or_int_json(min);
+            }
+            values
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .min()
+                .map_or(JsonValue::Null, |s| JsonValue::String(s.to_owned()))
+        }
+        AggregateFunction::Max => {
+            let nums: Vec<f64> = values.iter().filter_map(JsonValue::as_f64).collect();
+            if !nums.is_empty() {
+                let max = nums.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                return float_or_int_json(max);
+            }
+            values
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .max()
+                .map_or(JsonValue::Null, |s| JsonValue::String(s.to_owned()))
+        }
+    }
+}
+
+fn float_or_int_json(v: f64) -> JsonValue {
+    if v.is_finite()
+        && v.fract() == 0.0
+        && v >= (i64::MIN as f64)
+        && v <= (i64::MAX as f64)
+    {
+        JsonValue::from(v as i64)
+    } else {
+        JsonValue::from(v)
+    }
+}

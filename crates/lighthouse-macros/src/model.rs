@@ -4,7 +4,10 @@ use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
-use syn::{Expr, Field, Fields, GenericArgument, ItemStruct, Lit, LitBool, LitStr, Meta, PathArguments, Result, Token, Type};
+use syn::{
+    Expr, Field, Fields, GenericArgument, ItemStruct, Lit, LitBool, LitStr, Meta, PathArguments,
+    Result, Token, Type,
+};
 
 #[derive(Default)]
 struct ModelArgs {
@@ -62,6 +65,20 @@ fn extract_str(expr: &Expr, key: &str) -> Result<LitStr> {
     ))
 }
 
+fn extract_str_list(expr: &Expr, key: &str) -> Result<Vec<LitStr>> {
+    let Expr::Array(arr) = expr else {
+        return Err(syn::Error::new_spanned(
+            expr,
+            format!("`{key}` must be an array of string literals (e.g. `[\"role\", \"created_at\"]`)"),
+        ));
+    };
+    let mut out = Vec::with_capacity(arr.elems.len());
+    for elem in &arr.elems {
+        out.push(extract_str(elem, key)?);
+    }
+    Ok(out)
+}
+
 fn extract_bool(expr: &Expr, key: &str) -> Result<LitBool> {
     if let Expr::Lit(expr_lit) = expr
         && let Lit::Bool(lit) = &expr_lit.lit
@@ -74,10 +91,30 @@ fn extract_bool(expr: &Expr, key: &str) -> Result<LitBool> {
     ))
 }
 
+#[derive(Default)]
+struct RelationOverrides {
+    target: Option<LitStr>,
+    foreign_key: Option<LitStr>,
+    owner_key: Option<LitStr>,
+    local_key: Option<LitStr>,
+    pivot_table: Option<LitStr>,
+    foreign_pivot_key: Option<LitStr>,
+    related_pivot_key: Option<LitStr>,
+    pivot_columns: Vec<LitStr>,
+    through_table: Option<LitStr>,
+    first_key: Option<LitStr>,
+    second_key: Option<LitStr>,
+    second_local_key: Option<LitStr>,
+    morph_name: Option<LitStr>,
+    morph_type: Option<LitStr>,
+    morph_id: Option<LitStr>,
+}
+
 struct ExtractedRelation {
     name: LitStr,
     kind_variant: &'static str,
     target: LitStr,
+    overrides: RelationOverrides,
 }
 
 const RELATION_ATTR_KINDS: &[(&str, &str)] = &[
@@ -139,17 +176,194 @@ fn first_generic_target(ty: &Type) -> Option<String> {
     last_segment(unwrapped).map(|s| s.ident.unraw().to_string())
 }
 
-fn detect_relation(field: &Field) -> Option<ExtractedRelation> {
-    let field_ident = field.ident.as_ref()?;
+fn parse_laravel_relation_attr(
+    attr: &syn::Attribute,
+    kind_variant: &str,
+    overrides: &mut RelationOverrides,
+) -> Result<()> {
+    if !matches!(attr.meta, Meta::List(_)) {
+        return Ok(());
+    }
+
+    let is_morph_path_kind = matches!(
+        kind_variant,
+        "MorphOne" | "MorphMany" | "MorphToMany" | "MorphedByMany"
+    );
+
+    attr.parse_nested_meta(|meta| {
+        let key = meta
+            .path
+            .get_ident()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+
+        // Leading path argument such as `#[morph_many(Comment::commentable)]` or
+        // `#[has_many_through(Project::environments, Environment::deployments)]`.
+        if !meta.input.peek(Token![=]) && !meta.input.peek(syn::token::Paren) {
+            if is_morph_path_kind
+                && overrides.morph_name.is_none()
+                && let Some(last) = meta.path.segments.last()
+            {
+                let morph = last.ident.unraw().to_string();
+                overrides.morph_name = Some(LitStr::new(&morph, last.ident.span()));
+            }
+            return Ok(());
+        }
+
+        if meta.path.is_ident("of_many") && meta.input.peek(syn::token::Paren) {
+            let content;
+            syn::parenthesized!(content in meta.input);
+            let _: TokenStream = content.parse()?;
+            return Ok(());
+        }
+
+        if matches!(key.as_str(), "latest_of_many" | "oldest_of_many" | "filter") {
+            if meta.input.peek(Token![=]) {
+                let _expr: Expr = meta.value()?.parse()?;
+            }
+            return Ok(());
+        }
+
+        if meta.input.peek(Token![=]) {
+            let expr: Expr = meta.value()?.parse()?;
+            if let Expr::Lit(el) = &expr
+                && let Lit::Str(lit) = &el.lit
+            {
+                match key.as_str() {
+                    "foreign_key" => overrides.foreign_key.get_or_insert_with(|| lit.clone()),
+                    "owner_key" => overrides.owner_key.get_or_insert_with(|| lit.clone()),
+                    "local_key" => overrides.local_key.get_or_insert_with(|| lit.clone()),
+                    "table" => overrides.pivot_table.get_or_insert_with(|| lit.clone()),
+                    "foreign_join_key" => {
+                        overrides.foreign_pivot_key.get_or_insert_with(|| lit.clone())
+                    }
+                    "related_join_key" => {
+                        overrides.related_pivot_key.get_or_insert_with(|| lit.clone())
+                    }
+                    _ => return Ok(()),
+                };
+            }
+        }
+
+        Ok(())
+    })
+}
+
+fn parse_lighthouse_relation_meta(
+    meta: Meta,
+    overrides: &mut RelationOverrides,
+) -> Result<()> {
+    let Meta::NameValue(nv) = meta else {
+        return Err(syn::Error::new_spanned(
+            meta,
+            "expected key = value inside `#[lighthouse(relation(...))]`",
+        ));
+    };
+    let key = nv
+        .path
+        .get_ident()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+
+    match key.as_str() {
+        "target" => overrides.target = Some(extract_str(&nv.value, "target")?),
+        "foreign_key" => overrides.foreign_key = Some(extract_str(&nv.value, "foreign_key")?),
+        "owner_key" => overrides.owner_key = Some(extract_str(&nv.value, "owner_key")?),
+        "local_key" => overrides.local_key = Some(extract_str(&nv.value, "local_key")?),
+        "pivot_table" | "table" => {
+            overrides.pivot_table = Some(extract_str(&nv.value, &key)?)
+        }
+        "foreign_pivot_key" => {
+            overrides.foreign_pivot_key = Some(extract_str(&nv.value, "foreign_pivot_key")?)
+        }
+        "related_pivot_key" => {
+            overrides.related_pivot_key = Some(extract_str(&nv.value, "related_pivot_key")?)
+        }
+        "pivot_columns" => {
+            overrides.pivot_columns = extract_str_list(&nv.value, "pivot_columns")?;
+        }
+        "through" | "through_table" => {
+            overrides.through_table = Some(extract_str(&nv.value, &key)?);
+        }
+        "first_key" => overrides.first_key = Some(extract_str(&nv.value, "first_key")?),
+        "second_key" => overrides.second_key = Some(extract_str(&nv.value, "second_key")?),
+        "second_local_key" => {
+            overrides.second_local_key = Some(extract_str(&nv.value, "second_local_key")?)
+        }
+        "morph_name" => overrides.morph_name = Some(extract_str(&nv.value, "morph_name")?),
+        "morph_type" => overrides.morph_type = Some(extract_str(&nv.value, "morph_type")?),
+        "morph_id" => overrides.morph_id = Some(extract_str(&nv.value, "morph_id")?),
+        _ => {
+            return Err(syn::Error::new_spanned(
+                &nv.path,
+                format!("unknown `#[lighthouse(relation(...))]` option `{key}`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn take_lighthouse_relation_attrs(
+    field: &mut Field,
+    overrides: &mut RelationOverrides,
+) -> Result<bool> {
+    let mut saw_lighthouse_relation = false;
+    let mut retained = Vec::with_capacity(field.attrs.len());
+
+    for attr in field.attrs.drain(..) {
+        if attr.path().is_ident("lighthouse") {
+            let nested = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
+            for item in nested {
+                match item {
+                    Meta::List(list) if list.path.is_ident("relation") => {
+                        saw_lighthouse_relation = true;
+                        let rel_metas = list
+                            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
+                        for rel_meta in rel_metas {
+                            parse_lighthouse_relation_meta(rel_meta, overrides)?;
+                        }
+                    }
+                    other => {
+                        return Err(syn::Error::new_spanned(
+                            other,
+                            "expected `#[lighthouse(relation(...))]`",
+                        ));
+                    }
+                }
+            }
+        } else {
+            retained.push(attr);
+        }
+    }
+
+    field.attrs = retained;
+    Ok(saw_lighthouse_relation)
+}
+
+fn detect_relation(field: &mut Field) -> Result<Option<ExtractedRelation>> {
+    let Some(field_ident) = field.ident.clone() else {
+        return Ok(None);
+    };
     let field_name = field_ident.unraw().to_string();
 
-    // Check relation attributes first (present when `#[lighthouse::model]` is placed above `#[model]`).
-    let attr_kind = field.attrs.iter().find_map(|attr| {
-        RELATION_ATTR_KINDS
+    let mut overrides = RelationOverrides::default();
+
+    // Check relation attributes first (present when `#[lighthouse::model]` is placed above `#[model]`),
+    // keeping them intact so `#[model]` still sees them on expansion.
+    let mut attr_kind: Option<&'static str> = None;
+    for attr in &field.attrs {
+        if let Some((_, variant)) = RELATION_ATTR_KINDS
             .iter()
             .find(|(attr_name, _)| attr.path().is_ident(attr_name))
-            .map(|(_, variant)| *variant)
-    });
+        {
+            attr_kind = Some(*variant);
+            parse_laravel_relation_attr(attr, variant, &mut overrides)?;
+            break;
+        }
+    }
+
+    // Parse and strip any `#[lighthouse(relation(...))]` helper attribute.
+    let saw_lh_rel = take_lighthouse_relation_attrs(field, &mut overrides)?;
 
     // Also inspect field type (`BelongsTo<T>`, `HasMany<T>`, etc.), which remains intact
     // whether `#[lighthouse::model]` is placed above OR below `#[model]`.
@@ -163,19 +377,97 @@ fn detect_relation(field: &Field) -> Option<ExtractedRelation> {
             .map(|(_, variant)| *variant)
     });
 
-    let kind_variant = attr_kind.or(type_kind)?;
-    let target_name = first_generic_target(unwrapped_ty).unwrap_or_else(|| "Unknown".to_owned());
+    let Some(kind_variant) = attr_kind.or(type_kind) else {
+        if saw_lh_rel {
+            return Err(syn::Error::new_spanned(
+                &field.ty,
+                "`#[lighthouse(relation(...))]` requires a Laravel relation field (e.g. `BelongsTo<T>`, `HasMany<T>`, `MorphMany<T>`)",
+            ));
+        }
+        return Ok(None);
+    };
 
-    Some(ExtractedRelation {
+    let target = if let Some(explicit) = overrides.target.clone() {
+        explicit
+    } else if kind_variant == "MorphTo" {
+        LitStr::new("", field.ty.span())
+    } else {
+        let inferred = first_generic_target(unwrapped_ty).unwrap_or_else(|| "Unknown".to_owned());
+        LitStr::new(&inferred, field.ty.span())
+    };
+
+    Ok(Some(ExtractedRelation {
         name: LitStr::new(&field_name, field_ident.span()),
         kind_variant,
-        target: LitStr::new(&target_name, field.ty.span()),
-    })
+        target,
+        overrides,
+    }))
+}
+
+fn build_relation_spec_expr(rel: &ExtractedRelation) -> TokenStream {
+    let rel_name = &rel.name;
+    let rel_kind = format_ident!("{}", rel.kind_variant);
+    let rel_target = &rel.target;
+    let ov = &rel.overrides;
+
+    let mut expr = quote! {
+        ::lighthouse::orm::RelationSpec::new(
+            #rel_name,
+            ::lighthouse::orm::RelationKind::#rel_kind,
+            #rel_target,
+        )
+    };
+
+    if let Some(v) = &ov.foreign_key {
+        expr = quote!(#expr.with_foreign_key(#v));
+    }
+    if let Some(v) = &ov.owner_key {
+        expr = quote!(#expr.with_owner_key(#v));
+    }
+    if let Some(v) = &ov.local_key {
+        expr = quote!(#expr.with_local_key(#v));
+    }
+    if let Some(v) = &ov.pivot_table {
+        expr = quote!(#expr.with_pivot_table(#v));
+    }
+    if let Some(v) = &ov.foreign_pivot_key {
+        expr = quote!(#expr.with_foreign_pivot_key(#v));
+    }
+    if let Some(v) = &ov.related_pivot_key {
+        expr = quote!(#expr.with_related_pivot_key(#v));
+    }
+    if !ov.pivot_columns.is_empty() {
+        let cols = &ov.pivot_columns;
+        expr = quote!(#expr.with_pivot_columns([#(#cols),*]));
+    }
+    if let Some(v) = &ov.through_table {
+        expr = quote!(#expr.with_through_table(#v));
+    }
+    if let Some(v) = &ov.first_key {
+        expr = quote!(#expr.with_first_key(#v));
+    }
+    if let Some(v) = &ov.second_key {
+        expr = quote!(#expr.with_second_key(#v));
+    }
+    if let Some(v) = &ov.second_local_key {
+        expr = quote!(#expr.with_second_local_key(#v));
+    }
+    if let Some(v) = &ov.morph_name {
+        expr = quote!(#expr.with_morph_name(#v));
+    }
+    if let Some(v) = &ov.morph_type {
+        expr = quote!(#expr.with_morph_type(#v));
+    }
+    if let Some(v) = &ov.morph_id {
+        expr = quote!(#expr.with_morph_id(#v));
+    }
+
+    expr
 }
 
 pub(crate) fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStream> {
     let args: ModelArgs = syn::parse2(args)?;
-    let item: ItemStruct = syn::parse2(input)?;
+    let mut item: ItemStruct = syn::parse2(input)?;
 
     let ident = &item.ident;
     let model_name = args
@@ -203,32 +495,51 @@ pub(crate) fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStrea
         }
     });
 
-    let mut relation_entries = Vec::new();
-    if let Fields::Named(named) = &item.fields {
-        for field in &named.named {
-            if let Some(rel) = detect_relation(field) {
-                let rel_name = rel.name;
+    let mut extracted_relations = Vec::new();
+    if let Fields::Named(named) = &mut item.fields {
+        for field in &mut named.named {
+            if let Some(rel) = detect_relation(field)? {
+                extracted_relations.push(rel);
+            }
+        }
+    }
+
+    let (relations_method, relation_specs_method) = if extracted_relations.is_empty() {
+        (None, None)
+    } else {
+        let descriptor_entries: Vec<TokenStream> = extracted_relations
+            .iter()
+            .map(|rel| {
+                let rel_name = &rel.name;
                 let rel_kind = format_ident!("{}", rel.kind_variant);
-                let rel_target = rel.target;
-                relation_entries.push(quote! {
+                let rel_target = &rel.target;
+                quote! {
                     ::lighthouse::orm::RelationDescriptor {
                         name: #rel_name,
                         kind: ::lighthouse::orm::RelationKind::#rel_kind,
                         target: #rel_target,
                     }
-                });
-            }
-        }
-    }
+                }
+            })
+            .collect();
 
-    let relations_method = if relation_entries.is_empty() {
-        None
-    } else {
-        Some(quote! {
-            fn relations() -> ::std::vec::Vec<::lighthouse::orm::RelationDescriptor> {
-                ::std::vec![#(#relation_entries),*]
-            }
-        })
+        let spec_entries: Vec<TokenStream> = extracted_relations
+            .iter()
+            .map(build_relation_spec_expr)
+            .collect();
+
+        (
+            Some(quote! {
+                fn relations() -> ::std::vec::Vec<::lighthouse::orm::RelationDescriptor> {
+                    ::std::vec![#(#descriptor_entries),*]
+                }
+            }),
+            Some(quote! {
+                fn relation_specs() -> ::std::vec::Vec<::lighthouse::orm::RelationSpec> {
+                    ::std::vec![#(#spec_entries),*]
+                }
+            }),
+        )
     };
 
     Ok(quote! {
@@ -259,6 +570,8 @@ pub(crate) fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStrea
             #connection_method
 
             #relations_method
+
+            #relation_specs_method
 
             #timestamps_method
 

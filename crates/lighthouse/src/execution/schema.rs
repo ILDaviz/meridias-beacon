@@ -14,12 +14,14 @@ use apollo_compiler::schema::ExtendedType;
 use apollo_compiler::validation::{DiagnosticList, Valid};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
-use crate::config::{LighthouseConfig, NamespacesConfig, SecurityConfig};
+use crate::ast::{ASTBuilder, DocumentAST};
+use crate::config::{LighthouseConfig, NamespacesConfig, PaginationConfig, SecurityConfig};
 use crate::directives::contracts::{ComplexityResolverDirective, FieldMiddleware, TypeResolver};
 use crate::directives::mock::MockResolverService;
 use crate::directives::types::{ClientDirective, DetectDeprecatedUsage, ScalarDirective};
 use crate::error::{LighthouseError, Result};
 use crate::events::LifecycleEventBus;
+use crate::pagination::PaginationManipulator;
 use crate::provider::{EventDispatcherFn, LighthouseRegistry};
 use crate::scalars::{EnumRegistry, GraphQLEnum, GraphQLScalar, LaravelEnumType, ScalarRegistry};
 use crate::validation::{
@@ -131,6 +133,9 @@ pub struct ExecutableSchema {
     upload_local_root: Option<PathBuf>,
     namespaces: NamespacesConfig,
     namespaces_overridden: bool,
+    pagination: PaginationConfig,
+    pagination_overridden: bool,
+    batchload_relations: bool,
     mocks: MockResolverService,
     events: LifecycleEventBus,
     deprecated_usage: DetectDeprecatedUsage,
@@ -225,6 +230,9 @@ impl ExecutableSchema {
             upload_local_root: registry.upload_local_root.clone(),
             namespaces: NamespacesConfig::default(),
             namespaces_overridden: false,
+            pagination: registry.pagination.clone(),
+            pagination_overridden: false,
+            batchload_relations: registry.batchload_relations,
             mocks: registry.mocks.clone(),
             events: registry.events.clone(),
             deprecated_usage: DetectDeprecatedUsage::new(),
@@ -272,6 +280,9 @@ impl ExecutableSchema {
             upload_local_root: None,
             namespaces: NamespacesConfig::default(),
             namespaces_overridden: false,
+            pagination: PaginationConfig::default(),
+            pagination_overridden: false,
+            batchload_relations: true,
             mocks: MockResolverService::new(),
             events: LifecycleEventBus::new(),
             deprecated_usage: DetectDeprecatedUsage::new(),
@@ -434,6 +445,48 @@ impl ExecutableSchema {
             return Cow::Owned(cfg.namespaces.clone());
         }
         Cow::Borrowed(&self.namespaces)
+    }
+
+    /// Overrides the [`PaginationConfig`] used by `@paginate` and paginated relations.
+    pub fn set_pagination(&mut self, pagination: PaginationConfig) {
+        self.pagination = pagination;
+        self.pagination_overridden = true;
+    }
+
+    /// Returns the configured [`PaginationConfig`].
+    #[must_use]
+    pub const fn pagination(&self) -> &PaginationConfig {
+        &self.pagination
+    }
+
+    /// Returns the effective [`PaginationConfig`] (falling back to the active Laravel app's
+    /// `LighthouseConfig::pagination` when not explicitly overridden).
+    #[must_use]
+    pub fn effective_pagination(&self) -> Cow<'_, PaginationConfig> {
+        if !self.pagination_overridden
+            && laravel::context::Context::current().is_some()
+            && let Some(cfg) = laravel::config().get::<LighthouseConfig>()
+        {
+            return Cow::Owned(cfg.pagination.clone());
+        }
+        Cow::Borrowed(&self.pagination)
+    }
+
+    /// Sets whether anti-N+1 relation cohort batching is enabled for this schema.
+    pub fn set_batchload_relations(&mut self, enabled: bool) {
+        self.batchload_relations = enabled;
+    }
+
+    /// Returns whether anti-N+1 relation cohort batching is enabled.
+    #[must_use]
+    pub fn effective_batchload_relations(&self) -> bool {
+        if self.batchload_relations
+            && laravel::context::Context::current().is_some()
+            && let Some(cfg) = laravel::config().get::<LighthouseConfig>()
+        {
+            return cfg.batchload_relations;
+        }
+        self.batchload_relations
     }
 
     /// Returns the [`DetectDeprecatedUsage`] collector recording `@deprecated` usages.
@@ -723,9 +776,14 @@ fn register_sdl_enums(schema: &Schema, enums: &mut EnumRegistry) {
 }
 
 /// Parses and validates SDL combined with `crate::DEFAULT_SCHEMA` (user-declared
-/// types and directives take precedence over defaults).
+/// types and directives take precedence over defaults, and [`PaginationManipulator`]
+/// expands `@paginate` and paginated collection relations).
 pub fn parse_and_validate_sdl(user_sdl: &str) -> Result<Valid<Schema>> {
-    crate::ast::DocumentAST::from_sdl(user_sdl)?.validate()
+    let mut document = DocumentAST::from_sdl(user_sdl)?;
+    let mut ast_builder = ASTBuilder::new();
+    PaginationManipulator::new().register_on_builder(&mut ast_builder);
+    ast_builder.manipulate(&mut document)?;
+    document.validate()
 }
 
 fn diagnostics_to_schema_error(errors: &DiagnosticList) -> LighthouseError {
@@ -764,6 +822,16 @@ pub fn directive_enum_or_string_arg(directive: &Directive, arg_name: &str) -> Op
     match val.as_ref() {
         apollo_compiler::ast::Value::Enum(name) => Some(name.as_str().to_owned()),
         apollo_compiler::ast::Value::String(s) => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+/// Helper to read a non-negative `usize` argument from an AST directive (e.g. `@paginate(defaultCount: 10)`).
+#[must_use]
+pub fn directive_usize_arg(directive: &Directive, arg_name: &str) -> Option<usize> {
+    let val = directive.specified_argument_by_name(arg_name)?;
+    match val.as_ref() {
+        apollo_compiler::ast::Value::Int(i) => i.as_str().parse::<usize>().ok(),
         _ => None,
     }
 }

@@ -49,6 +49,16 @@ enum AggregateFunction {
     MAX
 }
 
+"Supported GraphQL pagination styles for `@paginate` and paginated relations."
+enum PaginationType {
+    "Offset-based pagination with total item/page metadata (`*Paginator`)."
+    PAGINATOR
+    "Lightweight offset pagination without total count (`*SimplePaginator`)."
+    SIMPLE
+    "Relay Cursor Connection specification (`*Connection` / `*Edge` / `PageInfo`)."
+    CONNECTION
+}
+
 "Map a GraphQL object type to a Rust model struct."
 directive @model(
     "The Rust model name (exact match) if different from the GraphQL type name."
@@ -407,3 +417,185 @@ directive @whereJsonContains(
     "The JSON column (or `col->path`) to check (defaults to the argument name)."
     key: String
 ) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Paginate a list of models using offset (`PAGINATOR` / `SIMPLE`) or Relay (`CONNECTION`) pagination."
+directive @paginate(
+    "Pagination style (`PAGINATOR`, `SIMPLE`, or `CONNECTION`)."
+    type: PaginationType = PAGINATOR
+    "Specify the model name to paginate if it differs from the return type."
+    model: String
+    "Apply named scopes to the paginated query."
+    scopes: [String!]
+    "Optional custom paginated builder name registered on `LighthouseServiceProvider`."
+    builder: String
+    "Default page size when `first` is omitted."
+    defaultCount: Int
+    "Maximum permitted page size."
+    maxCount: Int
+    "Optional custom edge type name for `CONNECTION` pagination."
+    edgeType: String
+) on FIELD_DEFINITION
+
+"Resolve a `BelongsTo` relation with anti-N+1 batch loading."
+directive @belongsTo(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+    "Apply named scopes to the related model query."
+    scopes: [String!]
+) on FIELD_DEFINITION
+
+"Resolve a `HasOne` relation with anti-N+1 batch loading."
+directive @hasOne(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+    "Apply named scopes to the related model query."
+    scopes: [String!]
+) on FIELD_DEFINITION
+
+"Resolve a `HasMany` relation with anti-N+1 batch loading (and optional pagination)."
+directive @hasMany(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+    "Optional pagination style (`PAGINATOR`, `SIMPLE`, or `CONNECTION`)."
+    type: PaginationType
+    "Apply named scopes to the related model query."
+    scopes: [String!]
+    "Default page size when paginated."
+    defaultCount: Int
+    "Maximum permitted page size when paginated."
+    maxCount: Int
+    "Optional custom edge type name when `type: CONNECTION`."
+    edgeType: String
+) on FIELD_DEFINITION
+
+"Resolve a `BelongsToMany` relation with pivot support and anti-N+1 batch loading."
+directive @belongsToMany(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+    "Optional pagination style (`PAGINATOR`, `SIMPLE`, or `CONNECTION`)."
+    type: PaginationType
+    "Apply named scopes to the related model query."
+    scopes: [String!]
+    "Default page size when paginated."
+    defaultCount: Int
+    "Maximum permitted page size when paginated."
+    maxCount: Int
+    "Optional custom edge type name when `type: CONNECTION`."
+    edgeType: String
+) on FIELD_DEFINITION
+
+"Resolve a `HasOneThrough` relation with anti-N+1 batch loading."
+directive @hasOneThrough(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+    "Apply named scopes to the related model query."
+    scopes: [String!]
+) on FIELD_DEFINITION
+
+"Resolve a `HasManyThrough` relation with anti-N+1 batch loading (and optional pagination)."
+directive @hasManyThrough(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+    "Optional pagination style (`PAGINATOR`, `SIMPLE`, or `CONNECTION`)."
+    type: PaginationType
+    "Apply named scopes to the related model query."
+    scopes: [String!]
+    "Default page size when paginated."
+    defaultCount: Int
+    "Maximum permitted page size when paginated."
+    maxCount: Int
+    "Optional custom edge type name when `type: CONNECTION`."
+    edgeType: String
+) on FIELD_DEFINITION
+
+"Resolve a polymorphic `MorphTo` relation with anti-N+1 batch loading."
+directive @morphTo(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+) on FIELD_DEFINITION
+
+"Resolve a polymorphic `MorphOne` relation with anti-N+1 batch loading."
+directive @morphOne(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+    "Apply named scopes to the related model query."
+    scopes: [String!]
+) on FIELD_DEFINITION
+
+"Resolve a polymorphic `MorphMany` relation with anti-N+1 batch loading (and optional pagination)."
+directive @morphMany(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+    "Optional pagination style (`PAGINATOR`, `SIMPLE`, or `CONNECTION`)."
+    type: PaginationType
+    "Apply named scopes to the related model query."
+    scopes: [String!]
+    "Default page size when paginated."
+    defaultCount: Int
+    "Maximum permitted page size when paginated."
+    maxCount: Int
+    "Optional custom edge type name when `type: CONNECTION`."
+    edgeType: String
+) on FIELD_DEFINITION
+
+"Resolve a polymorphic `MorphToMany` relation with pivot support and anti-N+1 batch loading."
+directive @morphToMany(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+    "Optional pagination style (`PAGINATOR`, `SIMPLE`, or `CONNECTION`)."
+    type: PaginationType
+    "Apply named scopes to the related model query."
+    scopes: [String!]
+    "Default page size when paginated."
+    defaultCount: Int
+    "Maximum permitted page size when paginated."
+    maxCount: Int
+    "Optional custom edge type name when `type: CONNECTION`."
+    edgeType: String
+) on FIELD_DEFINITION
+
+"Resolve an inverse polymorphic `MorphedByMany` relation with pivot support and anti-N+1 batch loading."
+directive @morphedByMany(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+    "Optional pagination style (`PAGINATOR`, `SIMPLE`, or `CONNECTION`)."
+    type: PaginationType
+    "Apply named scopes to the related model query."
+    scopes: [String!]
+    "Default page size when paginated."
+    defaultCount: Int
+    "Maximum permitted page size when paginated."
+    maxCount: Int
+    "Optional custom edge type name when `type: CONNECTION`."
+    edgeType: String
+) on FIELD_DEFINITION
+
+"Eager-load a relation on resolved model(s) before returning."
+directive @with(
+    "Relation name on the resolved model."
+    relation: String!
+    "Apply named scopes to the eager-loaded relation."
+    scopes: [String!]
+) repeatable on FIELD_DEFINITION
+
+"Eager-load the count of a relation on resolved model(s) (exposed as `<relation>_count`)."
+directive @withCount(
+    "Relation name on the resolved model."
+    relation: String!
+    "Apply named scopes to the relation count query."
+    scopes: [String!]
+) repeatable on FIELD_DEFINITION
+
+"Eager-load a relation with optional scopes (alias/companion to `@with`)."
+directive @withRelation(
+    "Relation name on the resolved model."
+    relation: String!
+    "Apply named scopes to the eager-loaded relation."
+    scopes: [String!]
+) repeatable on FIELD_DEFINITION
+
+"Lazy-eager-load a list of relations on already-resolved model(s)."
+directive @lazyLoad(
+    "List of relation names to batch-load on the resolved model(s)."
+    relations: [String!]!
+) on FIELD_DEFINITION
