@@ -1,0 +1,596 @@
+# TODO — Porting completo di `nuwave/lighthouse` su `laravel-rust`
+
+> Roadmap operativa per raggiungere la **parità 100%** con [`nuwave/lighthouse`](https://github.com/nuwave/lighthouse) in Rust sopra [`laravel/rust-framework`](https://github.com/laravel/rust-framework), seguendo l'architettura definita in [`ARCHITECTURE.md`](./ARCHITECTURE.md).
+
+## Riepilogo Obiettivi di Parità
+
+| Area | Totale in `nuwave/lighthouse` | Stato |
+| :--- | :--- | :--- |
+| Fasi di sviluppo | 13 fasi (Fase 0 → Fase 12) + Milestone 0.5 (Vertical Slice ORM) | 4 / 14 |
+| Direttive SDL built-in | **119 direttive** | 1 / 119 |
+| Eventi lifecycle | 12 eventi (`StartRequest` → `EndRequest`) | 12 / 12 |
+| Scalari built-in | 6 scalari (`Date`, `DateTime`, `DateTimeTz`, `DateTimeUtc`, `Upload`, `DateScalar` base) | 0 / 6 |
+| Comandi CLI (`lighthouse:*`) | 16 comandi eseguibili + generatori base & stubs | 0 / 16 |
+| Broadcaster Subscriptions | 4 driver (`reverb`, `pusher`, `echo`, `log`) | 0 / 4 |
+| Moduli di Testing | 7 componenti principali | 6 / 7 |
+
+**Legenda:** `[ ]` Da fare · `[x]` Completato e verificato con test
+
+---
+
+## Fase 0 — Fondamenta, Workspace & Integrazione Core Laravel Rust
+
+- [x] **Setup Cargo Workspace** (`Cargo.toml` root + `crates/lighthouse` + `crates/lighthouse-macros`)
+  - [x] Impostare `edition = "2024"`, `rust-version = "1.99"` e `#![forbid(unsafe_code)]`
+  - [x] Configurare i lint di workspace allineati a `laravel-rust` (`missing_debug_implementations`, `missing_docs`, `clippy::all`)
+  - [x] Configurare dipendenza `laravel-rust = "0.1.4"` da **crates.io** con `default-features = false` (integrazione pura tramite `laravel::foundation::ServiceProvider`, nessuna dipendenza esterna di package tooling)
+  - [x] Definire feature flags modulari: `default = ["database"]`, `database`, `subscriptions`, `federation`, `defer`, `async-mutations`, `tracing`, `search`, `feature-flags`, `global-id`, `opentelemetry`, `full`
+  - [x] Adottare la convenzione di **match esatto rigoroso** SDL ↔ Rust (nessuna conversione implicita `camelCase ↔ snake_case`; mapping esplicito tramite `@rename`)
+- [x] **Configurazione tipizzata (`LighthouseConfig`)**
+  - [x] Implementare `#[derive(Section)]` con parità completa su `config/lighthouse.php`: `route`, `schema_path`, `schema_cache`, `query_cache`, `namespaces`, `error_handlers`, `guards`, `pagination`, `order_by`, `where_conditions`, `batchload_relations`, `transactional_mutations`, `subscriptions`, `federation`, `tracing`, `security` (`max_query_complexity`, `max_query_depth`, `disable_introspection`), `debug`
+  - [x] Supporto override da `.env` e da callback `with_config` dell'app
+- [x] **Service Provider (`LighthouseServiceProvider`)**
+  - [x] Implementare `laravel::foundation::ServiceProvider` (`config`, `register`, `boot`)
+  - [x] Builder fluente per configurazione esplicita (`.schema(...)`, `.register_model::<M>()`, `.register_policy::<P>()`, `.register_directive::<D>()`, `.register_scalar::<S>()`, `.register_resolver(...)`)
+  - [x] Auto-discovery opzionale tramite `inventory` per modelli, policy, resolver, scalari, validator, subscription e direttive
+- [x] **Gerarchia Errori (`error.rs`)**
+  - [x] Trait `ClientSafe` (`is_client_safe(&self) -> bool`, `get_category(&self) -> &str`, `extensions(&self)`)
+  - [x] `LighthouseError` enum con `thiserror` e mapping verso tutti i tipi PHP: `DefinitionException`, `DirectiveException`, `SchemaSyntaxError`, `AuthenticationException`, `AuthorizationException`, `ValidationException`, `RateLimitException`, `ClientSafeModelNotFoundException`, `InvalidDriverException`
+- [x] **Test Harness iniziale**
+  - [x] Configurare suite di test con `#[laravel::test]` e SQLite in-memory
+- [x] **Criterio di completamento Fase 0**: `cargo check --all-features` e `cargo test --no-default-features` passano con un `LighthouseServiceProvider` vuoto registrato su una `laravel::Application` di test.
+
+---
+
+## Milestone 0.5 — Vertical Slice / Spike ORM (`laravel::model 0.1.4`)
+
+> Obiettivo: validare subito le API reali di `laravel-rust = "0.1.4"` (in particolare `#[model]`, `Query<M>`, relazioni e transazioni) con un percorso end-to-end minimo prima di costruire sopra tutte le 119 direttive.
+
+- [x] **Mini-Core SDL & Esecuzione Pass-Through**
+  - [x] Parsing SDL e query minimo con `apollo-compiler` (`1.33.1`, tipi oggetto + `Query` + argomenti base)
+  - [x] Prototipo `ResolvedValue` ibrido (`Arc<dyn GraphQLObject>` + `Value`) e risoluzione campi con **match esatto rigoroso**
+  - [x] Handler HTTP Axum minimo `POST /graphql` montato tramite `LighthouseServiceProvider`
+- [x] **Spike Bridge `#[lighthouse::model]` + `@all` su SQLite**
+  - [x] Prototipo `#[lighthouse::model]` sopra un `#[model]` reale di `laravel-rust 0.1.4`
+  - [x] Prototipo esecuzione `@all` su query SQLite in-memory tramite `#[laravel::test]`
+- [x] **Audit API reali `laravel::model 0.1.4` & Registro Adapter**
+  - [x] Verificare capacità effettive di query builder dinamico, caricamento relazioni, `create!`/`update!`, transazioni e soft deletes in `0.1.4`
+  - [x] Documentare eventuali gap della `0.1.4` e progettare i relativi adapter interni puliti in `lighthouse::orm`
+- [x] **Criterio di completamento Milestone 0.5**: Una query GraphQL `POST /graphql` reale legge modelli `#[model]` da SQLite in-memory tramite `@all` in un `#[laravel::test]` e il report dei gap `0.1.4` è verificato.
+
+---
+
+## Fase 1 — Parser SDL, DocumentAST, Stitching & Schema Builder
+
+- [x] **Sorgente Schema & Stitching**
+  - [x] `SchemaSourceProvider` trait + implementazione file-system e in-memory
+  - [x] `SchemaStitcher` con risoluzione ricorsiva `#import path/to/file.graphql` e glob `#import *.graphql`, con rilevamento cicli
+  - [x] Macro opzionale `lighthouse::include_schema!("...")` (stitching, validazione sintattica a compile-time ed embedding dello schema nel binario unico)
+  - [x] `resources/default-schema.graphql` embedded (scalari, direttive core, tipi base)
+- [x] **AST Mutabile (`DocumentAST`)**
+  - [x] Wrapper `apollo-compiler` (`1.33.1`) → `DocumentAST` mutabile CoW (`Node<T>::make_mut()`) su `ast::Document` / `Schema` (tipi, interfacce, union, enum, input, scalar, direttive, estensioni `extend type ...`)
+  - [x] `ASTBuilder` (costruzione `DocumentAST` + esecuzione manipolatori AST)
+  - [x] `ASTHelper` (ricerca direttive su nodi, estrazione argomenti direttiva, merge estensioni, ispezione tipi nullable/list)
+  - [x] `TypeNodeConverter`, `ExecutableTypeNodeConverter`, `FallbackTypeNodeConverter`
+  - [x] `ASTCache` (caching dello SDL espanso + metadati Lighthouse serializzati su `laravel::cache` o file locale, con invalidazione)
+- [x] **Registry, Locator & Builder**
+  - [x] `RootType` (`Query`, `Mutation`, `Subscription`)
+  - [x] `TypeRegistry` (risoluzione tipi built-in, tipi SDL e tipi generati dinamicamente)
+  - [x] `DirectiveLocator` (lookup direttive per nome SDL, supporto multi-istanza e priorità registrazione esplicita vs `inventory`)
+  - [x] `SchemaBuilder` (assemblaggio `ExecutableSchema` da `DocumentAST` + `TypeRegistry` + `DirectiveLocator`)
+  - [x] `SchemaValidator` (validazione spec GraphQL tramite `apollo-compiler` + regole Lighthouse su direttive, tipi mancanti, firme incompatibili)
+  - [x] `SchemaPrinter` (esportazione SDL pulita tramite printer `apollo-compiler` + filtraggio estensioni Lighthouse)
+- [x] **Contratti Manipolazione AST**
+  - [x] `TypeManipulator`
+  - [x] `TypeExtensionManipulator`
+  - [x] `FieldManipulator`
+  - [x] `ArgManipulator`
+  - [x] `InputFieldManipulator`
+- [x] **Criterio di completamento Fase 1**: Parsing di schemi multi-file con `#import`, manipolazione AST di test, caching `ASTCache`, `SchemaValidator` e `SchemaPrinter` coperti da unit test.
+
+---
+
+## Fase 2 — Execution Engine, Contratti Direttive, HTTP/Axum & Testing Base
+
+- [x] **Motore di Esecuzione GraphQL Spec-Compliant**
+  - [x] Esecuzione operazioni `query` e `mutation`
+  - [x] Selezione operazione per `operationName`, variabili e default values, coercion input
+  - [x] Aliases, Named Fragments, Inline Fragments (`... on Type`), `@include(if:)`, `@skip(if:)`
+  - [x] Introspection completa (`__schema`, `__type`, `__typename`, rispetto di tipi nascosti/deprecati)
+  - [x] Batched Queries (array JSON di operazioni `[{ query: ... }, { query: ... }]`)
+- [x] **Contratti Direttive & Execution**
+  - [x] `Directive` (base + definizione SDL)
+  - [x] `FieldResolver` & `ProvidesResolver`
+  - [x] `FieldMiddleware` (catena `NextField`)
+  - [x] `TypeResolver` & `TypeMiddleware`
+  - [x] `ArgDirective`, `ArgDirectiveForArray`
+  - [x] `ArgTransformerDirective`, `ArgSanitizerDirective`, `ArgTraversalDirective`, `TransformArgsDirective`
+  - [x] `ArgBuilderDirective`, `ArgResolver`, `SaveAwareArgResolver`, `PreSaveArgumentsAware`
+  - [x] `FieldBuilderDirective`, `ComplexityResolverDirective`
+- [x] **Modello Argomenti & Contesto**
+  - [x] `ArgumentSet`, `Argument`, `NamedType`, `ListType`, `ArgumentSetFactory`, `ArgPartitioner`
+  - [x] `ResolveInfo` (field name, selection set, path, variable values, `ArgumentSet`)
+  - [x] `Resolved` & `ResolvedValue` ibrido (`Arc<dyn GraphQLObject>` tipizzato + `Value` dinamici, risoluzione sync/async uniforme con match esatto rigoroso dei nomi e supporto `@rename` in Fase 3)
+  - [x] `GraphQLContext` trait, `HttpGraphQLContext`, `UserGraphQLContext`, `CreatesContext`, `ContextFactory`
+  - [x] `SerializesContext` & `ContextSerializer`
+  - [x] `ResolverProvider`
+- [x] **Risposte & Error Handling**
+  - [x] `SingleResponse` & `ExtensionsResponse` (`CreatesResponse`)
+  - [x] Pipeline `ErrorHandler`, `ReportingErrorHandler`, `AlwaysReportingErrorHandler`, `ErrorPool`
+  - [x] Formattazione errori GraphQL (`message`, `locations`, `path`, `extensions.category`, debug stack/trace controllato da config)
+- [x] **Tutti i 12 Eventi Lifecycle (`laravel::event`)**
+  - [x] `StartRequest`
+  - [x] `StartOperationOrOperations`
+  - [x] `StartExecution`
+  - [x] `BuildSchemaString`
+  - [x] `ManipulateAST`
+  - [x] `RegisterDirectiveNamespaces`
+  - [x] `ValidateSchema`
+  - [x] `BuildExtensionsResponse`
+  - [x] `ManipulateResult`
+  - [x] `EndExecution`
+  - [x] `EndOperationOrOperations`
+  - [x] `EndRequest`
+- [x] **HTTP Layer (`laravel::http` / Axum)**
+  - [x] `GraphQLController` (POST JSON, POST multipart, GET query string)
+  - [x] Registrazione automatica route configurabile (`POST/GET /graphql`)
+  - [x] Middleware: `AcceptJson`, `AttemptAuthentication`, `EnsureXHR`, `LogGraphQLQueries`
+- [x] **Suite di Testing Base**
+  - [x] `MakesGraphQLRequests` su `laravel::Application` (`app.graphql(...)`, `app.multipart_graphql(...)`)
+  - [x] Assertion su `TestResponse` (`assert_graphql_data`, `assert_graphql_error`, `assert_graphql_validation_error`, ecc.)
+  - [x] `UsesTestSchema` & `TestSchemaProvider`
+  - [x] `MocksResolvers`, `MockResolverService`, `MockableResolver` & direttiva `@mock`
+  - [x] `RefreshesSchemaCache` & `RethrowingErrorHandler`
+- [x] **Criterio di completamento Fase 2**: Query e mutation GraphQL complete eseguite via HTTP in `#[laravel::test]` con `@mock`, context, introspection e batched queries.
+
+---
+
+## Fase 3 — Scalari, Tipi Avanzati, Direttive Generali & Argomenti
+
+- [ ] **Scalari Built-in & Proc-Macro**
+  - [ ] Base `DateScalar` + scalari `Date`, `DateTime`, `DateTimeTz`, `DateTimeUtc` (interop con `laravel::time` / `jiff` / `chrono`)
+  - [ ] Scalare `Upload` + supporto spec **GraphQL Multipart Request** (`operations`, `map`, file parts)
+  - [ ] Direttiva `@upload` (salvataggio su `laravel::storage` / filesystem disk, path, visibility, public)
+  - [ ] Proc-macro `#[lighthouse::scalar]`, `#[lighthouse::enum_type]`, `#[lighthouse::resolver]`, `#[lighthouse::directive]`
+- [ ] **Direttive su Tipi, Campi & Namespace**
+  - [ ] `@scalar` (binding scalare custom)
+  - [ ] `@enum` + `LaravelEnumType` (mapping enum Rust su enum GraphQL con valori custom)
+  - [ ] `@interface` (type resolver per GraphQL `interface`)
+  - [ ] `@union` (type resolver per GraphQL `union`)
+  - [ ] `@field` (binding esplicito a funzione/resolver Rust)
+  - [ ] `@method` (invocazione metodo su tipo/modello parent)
+  - [ ] `@event` (dispatch automatico di un evento `laravel::event` dopo la risoluzione)
+  - [ ] `@namespace` & `@namespaced` (risoluzione prefissi/moduli configurabili)
+  - [ ] `@hide` & `@show` (visibilità condizionale campi/argomenti per environment o condizione)
+- [ ] **Deprecation & Client Directives**
+  - [ ] `@deprecated` (su campi, enum values, argomenti, input fields)
+  - [ ] `DetectDeprecatedUsage` & `DeprecatedUsage`
+  - [ ] `ClientDirective` (gestione e ispezione direttive client-side)
+- [ ] **Direttive di Trasformazione & Sanitizzazione Argomenti**
+  - [ ] `@trim` (rimozione whitespace su stringhe/array)
+  - [ ] `@sanitize` (sanitizzazione configurabile su stringhe)
+  - [ ] `@hash` (hashing tramite `laravel::hash`, es. bcrypt/argon2 su password)
+  - [ ] `@convertEmptyStringsToNull` (su argomento, input field o globale)
+  - [ ] `@rename` (rinomina campo di risposta o argomento)
+  - [ ] `@renameArgs` (rinomina argomenti secondo convenzione/mappa)
+  - [ ] `@drop` & `@dropArgs` (rimozione argomenti prima della persistenza/risoluzione)
+  - [ ] `@spread` (appiattimento argomenti di input object nell'oggetto padre)
+  - [ ] `@nest` (annidamento di un sottoinsieme di argomenti)
+  - [ ] `@inject` (iniezione valori da `GraphQLContext`, es. `user.id`, nell'input)
+- [ ] **Criterio di completamento Fase 3**: Tutti gli scalari e le direttive di trasformazione/risoluzione testati end-to-end, incluso upload multipart su storage temporaneo.
+
+---
+
+## Fase 4 — Sicurezza Query, Rate Limiting & Validazione
+
+- [ ] **Sicurezza Query**
+  - [ ] `ProvidesValidationRules`, `ProvidesCacheableValidationRules`
+  - [ ] `ValidationRulesProvider` & `CacheableValidationRulesProvider`
+  - [ ] Regola `max_query_depth`
+  - [ ] Regola `max_query_complexity` + direttiva `@complexity` (statica e custom resolver `ComplexityResolverDirective`)
+  - [ ] Regola `disable_introspection`
+- [ ] **Rate Limiting**
+  - [ ] Direttiva `@throttle` (named rate limiter o inline `maxAttempts`/`decayMinutes`, integrazione con `laravel::cache` / rate limiter)
+  - [ ] `RateLimitException` mappata in errore client-safe GraphQL
+- [ ] **Motore di Validazione (`laravel::validation`)**
+  - [ ] Trait `Validator` + proc-macro `#[lighthouse::validator]`
+  - [ ] `RulesGatherer`, `ArgumentValidation`, `ArgumentSetValidation`, `WithReferenceRule`
+  - [ ] Direttiva `@rules` (regole su argomento e input field, messaggi custom, attributi custom)
+  - [ ] Direttiva `@rulesForArray` (regole a livello di lista stessa, es. `min`, `max`, `distinct`)
+  - [ ] Direttiva `@validate` (abilita validazione ricorsiva su input/argomenti)
+  - [ ] Direttiva `@validator` (collega classe/struct `Validator` su campo o input type)
+  - [ ] `ValidationErrorHandler` (output strutturato in `extensions.validation` compatibile con Lighthouse)
+  - [ ] Supporto regole DB (`unique`, `exists`) e regole asincrone di `laravel::validation`
+- [ ] **Criterio di completamento Fase 4**: Test su profondità/complessità query, `@throttle` con mock clock di `laravel::testing`, e suite completa di validazione (`@rules`, `@rulesForArray`, `@validator`, `@validate`).
+
+---
+
+## Fase 5 — Bridge ORM (`laravel::model`), Query Directives & Filtri Base
+
+- [ ] **Bridge `#[lighthouse::model]` verso `laravel::model`**
+  - [ ] Trait `GraphQLModel` (nome tabella, chiave primaria, connection, colonne leggibili/scrivibili, colonne tipizzate, scopes, relazioni, timestamps, soft deletes)
+  - [ ] Proc-macro `#[lighthouse::model]` per generare automaticamente il bridge dai campi `#[model]` di `laravel-rust`
+  - [ ] `ModelRegistry` (mappatura nome modello ↔ `GraphQLModel`)
+- [ ] **Direttive Query Base**
+  - [ ] `@model` (binding esplicito tra type GraphQL e modello Rust)
+  - [ ] `@all` (lista completa, compatibile con builder/filter/order/scopes)
+  - [ ] `@find` (ricerca singolo record per argomenti univoci/ID, errore o null se non trovato)
+  - [ ] `@first` (primo record che soddisfa i filtri)
+  - [ ] `@count` (conteggio scalare con supporto filtri)
+  - [ ] `@aggregate` (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX` su colonna e funzione)
+  - [ ] `@limit` (argomento limite su query/relazioni)
+  - [ ] `@scope` (invocazione scope registrati sul modello, es. `#[lighthouse::scope]`)
+  - [ ] `@builder` (invocazione funzione Rust custom per estendere `Query<M>`)
+  - [ ] `@withoutGlobalScopes` (esclusione global scopes dal query builder)
+- [ ] **Model Binding (`@bind`)**
+  - [ ] `@bind` (`BindDirective`, `BindDefinition`, `ModelBinding`, `PendingBinding`)
+  - [ ] Validazione binding (`Bind/Validation/*`) e iniezione automatica dei modelli risolti
+- [ ] **Tutte le Direttive Filtro Base (`ArgBuilderDirective`)**
+  - [ ] `@eq`
+  - [ ] `@neq`
+  - [ ] `@in`
+  - [ ] `@notIn`
+  - [ ] `@like` (con template opzionale `%value%`)
+  - [ ] `@where` (operatore custom `=`, `!=`, `>`, `>=`, `<`, `<=`, `like`, clausola `clause`)
+  - [ ] `@whereKey` (filtro su chiave primaria del modello)
+  - [ ] `@whereBetween`
+  - [ ] `@whereNotBetween`
+  - [ ] `@whereNull`
+  - [ ] `@whereNotNull`
+  - [ ] `@whereJsonContains`
+- [ ] **Criterio di completamento Fase 5**: Test di integrazione SQLite per tutte le query base, `@bind` e tutte le 12 direttive filtro.
+
+---
+
+## Fase 6 — Relazioni, Prevenzione N+1 (BatchLoader) & Paginazione
+
+- [ ] **Infrastruttura Batching anti-N+1**
+  - [ ] `BatchLoaderRegistry` (per richiesta GraphQL, key deterministica per campo/argomenti/selezione)
+  - [ ] `RelationBatchLoader`
+  - [ ] `ModelsLoader` trait + implementazioni:
+    - [ ] `SimpleModelsLoader`
+    - [ ] `CountModelsLoader`
+    - [ ] `AggregateModelsLoader`
+    - [ ] `PaginatedModelsLoader`
+- [ ] **Tutte le Direttive Relazionali & Eager Loading**
+  - [ ] `@belongsTo`
+  - [ ] `@hasOne`
+  - [ ] `@hasMany` (con supporto `type: PAGINATOR | SIMPLE | CONNECTION`, `@where`, `@orderBy`, `@limit`)
+  - [ ] `@belongsToMany` (incl. accesso dati `pivot` e `edge`)
+  - [ ] `@hasOneThrough`
+  - [ ] `@hasManyThrough`
+  - [ ] `@morphTo`
+  - [ ] `@morphOne`
+  - [ ] `@morphMany`
+  - [ ] `@morphToMany`
+  - [ ] `@morphedByMany`
+  - [ ] `@with` (eager loading esplicito di relazioni prima della risoluzione)
+  - [ ] `@withCount` (eager loading conteggio relazioni)
+  - [ ] `@withRelation` (base/custom eager loading relazione)
+  - [ ] `@lazyLoad` (lazy eager loading dopo la risoluzione del modello)
+- [ ] **Paginazione Completa (`@paginate`)**
+  - [ ] `PaginationType`: `PAGINATOR`, `SIMPLE`, `CONNECTION`
+  - [ ] `PaginationManipulator` (generazione automatica in AST di `*Paginator`, `PaginatorInfo`, `*SimplePaginator`, `SimplePaginatorInfo`, `*Connection`, `*Edge`, `PageInfo`)
+  - [ ] `PaginatorField` & `SimplePaginatorField`
+  - [ ] `ConnectionField` & `Cursor` (encode/decode cursore Relay base64, `first`/`after`, `last`/`before`)
+  - [ ] `PaginationArgs` (`defaultCount`, `maxCount`)
+  - [ ] `ZeroPerPagePaginator` & `ZeroPerPageLengthAwarePaginator` (`first: 0` restituisce metadata `total` senza righe)
+  - [ ] Paginazione su root query, relazioni `@hasMany`/`@belongsToMany`/`@morphMany` e custom builder
+- [ ] **Criterio di completamento Fase 6**: Test di conteggio query SQL reali (verifica 2 query invece di N+1 su alberi annidati), test su tutte le 11 relazioni incluse polimorfiche e pivot, e test su tutti e 3 i tipi di paginazione.
+
+---
+
+## Fase 7 — Mutations ORM, Nested Mutations & Soft Deletes
+
+- [ ] **Direttive Mutation ORM**
+  - [ ] `@create` (`SaveModel`)
+  - [ ] `@createMany` (`ManyModelMutationDirective`)
+  - [ ] `@update` (`UpdateModel`)
+  - [ ] `@updateMany`
+  - [ ] `@upsert` (`UpsertModel`)
+  - [ ] `@upsertMany`
+  - [ ] `@delete` (`ModifyModelExistenceDirective`, supporto singolo ID o array di ID, `globalId`)
+  - [ ] `TransactionalMutations` (esecuzione atomica su transazione `laravel::db`, rollback automatico su errore in qualsiasi nested step)
+- [ ] **Nested Mutations (`Execution/Arguments`)**
+  - [ ] `ResolveNested` & `DelegatesPreSaveArguments`
+  - [ ] `NestedBelongsTo` (`create`, `update`, `upsert`, `connect`, `disconnect`, `delete`)
+  - [ ] `NestedOneToOne` (`create`, `update`, `upsert`, `delete`)
+  - [ ] `NestedOneToMany` (`create`, `update`, `upsert`, `delete`, `connect`, `disconnect`, `sync`)
+  - [ ] `NestedManyToMany` (`create`, `update`, `upsert`, `delete`, `connect`, `disconnect`, `sync`, `syncWithoutDetaching`, colonne pivot)
+  - [ ] `NestedMorphTo` (`connect`, `disconnect`)
+- [ ] **Soft Deletes**
+  - [ ] `@softDeletes` (aggiunge automaticamente argomento `trashed: Trashed` al campo)
+  - [ ] `@trashed` (filtro esplicito `WITH`, `WITHOUT`, `ONLY`)
+  - [ ] `@restore` (ripristino record soft-deleted)
+  - [ ] `@forceDelete` (eliminazione definitiva anche se soft-deleted)
+- [ ] **Criterio di completamento Fase 7**: Test transazionali (incluso rollback su fallimento nested), test per tutte le operazioni nested (`connect`/`sync`/`upsert`/pivot) e test ciclo completo soft-delete → restore → forceDelete.
+
+---
+
+## Fase 8 — Query Dinamiche: `@whereConditions` & `@orderBy`
+
+- [ ] **WhereConditions**
+  - [ ] `@whereConditions` (generazione dinamica input type `WhereConditions` nell'AST con `column`, `operator`, `value`, `AND`, `OR`, `HAS`)
+  - [ ] `@whereHasConditions` (filtraggio ricorsivo su relazioni `EXISTS` / `HAS` con `condition`, `operator`, `amount`)
+  - [ ] `WhereConditionsHandler`
+  - [ ] `Operator` trait + `SQLOperator` default (`EQ`, `NEQ`, `GT`, `GTE`, `LT`, `LTE`, `LIKE`, `NOT_LIKE`, `IN`, `NOT_IN`, `BETWEEN`, `NOT_BETWEEN`, `IS_NULL`, `IS_NOT_NULL`)
+  - [ ] Supporto `columns` allowlist e `columnsEnum` tipizzato nello schema
+- [ ] **OrderBy**
+  - [ ] `@orderBy` (generazione `OrderByClause` / `SortOrder` `ASC`/`DESC`)
+  - [ ] Supporto `columns`, `columnsEnum`, ordinamento per colonne di relazioni (`relations`), e ordinamento per aggregati (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`)
+- [ ] **Criterio di completamento Fase 8**: Test su alberi booleani complessi (`AND`/`OR`/`HAS` annidati), enum ristrette per sicurezza e ordinamento per relazioni/aggregati.
+
+---
+
+## Fase 9 — Autenticazione, Autorizzazione (`#[policy]`), Caching & CacheControl
+
+- [ ] **Autenticazione & Autorizzazione**
+  - [ ] `@guard` (selezione guard di autenticazione `laravel::auth`, enforcement utente autenticato)
+  - [ ] `@auth` (risoluzione diretta utente autenticato dal context)
+  - [ ] `@whereAuth` (filtraggio automatico query per utente corrente su colonna/relazione)
+  - [ ] Bridge verso `#[policy]` e `laravel::auth::Access`
+  - [ ] `@can` (policy su argomenti/modello caricato)
+  - [ ] `@canFind` (carica record tramite findArgs e verifica policy)
+  - [ ] `@canModel` (verifica policy a livello di classe/tipo modello senza istanza, es. `create`, `viewAny`)
+  - [ ] `@canQuery` (verifica policy filtrando la query stessa, es. `query`)
+  - [ ] `@canResolved` (verifica policy *dopo* la risoluzione del campo sul valore ottenuto)
+  - [ ] `@canRoot` (verifica policy sul `$root` parent)
+  - [ ] `AuthenticationErrorHandler` & `AuthorizationErrorHandler`
+- [ ] **Query & Field Caching (`laravel::cache`)**
+  - [ ] `CacheKeyAndTags` trait & `CacheKeyAndTagsGenerator`
+  - [ ] `QueryCache`
+  - [ ] `@cache` (`maxAge`, `private`, custom tags)
+  - [ ] `@cacheKey` (designazione campo chiave per il caching del tipo parent)
+  - [ ] `@clearCache` (invalidazione puntuale/tag dopo una mutation)
+- [ ] **HTTP Cache-Control**
+  - [ ] `CacheControl` collector per richiesta
+  - [ ] `@cacheControl` (`maxAge`, `scope: PUBLIC | PRIVATE`, `inheritMaxAge`)
+  - [ ] Calcolo del `maxAge` minimo e dello scope più restrittivo lungo l'albero di esecuzione + emissione header HTTP `Cache-Control`
+- [ ] **Criterio di completamento Fase 9**: Test per ogni direttiva `@can*` con policy Rust `#[policy]`, invalidazione `@clearCache`, isolamento cache `private` per utente e verifica header HTTP `Cache-Control`.
+
+---
+
+## Fase 10 — Subscriptions Real-Time, Async Mutations & `@defer`
+
+- [ ] **GraphQL Subscriptions (`subscriptions` feature)**
+  - [ ] Trait `GraphQLSubscription` (`authorize`, `filter`, `resolve`, `encode_topic`, `decode_topic`) + `#[lighthouse::subscription]`
+  - [ ] `NotFoundSubscription`
+  - [ ] Direttiva `@subscription` (collegamento campo `Subscription` a `GraphQLSubscription`)
+  - [ ] Direttiva `@broadcast` (trigger broadcast automatico dopo una mutation)
+  - [ ] `SubscriptionRegistry`, `SubscriptionResolverProvider`, `SubscriptionBroadcaster`
+  - [ ] `SubscriptionAuthorizer`, `SubscriptionGuard`, `SubscriptionController`, `SubscriptionRouter`
+  - [ ] `SubscriptionStorage` (Cache / Redis)
+  - [ ] `BroadcastDriverManager` & `BroadcastSubscriptionJob` (esecuzione su `laravel::queue`)
+  - [ ] `SubscriptionExceptionHandler` & iteratori batching
+  - [ ] Driver Broadcasters:
+    - [ ] **Laravel Reverb** (integrazione nativa `laravel::reverb` / WebSocket)
+    - [ ] **Pusher** (HTTP API compatibile)
+    - [ ] **Echo / SSE** (Server-Sent Events)
+    - [ ] **Log** (sviluppo locale)
+  - [ ] Testing helper `TestsSubscriptions`
+- [ ] **Async Mutations (`async-mutations` feature)**
+  - [ ] Direttiva `@async`
+  - [ ] `AsyncMutation` job su `laravel::queue` & `AsyncRoot`
+- [ ] **Incremental Delivery (`defer` feature)**
+  - [ ] Direttiva `@defer` (`DeferrableDirective`) & motore `Defer`
+  - [ ] `CanStreamResponse`, `ResponseStream`, `MemoryStream`
+  - [ ] Risposta HTTP streaming `multipart/mixed` secondo la spec GraphQL Incremental Delivery
+- [ ] **Criterio di completamento Fase 10**: Test end-to-end subscription con `TestsSubscriptions` e `laravel::reverb`, test `@async` con coda in-memory e test HTTP streaming `multipart/mixed` per `@defer`.
+
+---
+
+## Fase 11 — GlobalId (Relay), Apollo Federation v1/v2 & Integrazioni Ecosistema
+
+- [ ] **Relay Global Object Identification (`global-id` feature)**
+  - [ ] `GlobalId` trait & `Base64GlobalId` (`encode(type, id)` / `decode(global_id)`)
+  - [ ] `NodeRegistry`
+  - [ ] Direttiva `@globalId` (encoding output / decoding input su argomenti e campi)
+  - [ ] Direttiva `@node` (implementazione interfaccia `Node` e generazione/risoluzione query `node(id: ID!)`)
+- [ ] **Apollo Federation v1 & v2 (`federation` feature)**
+  - [ ] `ASTManipulator`, `FederationHelper`, `FederationPrinter`, `FederationSchemaValidator`
+  - [ ] Tipi di servizio: `_Service`, `_service { sdl }`, `_Any`, `_Entity`, query `_entities(representations: [_Any!]!)`
+  - [ ] `EntityResolverProvider` & `BatchedEntityResolver` (risoluzione batch di entità per chiave `@key`)
+  - [ ] Tutte le 12 direttive Federation:
+    - [ ] `@key`
+    - [ ] `@external`
+    - [ ] `@requires`
+    - [ ] `@provides`
+    - [ ] `@extends`
+    - [ ] `@shareable`
+    - [ ] `@inaccessible`
+    - [ ] `@override`
+    - [ ] `@tag`
+    - [ ] `@link`
+    - [ ] `@composeDirective`
+    - [ ] `@interfaceObject`
+- [ ] **Ricerca Full-Text (`search` feature → `laravel::search`)**
+  - [ ] Direttiva `@search` (ricerca su indice modello, compatibile con `@paginate`)
+  - [ ] Direttiva `@scoutBuilder` & `ScoutEnhancer`
+- [ ] **Feature Flags (`feature-flags` feature → `laravel::feature`)**
+  - [ ] Direttiva `@feature` (esposizione/gating condizionale di campi e tipi tramite `laravel::feature`)
+- [ ] **Tracing & Observability (`tracing` feature)**
+  - [ ] Direttiva `@tracing` & `TracingUtilities`
+  - [ ] Driver `ApolloTracing` (`extensions.tracing`)
+  - [ ] Driver `FederatedTracing` (`extensions.ftv1` protobuf base64 per Apollo Router)
+  - [ ] Integrazione nativa con `tracing` / OpenTelemetry di `laravel-rust`
+- [ ] **Criterio di completamento Fase 11**: Test compatibilità subgraph Apollo Federation (`_service`, `_entities` batched, tutte le 12 direttive), test Relay `node(id:)`, `@search`, `@feature` e verifica payload `tracing`/`ftv1`.
+
+---
+
+## Fase 12 — CLI (`laravel::console`), Documentazione & Audit Parità 100%
+
+- [ ] **Comandi Console (`laravel::console`)**
+  - [ ] Astrazione base generatori (`LighthouseGeneratorCommand`, `FieldGeneratorCommand`) + template `stubs/`
+  - [ ] `lighthouse:validate-schema`
+  - [ ] `lighthouse:print-schema` (con flag `--federation`, `--write`)
+  - [ ] `lighthouse:cache`
+  - [ ] `lighthouse:clear-cache`
+  - [ ] `lighthouse:clear-schema-cache`
+  - [ ] `lighthouse:clear-query-cache`
+  - [ ] `lighthouse:ide-helper` (generazione `schema-directives.graphql` e `_ide_helper`)
+  - [ ] `lighthouse:query`
+  - [ ] `lighthouse:mutation`
+  - [ ] `lighthouse:subscription`
+  - [ ] `lighthouse:field`
+  - [ ] `lighthouse:directive`
+  - [ ] `lighthouse:scalar`
+  - [ ] `lighthouse:interface`
+  - [ ] `lighthouse:union`
+  - [ ] `lighthouse:validator`
+- [ ] **Documentazione & Esempi**
+  - [ ] Documentazione in `docs/` (getting-started, schema, models, mutations, validation, auth, subscriptions, federation, testing) coerente con `laravel/rust-framework/docs/`
+  - [ ] Progetto esempio completo (`examples/blog-api`) con auth, paginazione, nested mutations, `@whereConditions` e subscriptions Reverb
+- [ ] **Benchmark & Audit Finale**
+  - [ ] Benchmark Criterion su parsing, AST cache hit, query N+1 batched e serializzazione
+  - [ ] Verifica 119/119 direttive nella Matrice di Parità qui sotto
+  - [ ] `cargo test --all-features` verde (SQLite in-memory di default) e verifica test Postgres/MySQL opt-in (`#[ignore]` con variabili d'ambiente dedicate, stile `laravel-rust`)
+  - [ ] `cargo test --no-default-features` verde
+  - [ ] `cargo clippy --all-targets --all-features -- -D warnings` zero warning
+- [ ] **Criterio di completamento Fase 12**: Release `v0.1.0` pronta, parità 100% verificata.
+
+---
+
+## Appendice — Matrice Completa di Parità Direttive (119 / 119)
+
+> Elenco esaustivo di **tutte le 119 direttive concrete** presenti in `nuwave/lighthouse` (`src/Schema/Directives` e sottomoduli).
+
+### 1. Query, Aggregati & Modelli (11)
+- [ ] `@model` (Fase 5)
+- [ ] `@all` (Fase 5)
+- [ ] `@find` (Fase 5)
+- [ ] `@first` (Fase 5)
+- [ ] `@count` (Fase 5)
+- [ ] `@aggregate` (Fase 5)
+- [ ] `@limit` (Fase 5)
+- [ ] `@scope` (Fase 5)
+- [ ] `@builder` (Fase 5)
+- [ ] `@withoutGlobalScopes` (Fase 5)
+- [ ] `@bind` (Fase 5)
+
+### 2. Filtri Base & Condizioni Dinamiche (14)
+- [ ] `@eq` (Fase 5)
+- [ ] `@neq` (Fase 5)
+- [ ] `@in` (Fase 5)
+- [ ] `@notIn` (Fase 5)
+- [ ] `@like` (Fase 5)
+- [ ] `@where` (Fase 5)
+- [ ] `@whereKey` (Fase 5)
+- [ ] `@whereBetween` (Fase 5)
+- [ ] `@whereNotBetween` (Fase 5)
+- [ ] `@whereNull` (Fase 5)
+- [ ] `@whereNotNull` (Fase 5)
+- [ ] `@whereJsonContains` (Fase 5)
+- [ ] `@whereConditions` (Fase 8)
+- [ ] `@whereHasConditions` (Fase 8)
+
+### 3. Ordinamento & Paginazione (2)
+- [ ] `@orderBy` (Fase 8)
+- [ ] `@paginate` (Fase 6)
+
+### 4. Relazioni & Eager Loading (15)
+- [ ] `@belongsTo` (Fase 6)
+- [ ] `@hasOne` (Fase 6)
+- [ ] `@hasMany` (Fase 6)
+- [ ] `@belongsToMany` (Fase 6)
+- [ ] `@hasOneThrough` (Fase 6)
+- [ ] `@hasManyThrough` (Fase 6)
+- [ ] `@morphTo` (Fase 6)
+- [ ] `@morphOne` (Fase 6)
+- [ ] `@morphMany` (Fase 6)
+- [ ] `@morphToMany` (Fase 6)
+- [ ] `@morphedByMany` (Fase 6)
+- [ ] `@with` (Fase 6)
+- [ ] `@withCount` (Fase 6)
+- [ ] `@withRelation` (Fase 6)
+- [ ] `@lazyLoad` (Fase 6)
+
+### 5. Mutations & Soft Deletes (11)
+- [ ] `@create` (Fase 7)
+- [ ] `@createMany` (Fase 7)
+- [ ] `@update` (Fase 7)
+- [ ] `@updateMany` (Fase 7)
+- [ ] `@upsert` (Fase 7)
+- [ ] `@upsertMany` (Fase 7)
+- [ ] `@delete` (Fase 7)
+- [ ] `@softDeletes` (Fase 7)
+- [ ] `@trashed` (Fase 7)
+- [ ] `@restore` (Fase 7)
+- [ ] `@forceDelete` (Fase 7)
+
+### 6. Tipi, Risoluzione, Visibilità & File (12)
+- [ ] `@scalar` (Fase 3)
+- [ ] `@enum` (Fase 3)
+- [ ] `@interface` (Fase 3)
+- [ ] `@union` (Fase 3)
+- [ ] `@field` (Fase 3)
+- [ ] `@method` (Fase 3)
+- [ ] `@event` (Fase 3)
+- [ ] `@namespace` (Fase 3)
+- [ ] `@namespaced` (Fase 3)
+- [ ] `@hide` (Fase 3)
+- [ ] `@show` (Fase 3)
+- [ ] `@deprecated` (Fase 3)
+
+### 7. Trasformazione & Manipolazione Argomenti (11)
+- [ ] `@trim` (Fase 3)
+- [ ] `@sanitize` (Fase 3)
+- [ ] `@hash` (Fase 3)
+- [ ] `@convertEmptyStringsToNull` (Fase 3)
+- [ ] `@rename` (Fase 3)
+- [ ] `@renameArgs` (Fase 3)
+- [ ] `@drop` (Fase 3)
+- [ ] `@dropArgs` (Fase 3)
+- [ ] `@spread` (Fase 3)
+- [ ] `@nest` (Fase 3)
+- [ ] `@inject` (Fase 3)
+
+### 8. Upload, Validazione, Sicurezza & Rate Limiting (7)
+- [ ] `@upload` (Fase 3)
+- [ ] `@complexity` (Fase 4)
+- [ ] `@throttle` (Fase 4)
+- [ ] `@rules` (Fase 4)
+- [ ] `@rulesForArray` (Fase 4)
+- [ ] `@validate` (Fase 4)
+- [ ] `@validator` (Fase 4)
+
+### 9. Autenticazione & Autorizzazione (9)
+- [ ] `@guard` (Fase 9)
+- [ ] `@auth` (Fase 9)
+- [ ] `@whereAuth` (Fase 9)
+- [ ] `@can` (Fase 9)
+- [ ] `@canFind` (Fase 9)
+- [ ] `@canModel` (Fase 9)
+- [ ] `@canQuery` (Fase 9)
+- [ ] `@canResolved` (Fase 9)
+- [ ] `@canRoot` (Fase 9)
+
+### 10. Caching, Subscriptions, Async & Defer (8)
+- [ ] `@cache` (Fase 9)
+- [ ] `@cacheKey` (Fase 9)
+- [ ] `@clearCache` (Fase 9)
+- [ ] `@cacheControl` (Fase 9)
+- [ ] `@subscription` (Fase 10)
+- [ ] `@broadcast` (Fase 10)
+- [ ] `@async` (Fase 10)
+- [ ] `@defer` (Fase 10)
+
+### 11. GlobalId, Federation, Search, Feature Flags, Tracing & Testing (19)
+- [ ] `@globalId` (Fase 11)
+- [ ] `@node` (Fase 11)
+- [ ] `@key` (Fase 11)
+- [ ] `@external` (Fase 11)
+- [ ] `@requires` (Fase 11)
+- [ ] `@provides` (Fase 11)
+- [ ] `@extends` (Fase 11)
+- [ ] `@shareable` (Fase 11)
+- [ ] `@inaccessible` (Fase 11)
+- [ ] `@override` (Fase 11)
+- [ ] `@tag` (Fase 11)
+- [ ] `@link` (Fase 11)
+- [ ] `@composeDirective` (Fase 11)
+- [ ] `@interfaceObject` (Fase 11)
+- [ ] `@search` (Fase 11)
+- [ ] `@scoutBuilder` (Fase 11)
+- [ ] `@feature` (Fase 11)
+- [ ] `@tracing` (Fase 11)
+- [x] `@mock` (Fase 2)

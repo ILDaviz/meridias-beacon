@@ -1,0 +1,9 @@
+#import ../types/02_post.graphql
+
+input CreatePostInput {
+    title: String!
+}
+
+type Mutation {
+    createPost(input: CreatePostInput!): Post! @field(resolver: "Mutation.createPost")
+}

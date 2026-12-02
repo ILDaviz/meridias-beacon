@@ -1,0 +1,87 @@
+# Default built-in GraphQL definitions for lighthouse-rust.
+# Spec built-in directives (@skip, @include, @deprecated, @specifiedBy, @oneOf)
+# are provided by the GraphQL specification and must not be redeclared here.
+
+"A date string with format `Y-m-d`, e.g. `2011-05-23`."
+scalar Date
+
+"A datetime string with format `Y-m-d H:i:s`, e.g. `2018-05-23 13:43:32`."
+scalar DateTime
+
+"A datetime and timezone string in ISO 8601 format `Y-m-dTH:i:sO`, e.g. `2020-04-20T13:53:12+02:00`."
+scalar DateTimeTz
+
+"A UTC datetime string in ISO 8601 format `Y-m-dTH:i:s.vZ`, e.g. `2020-04-20T13:53:12.000Z`."
+scalar DateTimeUtc
+
+"Directions for ordering a list of records."
+enum SortOrder {
+    "Sort records in ascending order."
+    ASC
+    "Sort records in descending order."
+    DESC
+}
+
+"Specify if you want to include or exclude trashed results from a query."
+enum Trashed {
+    "Only return trashed records."
+    ONLY
+    "Return both trashed and non-trashed records."
+    WITH
+    "Only return non-trashed records."
+    WITHOUT
+}
+
+"Map a GraphQL object type to a Rust model struct."
+directive @model(
+    "The Rust model name (exact match) if different from the GraphQL type name."
+    class: String
+) on OBJECT
+
+"Fetch all models from the database for a list field."
+directive @all(
+    "Specify the model name to query if it differs from the return type."
+    model: String
+    "Apply scopes to the query."
+    scopes: [String!]
+) on FIELD_DEFINITION
+
+"Find a single model based on the provided arguments."
+directive @find(
+    "Specify the model name to query if it differs from the return type."
+    model: String
+    "Apply scopes to the query."
+    scopes: [String!]
+) on FIELD_DEFINITION
+
+"Get the first model matching the query."
+directive @first(
+    "Specify the model name to query if it differs from the return type."
+    model: String
+    "Apply scopes to the query."
+    scopes: [String!]
+) on FIELD_DEFINITION
+
+"Map a GraphQL field or argument to a different Rust attribute/column name."
+directive @rename(
+    "The exact Rust field, column, or argument name."
+    attribute: String!
+) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Resolve a field using a registered Rust resolver function."
+directive @field(
+    "The registered resolver name."
+    resolver: String!
+) on FIELD_DEFINITION
+
+"Filter a query where the column equals the argument value."
+directive @eq(
+    "The column name to compare against (defaults to the argument name)."
+    key: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Return a mocked value for this field during testing."
+directive @mock(
+    "Mock key used to look up the mocked resolver."
+    key: String = "default"
+) on FIELD_DEFINITION

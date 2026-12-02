@@ -1,0 +1,9 @@
+#import ../shared/timestampable.graphql
+#import 01_user.graphql
+
+type Post implements Timestampable {
+    id: ID!
+    title: String!
+    author: User!
+    created_at: DateTime!
+}

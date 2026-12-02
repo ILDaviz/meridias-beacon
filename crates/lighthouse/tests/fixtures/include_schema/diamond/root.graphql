@@ -1,0 +1,6 @@
+#import left.graphql
+#import right.graphql
+
+type Query {
+    item: SharedItem!
+}

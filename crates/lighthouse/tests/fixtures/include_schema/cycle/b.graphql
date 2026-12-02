@@ -1,0 +1,5 @@
+#import a.graphql
+
+type Extra {
+    name: String
+}

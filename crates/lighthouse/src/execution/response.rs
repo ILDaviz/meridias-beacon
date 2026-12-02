@@ -1,0 +1,134 @@
+//! GraphQL response payloads (`SingleResponse`, `ExtensionsResponse`, `CreatesResponse`,
+//! and batched query responses).
+
+use std::fmt;
+
+use serde::Serialize;
+use serde_json::{Map as JsonMap, Value as JsonValue};
+
+use super::error_handler::GraphQLErrorItem;
+
+/// Standard single-operation GraphQL execution response (`SingleResponse` / `GraphQLResponse`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GraphQLResponse {
+    /// Execution result data (`None` omitted on request-level errors).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<JsonValue>,
+    /// GraphQL errors raised during parsing, validation, or execution.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<GraphQLErrorItem>,
+    /// Optional GraphQL response `extensions` map (e.g. tracing, cacheControl).
+    #[serde(skip_serializing_if = "JsonMap::is_empty")]
+    pub extensions: JsonMap<String, JsonValue>,
+}
+
+/// Alias matching Lighthouse's `SingleResponse` naming.
+pub type SingleResponse = GraphQLResponse;
+
+impl GraphQLResponse {
+    /// Creates a successful [`GraphQLResponse`] containing `data`.
+    #[must_use]
+    pub fn with_data(data: JsonValue) -> Self {
+        Self {
+            data: Some(data),
+            errors: Vec::new(),
+            extensions: JsonMap::new(),
+        }
+    }
+
+    /// Creates a request-level error [`GraphQLResponse`] (no `data` key).
+    #[must_use]
+    pub fn from_errors(errors: Vec<GraphQLErrorItem>) -> Self {
+        Self {
+            data: None,
+            errors,
+            extensions: JsonMap::new(),
+        }
+    }
+
+    /// Inserts an extension entry into `extensions`.
+    pub fn insert_extension(&mut self, key: impl Into<String>, value: JsonValue) {
+        self.extensions.insert(key.into(), value);
+    }
+
+    /// Converts the response into a `serde_json::Value`.
+    #[must_use]
+    pub fn to_json(&self) -> JsonValue {
+        serde_json::to_value(self).unwrap_or(JsonValue::Null)
+    }
+}
+
+/// Response wrapper carrying top-level GraphQL `extensions` produced by
+/// `BuildExtensionsResponse` listeners before finalizing the HTTP JSON payload.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct ExtensionsResponse {
+    /// Extension key-value entries (`tracing`, `cacheControl`, etc.).
+    pub extensions: JsonMap<String, JsonValue>,
+}
+
+impl ExtensionsResponse {
+    /// Creates an empty [`ExtensionsResponse`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts an extension key/value pair.
+    pub fn insert(&mut self, key: impl Into<String>, value: JsonValue) {
+        self.extensions.insert(key.into(), value);
+    }
+
+    /// Merges all entries from this [`ExtensionsResponse`] into `response`.
+    pub fn apply_to(&self, response: &mut SingleResponse) {
+        for (k, v) in &self.extensions {
+            response.extensions.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+/// Batched GraphQL response corresponding to a JSON array of operations.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct BatchResponse {
+    /// Individual responses in matching request order.
+    pub responses: Vec<SingleResponse>,
+}
+
+/// Alias matching `GraphQLBatchResponse` naming.
+pub type GraphQLBatchResponse = BatchResponse;
+
+impl BatchResponse {
+    /// Wraps a list of [`SingleResponse`]s into a [`BatchResponse`].
+    #[must_use]
+    pub fn new(responses: Vec<SingleResponse>) -> Self {
+        Self { responses }
+    }
+
+    /// Converts the batch response into a JSON array.
+    #[must_use]
+    pub fn to_json(&self) -> JsonValue {
+        serde_json::to_value(self).unwrap_or(JsonValue::Null)
+    }
+}
+
+/// Contract responsible for turning execution result payloads into final HTTP JSON bodies.
+pub trait CreatesResponse: Send + Sync + fmt::Debug {
+    /// Builds the serialized JSON response for a single GraphQL operation.
+    fn create_response(&self, result: SingleResponse) -> JsonValue;
+
+    /// Builds the serialized JSON array response for batched GraphQL operations.
+    fn create_batch_response(&self, results: BatchResponse) -> JsonValue {
+        results.to_json()
+    }
+}
+
+/// Default [`CreatesResponse`] implementation serializing [`SingleResponse`] and [`BatchResponse`]
+/// directly as standard GraphQL-over-HTTP JSON.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultResponseCreator;
+
+impl CreatesResponse for DefaultResponseCreator {
+    fn create_response(&self, result: SingleResponse) -> JsonValue {
+        result.to_json()
+    }
+}

@@ -1,0 +1,4 @@
+type SharedItem {
+    id: ID!
+    label: String!
+}

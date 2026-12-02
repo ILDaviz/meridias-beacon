@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/lighthouse",
+    "crates/lighthouse-macros",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[workspace.dependencies]
+apollo-compiler = "1.33.1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["multipart"] }
+glob = "0.3"
+http = "1"
+inventory = "0.3"
+laravel-rust = { version = "0.1.4", default-features = false }
+lighthouse-macros = { path = "crates/lighthouse-macros" }
+proc-macro2 = "1"
+quote = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+syn = { version = "2", features = ["full"] }
+thiserror = "2"
+tokio = { version = "1", features = ["sync"] }
+tracing = "0.1"

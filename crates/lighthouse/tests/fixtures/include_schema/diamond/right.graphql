@@ -1,0 +1,5 @@
+#import shared.graphql
+
+type RightNode {
+    shared: SharedItem!
+}

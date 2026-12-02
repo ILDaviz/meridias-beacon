@@ -1,0 +1,9 @@
+#import ./scalars.graphql
+#import ./types/*.graphql
+#import ./mutations/post_mutations.graphql
+
+type Query {
+    posts(order: SortOrder = ASC): [Post!]! @field(resolver: "Query.posts")
+    users: [User!]! @field(resolver: "Query.users")
+    serverTime: DateTime! @field(resolver: "Query.serverTime")
+}

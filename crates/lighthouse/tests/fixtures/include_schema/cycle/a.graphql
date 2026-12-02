@@ -1,0 +1,5 @@
+#import b.graphql
+
+type Query {
+    a: String
+}

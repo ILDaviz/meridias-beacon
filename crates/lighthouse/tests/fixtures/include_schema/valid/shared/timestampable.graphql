@@ -1,0 +1,3 @@
+interface Timestampable {
+    created_at: DateTime!
+}

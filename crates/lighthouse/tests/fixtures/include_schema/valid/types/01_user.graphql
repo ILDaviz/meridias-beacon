@@ -1,0 +1,8 @@
+#import ../shared/timestampable.graphql
+#import ../scalars.graphql
+
+type User implements Timestampable {
+    id: ID!
+    email: Email!
+    created_at: DateTime!
+}
