@@ -14,6 +14,7 @@ pub mod provider;
 pub mod scalars;
 pub mod schema;
 pub mod testing;
+pub mod validation;
 
 #[doc(hidden)]
 pub use inventory as __inventory;
@@ -30,7 +31,15 @@ pub use directives::{
 };
 pub use error::{ClientSafe, LighthouseError, Result};
 pub use events::{LifecycleEvent, LifecycleEventBus};
-pub use lighthouse_macros::{directive, enum_type, include_schema, model, resolver, scalar};
+pub use lighthouse_macros::{
+    directive, enum_type, include_schema, model, resolver, scalar, scope, scopes, validator,
+};
+#[cfg(feature = "database")]
+pub use orm::{
+    AggregateFunction, BindDefinition, BindDirective, BuilderInvocation, ColumnDescriptor,
+    ErasedModel, GraphQLModel, ModelAdapter, ModelBinding, ModelFilter, ModelRegistry,
+    PendingBinding, QuerySpec, RelationDescriptor, RelationKind, ScopeInvocation,
+};
 pub use provider::{LighthouseRegistry, LighthouseServiceProvider};
 pub use scalars::{
     Date, DateFormat, DateScalar, DateTime, DateTimeTz, DateTimeUtc, EnumRegistry, GraphQLEnum,
@@ -39,6 +48,17 @@ pub use scalars::{
 pub use schema::{
     DirectiveLocator, RootType, SchemaBuilder, SchemaPrinter, SchemaSourceProvider,
     SchemaStitcher, SchemaValidator, TypeRegistry,
+};
+pub use validation::{
+    ArgumentSetValidation, ArgumentValidation, AsyncValidationRule,
+    CacheableValidationRulesProvider, ComplexityDirective, DisableIntrospectionRule,
+    LaravelRuleAdapter, MaxQueryComplexityRule, MaxQueryDepthRule,
+    ProvidesCacheableValidationRules, ProvidesValidationRules, QueryValidationContext,
+    QueryValidationRule, RateLimitException, RateLimiterConfig, RateLimiterFn, RateLimiterRegistry,
+    RegisteredValidator, RulesDirective, RulesForArrayDirective, RulesGatherer, ThrottleContext,
+    ThrottleDecision, ThrottleDirective, ValidateDirective, ValidationEngine,
+    ValidationErrorHandler, ValidationRulesProvider, Validator, ValidatorDirective,
+    ValidatorRegistry, WithReferenceRule,
 };
 
 /// Commonly used types and traits for `lighthouse` applications.
@@ -60,7 +80,11 @@ pub mod prelude {
     pub use crate::error::{ClientSafe, LighthouseError, Result};
     pub use crate::events::{GraphQLEvent, LifecycleEvent, LifecycleEventBus};
     #[cfg(feature = "database")]
-    pub use crate::orm::{GraphQLModel, ModelRegistry};
+    pub use crate::orm::{
+        AggregateFunction, BindDefinition, BindDirective, BuilderInvocation, ColumnDescriptor,
+        ErasedModel, GraphQLModel, ModelAdapter, ModelBinding, ModelFilter, ModelRegistry,
+        PendingBinding, QuerySpec, RelationDescriptor, RelationKind, ScopeInvocation,
+    };
     pub use crate::provider::{
         LighthouseRegistry, LighthouseServiceProvider, RegisteredDirective, RegisteredModel,
         RegisteredPolicy, RegisteredScalar,
@@ -80,5 +104,18 @@ pub mod prelude {
         GraphQLTestResponseExt, MakesGraphQLRequests, MockableResolver, MocksResolvers,
         RefreshesSchemaCache, RethrowingErrorHandler, TestSchemaProvider, UsesTestSchema,
     };
-    pub use lighthouse_macros::{directive, enum_type, include_schema, model, resolver, scalar};
+    pub use crate::validation::{
+        ArgumentSetValidation, ArgumentValidation, AsyncValidationRule,
+        CacheableValidationRulesProvider, ComplexityDirective, DisableIntrospectionRule,
+        LaravelRuleAdapter, MaxQueryComplexityRule, MaxQueryDepthRule,
+        ProvidesCacheableValidationRules, ProvidesValidationRules, QueryValidationContext,
+        QueryValidationRule, RateLimitException, RateLimiterConfig, RateLimiterFn,
+        RateLimiterRegistry, RegisteredValidator, RulesDirective, RulesForArrayDirective,
+        RulesGatherer, ThrottleContext, ThrottleDecision, ThrottleDirective, ValidateDirective,
+        ValidationEngine, ValidationErrorHandler, ValidationRulesProvider, Validator,
+        ValidatorDirective, ValidatorRegistry, WithReferenceRule,
+    };
+    pub use lighthouse_macros::{
+    directive, enum_type, include_schema, model, resolver, scalar, scope, scopes, validator,
+};
 }

@@ -4,15 +4,16 @@
 mod directive;
 mod enum_type;
 mod include_schema;
+mod model;
 mod resolver;
 mod scalar;
+mod scope;
+mod validator;
 
 use proc_macro::TokenStream;
-use quote::quote;
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
-use syn::spanned::Spanned;
-use syn::{Expr, ItemStruct, Lit, LitStr, Meta, Token, parse_macro_input};
+use syn::{Expr, Lit, LitStr, Meta, Token, parse_macro_input};
 
 pub(crate) fn extract_lit_str(expr: &Expr) -> syn::Result<LitStr> {
     if let Expr::Lit(expr_lit) = expr
@@ -47,66 +48,6 @@ pub(crate) fn parse_optional_name_attr(input: proc_macro2::TokenStream) -> syn::
     syn::parse2::<OptionalName>(input).map(|v| v.0)
 }
 
-#[derive(Default)]
-struct ModelArgs {
-    name: Option<LitStr>,
-    soft_deletes: Option<LitStr>,
-}
-
-impl Parse for ModelArgs {
-    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        let mut args = Self::default();
-        if input.is_empty() {
-            return Ok(args);
-        }
-
-        for meta in Punctuated::<Meta, Token![,]>::parse_terminated(input)? {
-            match meta {
-                Meta::NameValue(nv) if nv.path.is_ident("name") => {
-                    let syn::Expr::Lit(expr_lit) = &nv.value else {
-                        return Err(syn::Error::new_spanned(
-                            &nv.value,
-                            "`name` must be a string literal",
-                        ));
-                    };
-                    let syn::Lit::Str(lit) = &expr_lit.lit else {
-                        return Err(syn::Error::new_spanned(
-                            &nv.value,
-                            "`name` must be a string literal",
-                        ));
-                    };
-                    args.name = Some(lit.clone());
-                }
-                Meta::NameValue(nv) if nv.path.is_ident("soft_deletes") => {
-                    let syn::Expr::Lit(expr_lit) = &nv.value else {
-                        return Err(syn::Error::new_spanned(
-                            &nv.value,
-                            "`soft_deletes` must be a string literal",
-                        ));
-                    };
-                    let syn::Lit::Str(lit) = &expr_lit.lit else {
-                        return Err(syn::Error::new_spanned(
-                            &nv.value,
-                            "`soft_deletes` must be a string literal",
-                        ));
-                    };
-                    args.soft_deletes = Some(lit.clone());
-                }
-                Meta::Path(path) if path.is_ident("soft_deletes") => {
-                    args.soft_deletes = Some(LitStr::new("deleted_at", path.span()));
-                }
-                other => {
-                    return Err(syn::Error::new_spanned(
-                        other,
-                        "expected `name = \"...\"`, `soft_deletes`, or `soft_deletes = \"...\"`",
-                    ));
-                }
-            }
-        }
-        Ok(args)
-    }
-}
-
 /// Exposes a `#[laravel::model::model]` struct to `lighthouse` as a [`GraphQLObject`],
 /// [`GraphQLModel`], and `inventory`-discovered [`RegisteredModel`].
 ///
@@ -123,73 +64,40 @@ impl Parse for ModelArgs {
 /// Optional arguments:
 /// - `name = "CustomGraphQLName"`: override the exact GraphQL type/model name (defaults to struct name).
 /// - `soft_deletes` or `soft_deletes = "deleted_at"`: configure the soft-delete column adapter.
+/// - `timestamps = true|false`: override [`GraphQLModel::has_timestamps`].
+/// - `connection = "analytics"`: override [`GraphQLModel::connection_name`].
 #[proc_macro_attribute]
 pub fn model(args: TokenStream, input: TokenStream) -> TokenStream {
-    let args = parse_macro_input!(args as ModelArgs);
-    let item = parse_macro_input!(input as ItemStruct);
-
-    let ident = &item.ident;
-    let model_name = args
-        .name
-        .unwrap_or_else(|| LitStr::new(&ident.to_string(), ident.span()));
-    let soft_delete_expr = match args.soft_deletes {
-        Some(col) => quote!(::core::option::Option::Some(#col)),
-        None => quote!(::core::option::Option::None),
-    };
-
-    quote! {
-        #item
-
-        impl ::lighthouse::execution::GraphQLObject for #ident {
-            fn type_name(&self) -> &str {
-                #model_name
-            }
-
-            fn resolve_field(
-                &self,
-                field_name: &str,
-            ) -> ::lighthouse::Result<::core::option::Option<::lighthouse::execution::ResolvedValue>> {
-                ::lighthouse::orm::resolve_model_column(self, field_name)
-            }
-
-            fn as_any(&self) -> &dyn ::core::any::Any {
-                self
-            }
-        }
-
-        impl ::lighthouse::orm::GraphQLModel for #ident {
-            fn model_name() -> &'static str {
-                #model_name
-            }
-
-            fn soft_delete_column() -> ::core::option::Option<&'static str> {
-                #soft_delete_expr
-            }
-        }
-
-        impl ::lighthouse::provider::RegisteredModel for #ident {
-            fn model_name() -> &'static str {
-                #model_name
-            }
-
-            fn model_metadata(
-            ) -> ::core::option::Option<
-                ::std::sync::Arc<dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>,
-            > {
-                ::core::option::Option::Some(::std::sync::Arc::new(
-                    ::lighthouse::orm::ErasedModelHandle::of::<Self>(),
-                ))
-            }
-        }
-
-        ::lighthouse::__inventory::submit! {
-            ::lighthouse::provider::ModelRegistration {
-                name: #model_name,
-                metadata: <#ident as ::lighthouse::provider::RegisteredModel>::model_metadata,
-            }
-        }
+    match model::expand(args.into(), input.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
     }
-    .into()
+}
+
+/// Registers a standalone ORM query scope function (`fn(Builder<M>) -> Builder<M>` or
+/// `fn(Builder<M>, serde_json::Value) -> Builder<M>`) for `inventory` auto-discovery.
+///
+/// Arguments:
+/// - `model = ModelType` (required on standalone functions)
+/// - `name = "customScope"` (optional; defaults to the exact function name)
+/// - `global` (optional flag to register as a [`GlobalScopeRegistration`])
+#[proc_macro_attribute]
+pub fn scope(args: TokenStream, input: TokenStream) -> TokenStream {
+    match scope::expand_scope(args.into(), input.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Processes `#[scope]` / `#[scope(name = "...", global)]` methods inside an inherent
+/// `impl Model { ... }` block and submits [`ScopeRegistration`] / [`GlobalScopeRegistration`]
+/// entries to `inventory` auto-discovery.
+#[proc_macro_attribute]
+pub fn scopes(args: TokenStream, input: TokenStream) -> TokenStream {
+    match scope::expand_scopes(args.into(), input.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
 }
 
 /// Stitches and validates a GraphQL schema at compile time, resolving `#import`
@@ -266,6 +174,22 @@ pub fn resolver(args: TokenStream, input: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn directive(args: TokenStream, input: TokenStream) -> TokenStream {
     match directive::expand(args.into(), input.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Registers a [`Validator`](::lighthouse::validation::Validator) struct as a
+/// [`RegisteredValidator`](::lighthouse::validation::RegisteredValidator) and submits a
+/// [`ValidatorRegistration`](::lighthouse::provider::ValidatorRegistration) to
+/// `inventory` auto-discovery.
+///
+/// Optional arguments:
+/// - `name = "CustomValidator"`: override the validator name referenced by `@validator(class: "...")`
+///   (defaults to the exact struct name).
+#[proc_macro_attribute]
+pub fn validator(args: TokenStream, input: TokenStream) -> TokenStream {
+    match validator::expand(args.into(), input.into()) {
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
     }

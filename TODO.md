@@ -6,8 +6,8 @@
 
 | Area | Totale in `nuwave/lighthouse` | Stato |
 | :--- | :--- | :--- |
-| Fasi di sviluppo | 13 fasi (Fase 0 → Fase 12) + Milestone 0.5 (Vertical Slice ORM) | 5 / 14 |
-| Direttive SDL built-in | **119 direttive** | 25 / 119 |
+| Fasi di sviluppo | 13 fasi (Fase 0 → Fase 12) + Milestone 0.5 (Vertical Slice ORM) | 7 / 14 |
+| Direttive SDL built-in | **119 direttive** | 54 / 119 |
 | Eventi lifecycle | 12 eventi (`StartRequest` → `EndRequest`) | 12 / 12 |
 | Scalari built-in | 6 scalari (`Date`, `DateTime`, `DateTimeTz`, `DateTimeUtc`, `Upload`, `DateScalar` base) | 6 / 6 |
 | Comandi CLI (`lighthouse:*`) | 16 comandi eseguibili + generatori base & stubs | 0 / 16 |
@@ -183,62 +183,62 @@
 
 ## Fase 4 — Sicurezza Query, Rate Limiting & Validazione
 
-- [ ] **Sicurezza Query**
-  - [ ] `ProvidesValidationRules`, `ProvidesCacheableValidationRules`
-  - [ ] `ValidationRulesProvider` & `CacheableValidationRulesProvider`
-  - [ ] Regola `max_query_depth`
-  - [ ] Regola `max_query_complexity` + direttiva `@complexity` (statica e custom resolver `ComplexityResolverDirective`)
-  - [ ] Regola `disable_introspection`
-- [ ] **Rate Limiting**
-  - [ ] Direttiva `@throttle` (named rate limiter o inline `maxAttempts`/`decayMinutes`, integrazione con `laravel::cache` / rate limiter)
-  - [ ] `RateLimitException` mappata in errore client-safe GraphQL
-- [ ] **Motore di Validazione (`laravel::validation`)**
-  - [ ] Trait `Validator` + proc-macro `#[lighthouse::validator]`
-  - [ ] `RulesGatherer`, `ArgumentValidation`, `ArgumentSetValidation`, `WithReferenceRule`
-  - [ ] Direttiva `@rules` (regole su argomento e input field, messaggi custom, attributi custom)
-  - [ ] Direttiva `@rulesForArray` (regole a livello di lista stessa, es. `min`, `max`, `distinct`)
-  - [ ] Direttiva `@validate` (abilita validazione ricorsiva su input/argomenti)
-  - [ ] Direttiva `@validator` (collega classe/struct `Validator` su campo o input type)
-  - [ ] `ValidationErrorHandler` (output strutturato in `extensions.validation` compatibile con Lighthouse)
-  - [ ] Supporto regole DB (`unique`, `exists`) e regole asincrone di `laravel::validation`
-- [ ] **Criterio di completamento Fase 4**: Test su profondità/complessità query, `@throttle` con mock clock di `laravel::testing`, e suite completa di validazione (`@rules`, `@rulesForArray`, `@validator`, `@validate`).
+- [x] **Sicurezza Query**
+  - [x] `ProvidesValidationRules`, `ProvidesCacheableValidationRules`
+  - [x] `ValidationRulesProvider` & `CacheableValidationRulesProvider`
+  - [x] Regola `max_query_depth`
+  - [x] Regola `max_query_complexity` + direttiva `@complexity` (statica e custom resolver `ComplexityResolverDirective`)
+  - [x] Regola `disable_introspection`
+- [x] **Rate Limiting**
+  - [x] Direttiva `@throttle` (named rate limiter o inline `maxAttempts`/`decayMinutes`, integrazione con `laravel::cache` / rate limiter)
+  - [x] `RateLimitException` mappata in errore client-safe GraphQL
+- [x] **Motore di Validazione (`laravel::validation`)**
+  - [x] Trait `Validator` + proc-macro `#[lighthouse::validator]`
+  - [x] `RulesGatherer`, `ArgumentValidation`, `ArgumentSetValidation`, `WithReferenceRule`
+  - [x] Direttiva `@rules` (regole su argomento e input field, messaggi custom, attributi custom)
+  - [x] Direttiva `@rulesForArray` (regole a livello di lista stessa, es. `min`, `max`, `distinct`)
+  - [x] Direttiva `@validate` (abilita validazione ricorsiva su input/argomenti)
+  - [x] Direttiva `@validator` (collega classe/struct `Validator` su campo o input type)
+  - [x] `ValidationErrorHandler` (output strutturato in `extensions.validation` compatibile con Lighthouse)
+  - [x] Supporto regole DB (`unique`, `exists`) e regole asincrone di `laravel::validation`
+- [x] **Criterio di completamento Fase 4**: Test su profondità/complessità query, `@throttle` con mock clock di `laravel::testing`, e suite completa di validazione (`@rules`, `@rulesForArray`, `@validator`, `@validate`).
 
 ---
 
 ## Fase 5 — Bridge ORM (`laravel::model`), Query Directives & Filtri Base
 
-- [ ] **Bridge `#[lighthouse::model]` verso `laravel::model`**
-  - [ ] Trait `GraphQLModel` (nome tabella, chiave primaria, connection, colonne leggibili/scrivibili, colonne tipizzate, scopes, relazioni, timestamps, soft deletes)
-  - [ ] Proc-macro `#[lighthouse::model]` per generare automaticamente il bridge dai campi `#[model]` di `laravel-rust`
-  - [ ] `ModelRegistry` (mappatura nome modello ↔ `GraphQLModel`)
-- [ ] **Direttive Query Base**
-  - [ ] `@model` (binding esplicito tra type GraphQL e modello Rust)
-  - [ ] `@all` (lista completa, compatibile con builder/filter/order/scopes)
-  - [ ] `@find` (ricerca singolo record per argomenti univoci/ID, errore o null se non trovato)
-  - [ ] `@first` (primo record che soddisfa i filtri)
-  - [ ] `@count` (conteggio scalare con supporto filtri)
-  - [ ] `@aggregate` (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX` su colonna e funzione)
-  - [ ] `@limit` (argomento limite su query/relazioni)
-  - [ ] `@scope` (invocazione scope registrati sul modello, es. `#[lighthouse::scope]`)
-  - [ ] `@builder` (invocazione funzione Rust custom per estendere `Query<M>`)
-  - [ ] `@withoutGlobalScopes` (esclusione global scopes dal query builder)
-- [ ] **Model Binding (`@bind`)**
-  - [ ] `@bind` (`BindDirective`, `BindDefinition`, `ModelBinding`, `PendingBinding`)
-  - [ ] Validazione binding (`Bind/Validation/*`) e iniezione automatica dei modelli risolti
-- [ ] **Tutte le Direttive Filtro Base (`ArgBuilderDirective`)**
-  - [ ] `@eq`
-  - [ ] `@neq`
-  - [ ] `@in`
-  - [ ] `@notIn`
-  - [ ] `@like` (con template opzionale `%value%`)
-  - [ ] `@where` (operatore custom `=`, `!=`, `>`, `>=`, `<`, `<=`, `like`, clausola `clause`)
-  - [ ] `@whereKey` (filtro su chiave primaria del modello)
-  - [ ] `@whereBetween`
-  - [ ] `@whereNotBetween`
-  - [ ] `@whereNull`
-  - [ ] `@whereNotNull`
-  - [ ] `@whereJsonContains`
-- [ ] **Criterio di completamento Fase 5**: Test di integrazione SQLite per tutte le query base, `@bind` e tutte le 12 direttive filtro.
+- [x] **Bridge `#[lighthouse::model]` verso `laravel::model`**
+  - [x] Trait `GraphQLModel` (nome tabella, chiave primaria, connection, colonne leggibili/scrivibili, colonne tipizzate, scopes, relazioni, timestamps, soft deletes)
+  - [x] Proc-macro `#[lighthouse::model]` per generare automaticamente il bridge dai campi `#[model]` di `laravel-rust`
+  - [x] `ModelRegistry` (mappatura nome modello ↔ `GraphQLModel`)
+- [x] **Direttive Query Base**
+  - [x] `@model` (binding esplicito tra type GraphQL e modello Rust)
+  - [x] `@all` (lista completa, compatibile con builder/filter/order/scopes)
+  - [x] `@find` (ricerca singolo record per argomenti univoci/ID, errore o null se non trovato)
+  - [x] `@first` (primo record che soddisfa i filtri)
+  - [x] `@count` (conteggio scalare con supporto filtri)
+  - [x] `@aggregate` (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX` su colonna e funzione)
+  - [x] `@limit` (argomento limite su query/relazioni)
+  - [x] `@scope` (invocazione scope registrati sul modello, es. `#[lighthouse::scope]`)
+  - [x] `@builder` (invocazione funzione Rust custom per estendere `Query<M>`)
+  - [x] `@withoutGlobalScopes` (esclusione global scopes dal query builder)
+- [x] **Model Binding (`@bind`)**
+  - [x] `@bind` (`BindDirective`, `BindDefinition`, `ModelBinding`, `PendingBinding`)
+  - [x] Validazione binding (`Bind/Validation/*`) e iniezione automatica dei modelli risolti
+- [x] **Tutte le Direttive Filtro Base (`ArgBuilderDirective`)**
+  - [x] `@eq`
+  - [x] `@neq`
+  - [x] `@in`
+  - [x] `@notIn`
+  - [x] `@like` (con template opzionale `%value%`)
+  - [x] `@where` (operatore custom `=`, `!=`, `>`, `>=`, `<`, `<=`, `like`, clausola `clause`)
+  - [x] `@whereKey` (filtro su chiave primaria del modello)
+  - [x] `@whereBetween`
+  - [x] `@whereNotBetween`
+  - [x] `@whereNull`
+  - [x] `@whereNotNull`
+  - [x] `@whereJsonContains`
+- [x] **Criterio di completamento Fase 5**: Test di integrazione SQLite per tutte le query base, `@bind` e tutte le 12 direttive filtro.
 
 ---
 
@@ -455,31 +455,31 @@
 > Elenco esaustivo di **tutte le 119 direttive concrete** presenti in `nuwave/lighthouse` (`src/Schema/Directives` e sottomoduli).
 
 ### 1. Query, Aggregati & Modelli (11)
-- [ ] `@model` (Fase 5)
-- [ ] `@all` (Fase 5)
-- [ ] `@find` (Fase 5)
-- [ ] `@first` (Fase 5)
-- [ ] `@count` (Fase 5)
-- [ ] `@aggregate` (Fase 5)
-- [ ] `@limit` (Fase 5)
-- [ ] `@scope` (Fase 5)
-- [ ] `@builder` (Fase 5)
-- [ ] `@withoutGlobalScopes` (Fase 5)
-- [ ] `@bind` (Fase 5)
+- [x] `@model` (Fase 5)
+- [x] `@all` (Fase 5)
+- [x] `@find` (Fase 5)
+- [x] `@first` (Fase 5)
+- [x] `@count` (Fase 5)
+- [x] `@aggregate` (Fase 5)
+- [x] `@limit` (Fase 5)
+- [x] `@scope` (Fase 5)
+- [x] `@builder` (Fase 5)
+- [x] `@withoutGlobalScopes` (Fase 5)
+- [x] `@bind` (Fase 5)
 
 ### 2. Filtri Base & Condizioni Dinamiche (14)
-- [ ] `@eq` (Fase 5)
-- [ ] `@neq` (Fase 5)
-- [ ] `@in` (Fase 5)
-- [ ] `@notIn` (Fase 5)
-- [ ] `@like` (Fase 5)
-- [ ] `@where` (Fase 5)
-- [ ] `@whereKey` (Fase 5)
-- [ ] `@whereBetween` (Fase 5)
-- [ ] `@whereNotBetween` (Fase 5)
-- [ ] `@whereNull` (Fase 5)
-- [ ] `@whereNotNull` (Fase 5)
-- [ ] `@whereJsonContains` (Fase 5)
+- [x] `@eq` (Fase 5)
+- [x] `@neq` (Fase 5)
+- [x] `@in` (Fase 5)
+- [x] `@notIn` (Fase 5)
+- [x] `@like` (Fase 5)
+- [x] `@where` (Fase 5)
+- [x] `@whereKey` (Fase 5)
+- [x] `@whereBetween` (Fase 5)
+- [x] `@whereNotBetween` (Fase 5)
+- [x] `@whereNull` (Fase 5)
+- [x] `@whereNotNull` (Fase 5)
+- [x] `@whereJsonContains` (Fase 5)
 - [ ] `@whereConditions` (Fase 8)
 - [ ] `@whereHasConditions` (Fase 8)
 
@@ -546,12 +546,12 @@
 
 ### 8. Upload, Validazione, Sicurezza & Rate Limiting (7)
 - [x] `@upload` (Fase 3)
-- [ ] `@complexity` (Fase 4)
-- [ ] `@throttle` (Fase 4)
-- [ ] `@rules` (Fase 4)
-- [ ] `@rulesForArray` (Fase 4)
-- [ ] `@validate` (Fase 4)
-- [ ] `@validator` (Fase 4)
+- [x] `@complexity` (Fase 4)
+- [x] `@throttle` (Fase 4)
+- [x] `@rules` (Fase 4)
+- [x] `@rulesForArray` (Fase 4)
+- [x] `@validate` (Fase 4)
+- [x] `@validator` (Fase 4)
 
 ### 9. Autenticazione & Autorizzazione (9)
 - [ ] `@guard` (Fase 9)

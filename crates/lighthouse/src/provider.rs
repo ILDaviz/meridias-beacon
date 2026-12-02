@@ -13,12 +13,18 @@ use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 use serde_json::Value;
 
-use crate::config::LighthouseConfig;
-use crate::directives::{FieldMiddleware, MockResolverService, TypeResolver};
+use crate::config::{LighthouseConfig, SecurityConfig};
+use crate::directives::{
+    ComplexityResolverDirective, FieldMiddleware, MockResolverService, TypeResolver,
+};
 use crate::error::Result;
 use crate::events::LifecycleEventBus;
 use crate::execution::{ErrorHandler, ResolvedValue};
 use crate::scalars::{EnumRegistration, GraphQLEnum, GraphQLScalar};
+use crate::validation::{
+    AsyncValidationRule, QueryValidationRule, RateLimiterConfig, RateLimiterRegistry,
+    RegisteredValidator, ThrottleContext, Validator,
+};
 
 /// Boxed future returned by registered `@event` dispatchers.
 pub type BoxEventFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
@@ -254,6 +260,16 @@ pub struct LighthouseRegistry {
     pub upload_local_root: Option<PathBuf>,
     /// Registered models keyed by exact name.
     pub models: BTreeMap<String, ComponentEntry>,
+    /// Explicitly registered model query scopes keyed by `model_name -> scope_name`.
+    #[cfg(feature = "database")]
+    pub model_scopes: BTreeMap<String, BTreeMap<String, crate::orm::ErasedScopeCallback>>,
+    /// Explicitly registered model global scopes keyed by `model_name -> scope_name`.
+    #[cfg(feature = "database")]
+    pub model_global_scopes:
+        BTreeMap<String, BTreeMap<String, crate::orm::ErasedGlobalScopeCallback>>,
+    /// Explicitly registered custom `@builder` callbacks keyed by `model_name -> method_name`.
+    #[cfg(feature = "database")]
+    pub model_builders: BTreeMap<String, BTreeMap<String, crate::orm::ErasedBuilderCallback>>,
     /// Registered policies keyed by exact name.
     pub policies: BTreeMap<String, ComponentEntry>,
     /// Registered directives keyed by exact name.
@@ -270,8 +286,20 @@ pub struct LighthouseRegistry {
     pub event_dispatchers: BTreeMap<String, EventDispatcherFn>,
     /// Registered resolvers keyed by exact name.
     pub resolvers: BTreeMap<String, ResolverCallback>,
-    /// Registered validators keyed by exact name.
+    /// Registered validators keyed by exact name (from `inventory` or `register_validator`).
     pub validators: BTreeMap<String, ComponentEntry>,
+    /// Explicitly registered [`Validator`] instances keyed by exact name.
+    pub validator_instances: BTreeMap<String, Arc<dyn Validator>>,
+    /// Registered custom `@complexity(resolver: "...")` resolvers keyed by exact name.
+    pub complexity_resolvers: BTreeMap<String, Arc<dyn ComplexityResolverDirective>>,
+    /// Registered named `@throttle(name: "...")` rate limiters.
+    pub rate_limiters: RateLimiterRegistry,
+    /// Registered custom named [`AsyncValidationRule`] implementations.
+    pub async_validation_rules: BTreeMap<String, Arc<dyn AsyncValidationRule>>,
+    /// Additional custom query validation rules appended to `ValidationRulesProvider`.
+    pub validation_rules: Vec<Arc<dyn QueryValidationRule>>,
+    /// Active query security settings (`max_query_depth`, `max_query_complexity`, `disable_introspection`).
+    pub security: SecurityConfig,
     /// Registered subscriptions keyed by exact name.
     pub subscriptions: BTreeMap<String, ComponentEntry>,
     /// Shared `@mock` resolver service.
@@ -291,6 +319,12 @@ impl Default for LighthouseRegistry {
             app_env: "local".to_owned(),
             upload_local_root: None,
             models: BTreeMap::new(),
+            #[cfg(feature = "database")]
+            model_scopes: BTreeMap::new(),
+            #[cfg(feature = "database")]
+            model_global_scopes: BTreeMap::new(),
+            #[cfg(feature = "database")]
+            model_builders: BTreeMap::new(),
             policies: BTreeMap::new(),
             directives: BTreeMap::new(),
             scalars: BTreeMap::new(),
@@ -300,6 +334,12 @@ impl Default for LighthouseRegistry {
             event_dispatchers: BTreeMap::new(),
             resolvers: BTreeMap::new(),
             validators: BTreeMap::new(),
+            validator_instances: BTreeMap::new(),
+            complexity_resolvers: BTreeMap::new(),
+            rate_limiters: RateLimiterRegistry::new(),
+            async_validation_rules: BTreeMap::new(),
+            validation_rules: Vec::new(),
+            security: SecurityConfig::default(),
             subscriptions: BTreeMap::new(),
             mocks: MockResolverService::new(),
             events: LifecycleEventBus::new(),
@@ -334,6 +374,21 @@ impl fmt::Debug for LighthouseRegistry {
             )
             .field("resolvers", &self.resolvers.keys().collect::<Vec<_>>())
             .field("validators", &self.validators.keys().collect::<Vec<_>>())
+            .field(
+                "validator_instances",
+                &self.validator_instances.keys().collect::<Vec<_>>(),
+            )
+            .field(
+                "complexity_resolvers",
+                &self.complexity_resolvers.keys().collect::<Vec<_>>(),
+            )
+            .field("rate_limiters", &self.rate_limiters)
+            .field(
+                "async_validation_rules",
+                &self.async_validation_rules.keys().collect::<Vec<_>>(),
+            )
+            .field("validation_rules_count", &self.validation_rules.len())
+            .field("security", &self.security)
             .field("subscriptions", &self.subscriptions.keys().collect::<Vec<_>>())
             .field("mocks", &self.mocks)
             .field("events", &self.events)
@@ -352,13 +407,26 @@ pub struct LighthouseServiceProvider {
     schema_path: Option<PathBuf>,
     inline_schema: Option<String>,
     config_override: Option<LighthouseConfig>,
+    security_override: Option<SecurityConfig>,
     app_env_override: Option<String>,
     upload_local_root: Option<PathBuf>,
     auto_discovery: bool,
     models: Vec<ComponentEntry>,
+    #[cfg(feature = "database")]
+    model_scopes: BTreeMap<String, BTreeMap<String, crate::orm::ErasedScopeCallback>>,
+    #[cfg(feature = "database")]
+    model_global_scopes: BTreeMap<String, BTreeMap<String, crate::orm::ErasedGlobalScopeCallback>>,
+    #[cfg(feature = "database")]
+    model_builders: BTreeMap<String, BTreeMap<String, crate::orm::ErasedBuilderCallback>>,
     policies: Vec<ComponentEntry>,
     directives: Vec<ComponentEntry>,
     scalars: Vec<ComponentEntry>,
+    validators: Vec<ComponentEntry>,
+    validator_instances: BTreeMap<String, Arc<dyn Validator>>,
+    complexity_resolvers: BTreeMap<String, Arc<dyn ComplexityResolverDirective>>,
+    rate_limiters: RateLimiterRegistry,
+    async_validation_rules: BTreeMap<String, Arc<dyn AsyncValidationRule>>,
+    validation_rules: Vec<Arc<dyn QueryValidationRule>>,
     scalar_instances: BTreeMap<String, Arc<dyn GraphQLScalar>>,
     enums: BTreeMap<String, Arc<dyn GraphQLEnum>>,
     type_resolvers: BTreeMap<String, Arc<dyn TypeResolver>>,
@@ -400,13 +468,26 @@ impl LighthouseServiceProvider {
             schema_path: None,
             inline_schema: None,
             config_override: None,
+            security_override: None,
             app_env_override: None,
             upload_local_root: None,
             auto_discovery: true,
             models: Vec::new(),
+            #[cfg(feature = "database")]
+            model_scopes: BTreeMap::new(),
+            #[cfg(feature = "database")]
+            model_global_scopes: BTreeMap::new(),
+            #[cfg(feature = "database")]
+            model_builders: BTreeMap::new(),
             policies: Vec::new(),
             directives: Vec::new(),
             scalars: Vec::new(),
+            validators: Vec::new(),
+            validator_instances: BTreeMap::new(),
+            complexity_resolvers: BTreeMap::new(),
+            rate_limiters: RateLimiterRegistry::new(),
+            async_validation_rules: BTreeMap::new(),
+            validation_rules: Vec::new(),
             scalar_instances: BTreeMap::new(),
             enums: BTreeMap::new(),
             type_resolvers: BTreeMap::new(),
@@ -561,6 +642,80 @@ impl LighthouseServiceProvider {
         self
     }
 
+    /// Explicitly registers a no-argument query scope on model `M` (for `@all(scopes: [...])` / `@scope`).
+    #[cfg(feature = "database")]
+    #[must_use]
+    pub fn register_model_scope<M, F>(mut self, name: impl Into<String>, scope: F) -> Self
+    where
+        M: crate::orm::GraphQLModel,
+        F: Fn(laravel::db::Builder<M>) -> laravel::db::Builder<M> + Send + Sync + 'static,
+    {
+        let cb = crate::orm::erase_scope_closure::<M, _>(move |q, arg| {
+            if matches!(arg, Some(Value::Bool(false) | Value::Null)) {
+                return q;
+            }
+            scope(q)
+        });
+        self.model_scopes
+            .entry(M::model_name().to_owned())
+            .or_default()
+            .insert(name.into(), cb);
+        self
+    }
+
+    /// Explicitly registers an argument-accepting query scope on model `M` (for argument-level `@scope`).
+    #[cfg(feature = "database")]
+    #[must_use]
+    pub fn register_model_arg_scope<M, F>(mut self, name: impl Into<String>, scope: F) -> Self
+    where
+        M: crate::orm::GraphQLModel,
+        F: Fn(laravel::db::Builder<M>, Value) -> laravel::db::Builder<M> + Send + Sync + 'static,
+    {
+        let cb = crate::orm::erase_scope_closure::<M, _>(move |q, arg| {
+            scope(q, arg.unwrap_or(Value::Null))
+        });
+        self.model_scopes
+            .entry(M::model_name().to_owned())
+            .or_default()
+            .insert(name.into(), cb);
+        self
+    }
+
+    /// Explicitly registers a global scope on model `M` (automatically applied unless excluded by `@withoutGlobalScopes`).
+    #[cfg(feature = "database")]
+    #[must_use]
+    pub fn register_model_global_scope<M, F>(mut self, name: impl Into<String>, scope: F) -> Self
+    where
+        M: crate::orm::GraphQLModel,
+        F: Fn(laravel::db::Builder<M>) -> laravel::db::Builder<M> + Send + Sync + 'static,
+    {
+        let cb = crate::orm::erase_global_scope_closure::<M, _>(scope);
+        self.model_global_scopes
+            .entry(M::model_name().to_owned())
+            .or_default()
+            .insert(name.into(), cb);
+        self
+    }
+
+    /// Explicitly registers a custom `@builder(method: "...")` callback on model `M`.
+    #[cfg(feature = "database")]
+    #[must_use]
+    pub fn register_model_builder<M, F>(mut self, name: impl Into<String>, builder: F) -> Self
+    where
+        M: crate::orm::GraphQLModel,
+        F: Fn(laravel::db::Builder<M>, Option<Value>) -> laravel::db::Builder<M>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let cb = crate::orm::erase_builder_closure::<M, _>(builder);
+        self.model_builders
+            .entry(M::model_name().to_owned())
+            .or_default()
+            .insert(name.into(), cb);
+        self
+    }
+
     /// Explicitly registers (or overrides) a policy component.
     #[must_use]
     pub fn register_policy<P: RegisteredPolicy>(mut self) -> Self {
@@ -591,6 +746,89 @@ impl LighthouseServiceProvider {
             type_id: Some(TypeId::of::<S>()),
             metadata: S::scalar_metadata(),
         });
+        self
+    }
+
+    /// Explicitly registers (or overrides) a GraphQL [`Validator`] type (typically derived via `#[lighthouse::validator]`).
+    #[must_use]
+    pub fn register_validator<V: RegisteredValidator>(mut self) -> Self {
+        self.validators.push(ComponentEntry {
+            name: V::validator_name().to_owned(),
+            type_id: Some(TypeId::of::<V>()),
+            metadata: V::validator_metadata(),
+        });
+        self
+    }
+
+    /// Explicitly registers a concrete [`Validator`] instance under an exact name.
+    #[must_use]
+    pub fn register_validator_instance(
+        mut self,
+        name: impl Into<String>,
+        validator: impl Validator + 'static,
+    ) -> Self {
+        self.validator_instances
+            .insert(name.into(), Arc::new(validator));
+        self
+    }
+
+    /// Registers a custom `@complexity(resolver: "...")` [`ComplexityResolverDirective`].
+    #[must_use]
+    pub fn register_complexity_resolver(
+        mut self,
+        name: impl Into<String>,
+        resolver: impl ComplexityResolverDirective + 'static,
+    ) -> Self {
+        self.complexity_resolvers
+            .insert(name.into(), Arc::new(resolver));
+        self
+    }
+
+    /// Registers a named dynamic `@throttle(name: "...")` rate limiter closure.
+    #[must_use]
+    pub fn register_rate_limiter<F>(mut self, name: impl Into<String>, limiter: F) -> Self
+    where
+        F: Fn(&ThrottleContext<'_>) -> Option<RateLimiterConfig> + Send + Sync + 'static,
+    {
+        self.rate_limiters.register(name, limiter);
+        self
+    }
+
+    /// Registers a named fixed-window `@throttle(name: "...")` rate limiter.
+    #[must_use]
+    pub fn register_fixed_rate_limiter(
+        mut self,
+        name: impl Into<String>,
+        max_attempts: u32,
+        decay_seconds: u64,
+    ) -> Self {
+        self.rate_limiters
+            .register_fixed(name, max_attempts, decay_seconds);
+        self
+    }
+
+    /// Registers a custom named [`AsyncValidationRule`] usable inside `@rules(apply: ["..."])`.
+    #[must_use]
+    pub fn register_async_validation_rule(
+        mut self,
+        rule: impl AsyncValidationRule + 'static,
+    ) -> Self {
+        self.async_validation_rules
+            .insert(rule.name().to_owned(), Arc::new(rule));
+        self
+    }
+
+    /// Registers an additional custom [`QueryValidationRule`] for query execution security.
+    #[must_use]
+    pub fn register_validation_rule(mut self, rule: impl QueryValidationRule + 'static) -> Self {
+        self.validation_rules.push(Arc::new(rule));
+        self
+    }
+
+    /// Overrides query security settings (`max_query_depth`, `max_query_complexity`, `disable_introspection`).
+    #[must_use]
+    pub fn security(mut self, security: SecurityConfig) -> Self {
+        self.security_override = Some(security);
         self
     }
 
@@ -701,6 +939,34 @@ impl LighthouseServiceProvider {
         for entry in &self.models {
             registry.models.insert(entry.name.clone(), entry.clone());
         }
+        #[cfg(feature = "database")]
+        {
+            for (model_name, scopes) in &self.model_scopes {
+                registry
+                    .model_scopes
+                    .entry(model_name.clone())
+                    .or_default()
+                    .extend(scopes.iter().map(|(k, v)| (k.clone(), Arc::clone(v))));
+            }
+            for (model_name, global_scopes) in &self.model_global_scopes {
+                registry
+                    .model_global_scopes
+                    .entry(model_name.clone())
+                    .or_default()
+                    .extend(
+                        global_scopes
+                            .iter()
+                            .map(|(k, v)| (k.clone(), Arc::clone(v))),
+                    );
+            }
+            for (model_name, builders) in &self.model_builders {
+                registry
+                    .model_builders
+                    .entry(model_name.clone())
+                    .or_default()
+                    .extend(builders.iter().map(|(k, v)| (k.clone(), Arc::clone(v))));
+            }
+        }
         for entry in &self.policies {
             registry.policies.insert(entry.name.clone(), entry.clone());
         }
@@ -711,6 +977,33 @@ impl LighthouseServiceProvider {
         }
         for entry in &self.scalars {
             registry.scalars.insert(entry.name.clone(), entry.clone());
+        }
+        for entry in &self.validators {
+            registry
+                .validators
+                .insert(entry.name.clone(), entry.clone());
+        }
+        for (name, validator) in &self.validator_instances {
+            registry
+                .validator_instances
+                .insert(name.clone(), Arc::clone(validator));
+        }
+        for (name, resolver) in &self.complexity_resolvers {
+            registry
+                .complexity_resolvers
+                .insert(name.clone(), Arc::clone(resolver));
+        }
+        registry.rate_limiters = self.rate_limiters.clone();
+        for (name, rule) in &self.async_validation_rules {
+            registry
+                .async_validation_rules
+                .insert(name.clone(), Arc::clone(rule));
+        }
+        registry.validation_rules = self.validation_rules.clone();
+        if let Some(sec) = &self.security_override {
+            registry.security = sec.clone();
+        } else if let Some(cfg) = &self.config_override {
+            registry.security = cfg.security.clone();
         }
         for (name, scalar) in &self.scalar_instances {
             registry
@@ -749,6 +1042,10 @@ impl ServiceProvider for LighthouseServiceProvider {
         if let Some(schema_path) = &self.schema_path {
             config.section_mut::<LighthouseConfig>().schema_path = schema_path.clone();
         }
+
+        if let Some(security) = &self.security_override {
+            config.section_mut::<LighthouseConfig>().security = security.clone();
+        }
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -756,8 +1053,12 @@ impl ServiceProvider for LighthouseServiceProvider {
         if self.app_env_override.is_none() {
             registry.app_env = app.config().app.env.as_str().to_owned();
         }
+        if self.security_override.is_none() {
+            registry.security = app.config().section::<LighthouseConfig>().security.clone();
+        }
         app.instance(registry.mocks.clone());
         app.instance(registry.events.clone());
+        app.instance(registry.rate_limiters.clone());
         crate::http::register_graphql_endpoint(app, &registry);
         app.instance(registry);
     }

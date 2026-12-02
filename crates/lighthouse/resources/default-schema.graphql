@@ -35,6 +35,20 @@ enum Trashed {
     WITHOUT
 }
 
+"Supported SQL aggregate functions for `@aggregate`."
+enum AggregateFunction {
+    "Count matching rows."
+    COUNT
+    "Sum numeric values in the target column."
+    SUM
+    "Average numeric values in the target column."
+    AVG
+    "Minimum value in the target column."
+    MIN
+    "Maximum value in the target column."
+    MAX
+}
+
 "Map a GraphQL object type to a Rust model struct."
 directive @model(
     "The Rust model name (exact match) if different from the GraphQL type name."
@@ -55,6 +69,8 @@ directive @find(
     model: String
     "Apply scopes to the query."
     scopes: [String!]
+    "Return a client-safe not-found error instead of `null` when no record matches."
+    fail: Boolean = false
 ) on FIELD_DEFINITION
 
 "Get the first model matching the query."
@@ -206,3 +222,188 @@ directive @inject(
     "Target argument name in the resolver argument map (defaults to the last segment of `context`)."
     name: String
 ) repeatable on FIELD_DEFINITION
+
+"Customize the query complexity calculation for a field."
+directive @complexity(
+    "Registered `ComplexityResolverDirective` name used to compute dynamic complexity."
+    resolver: String
+    "Static per-field complexity cost (overrides the default cost of 1)."
+    cost: Int
+) on FIELD_DEFINITION
+
+"Limit the number of requests allowed to a field within a given time window."
+directive @throttle(
+    "Name of a registered rate limiter configured on `LighthouseServiceProvider`."
+    name: String
+    "Maximum number of attempts allowed in the decay window (inline limiter)."
+    maxAttempts: Int
+    "Decay window duration in minutes (inline limiter, supports fractional minutes)."
+    decayMinutes: Float
+    "Optional key prefix to isolate throttle counters across fields."
+    prefix: String
+) on FIELD_DEFINITION
+
+"Custom validation error message mapping for `@rules` and `@rulesForArray`."
+input RulesMessage {
+    "Rule name (e.g. `\"required\"`, `\"email\"`, `\"min\"`)."
+    rule: String!
+    "Custom error message template supporting `:attribute`."
+    message: String!
+}
+
+"Validate an argument or input field value using Laravel-style validation rules."
+directive @rules(
+    "List of validation rules to apply to this value (e.g. `[\"required\", \"email\"]`)."
+    apply: [String!]!
+    "Optional custom error messages for specific rules."
+    messages: [RulesMessage!]
+    "Optional human-readable attribute label substituted for `:attribute`."
+    attribute: String
+) repeatable on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Validate a list argument or input field as a whole (e.g. `min`, `max`, `distinct`)."
+directive @rulesForArray(
+    "List of validation rules to apply to the array container itself."
+    apply: [String!]!
+    "Optional custom error messages for specific rules."
+    messages: [RulesMessage!]
+    "Optional human-readable attribute label substituted for `:attribute`."
+    attribute: String
+) repeatable on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Enable recursive validation of nested input objects and arguments on this field or input type."
+directive @validate on FIELD_DEFINITION | INPUT_OBJECT
+
+"Attach a registered `Validator` implementation to validate arguments on a field or input type."
+directive @validator(
+    "Exact registered validator name (defaults to `<ParentType><FieldName>Validator` or `<InputType>Validator`)."
+    class: String
+) on FIELD_DEFINITION | INPUT_OBJECT
+
+"Return the count of matching models (or related models)."
+directive @count(
+    "Specify the model name to count if it differs from the context."
+    model: String
+    "Optional relation name on the parent model to count."
+    relation: String
+    "Apply scopes to the count query."
+    scopes: [String!]
+) on FIELD_DEFINITION
+
+"Return an aggregate value (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`) over a column."
+directive @aggregate(
+    "Specify the model name to aggregate."
+    model: String
+    "Target database column name to aggregate."
+    column: String!
+    "Aggregate function to compute."
+    function: AggregateFunction!
+    "Optional relation name on the parent model to aggregate."
+    relation: String
+    "Apply scopes to the aggregate query."
+    scopes: [String!]
+) on FIELD_DEFINITION
+
+"Limit the maximum number of models returned by a query."
+directive @limit on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Apply a registered model query scope to the field query."
+directive @scope(
+    "Exact registered scope name (defaults to the argument name when placed on an argument)."
+    name: String
+) repeatable on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | FIELD_DEFINITION
+
+"Apply a registered custom query builder callback to the field query."
+directive @builder(
+    "Registered builder callback name."
+    method: String!
+    "Optional static string value passed to the builder callback."
+    value: String
+) repeatable on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | FIELD_DEFINITION
+
+"Exclude global scopes (all global scopes when `exclude` is omitted, or only listed names)."
+directive @withoutGlobalScopes(
+    "Specific global scope names to exclude (omit to exclude all global scopes)."
+    exclude: [String!]
+) on FIELD_DEFINITION
+
+"Bind an argument ID/key (or list of IDs) to resolved model instance(s) before field execution."
+directive @bind(
+    "Exact registered model name to load."
+    model: String
+    "Database column to query by (defaults to the model's primary key)."
+    column: String
+    "Optional named custom finder/scope key."
+    find: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | FIELD_DEFINITION
+
+"Filter a query where the column does not equal the argument value."
+directive @neq(
+    "The column name to compare against (defaults to the argument name)."
+    key: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Filter a query where the column value is contained in the list argument."
+directive @in(
+    "The column name to compare against (defaults to the argument name)."
+    key: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Filter a query where the column value is not contained in the list argument."
+directive @notIn(
+    "The column name to compare against (defaults to the argument name)."
+    key: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Filter a query using a SQL `LIKE` pattern (optionally interpolated into `template`, e.g. `\"%{}%\"`)."
+directive @like(
+    "The column name to compare against (defaults to the argument name)."
+    key: String
+    "Pattern template where `{}` is replaced by the argument value (defaults to using the value directly)."
+    template: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Filter a query using an explicit SQL comparison operator and optional static value or clause."
+directive @where(
+    "Comparison operator (`=`, `!=`, `<>`, `>`, `>=`, `<`, `<=`, `like`, `not like`, `in`, `not in`)."
+    operator: String = "="
+    "The column name to compare against (defaults to the argument name)."
+    key: String
+    "Optional clause modifier (e.g. `\"where\"`, `\"orWhere\"`, `\"whereNull\"`, `\"whereNotNull\"`, `\"whereJsonContains\"`)."
+    clause: String
+    "Optional static value (required when `@where` is placed on a `FIELD_DEFINITION`)."
+    value: String
+) repeatable on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | FIELD_DEFINITION
+
+"Filter a query matching the model's primary key against the argument value."
+directive @whereKey on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Filter a query where the column lies between `{ from, to }` inclusive (or a 2-element list)."
+directive @whereBetween(
+    "The column name to compare against (defaults to the argument name)."
+    key: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Filter a query where the column does not lie between `{ from, to }` inclusive (or a 2-element list)."
+directive @whereNotBetween(
+    "The column name to compare against (defaults to the argument name)."
+    key: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Filter a query where the column IS NULL (when argument is `true`) or IS NOT NULL (when `false`)."
+directive @whereNull(
+    "The column name to check (defaults to the argument name)."
+    key: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Filter a query where the column IS NOT NULL (when argument is `true`) or IS NULL (when `false`)."
+directive @whereNotNull(
+    "The column name to check (defaults to the argument name)."
+    key: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Filter a query where a JSON column contains the argument value."
+directive @whereJsonContains(
+    "The JSON column (or `col->path`) to check (defaults to the argument name)."
+    key: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION

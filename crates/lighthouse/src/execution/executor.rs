@@ -32,6 +32,7 @@ use crate::events::{
     with_event_bus,
 };
 use crate::scalars::UploadedFile;
+use crate::validation::{QueryValidationContext, ThrottleContext, ThrottleDirective};
 
 use super::arguments::{Argument, ArgumentSet, ArgumentSetFactory, ArgumentType, ast_value_to_json};
 use super::context::{GraphQLContext, UserGraphQLContext};
@@ -46,9 +47,11 @@ use super::schema::{
 use super::value::{Resolved, ResolvedValue};
 
 #[cfg(feature = "database")]
-use super::schema::directive_string_list_arg;
+use super::schema::{directive_bool_arg, directive_enum_or_string_arg};
 #[cfg(feature = "database")]
-use crate::orm::ModelFilter;
+use crate::orm::{
+    AggregateFunction, ErasedModel, ModelBinding, extract_query_spec, resolve_bindings,
+};
 
 /// Boxed future used for recursive selection-set execution.
 type BoxExecFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -253,6 +256,17 @@ async fn execute_inner(
         query: request.query.clone(),
     })
     .await;
+
+    let query_ctx = QueryValidationContext::new(schema.schema(), &doc)
+        .with_operation_name(request.operation_name.as_deref())
+        .with_variables(&coerced_vars_json)
+        .with_complexity_resolvers(schema.complexity_resolvers());
+    if let Err(err) = schema.validation_rules_provider().validate(&query_ctx) {
+        let pool = ErrorPool::new();
+        pool.record(&err, Vec::new(), Vec::new(), schema.error_handlers(), debug);
+        let _ = dispatch(EndExecution { has_errors: true }).await;
+        return GraphQLResponse::from_errors(pool.take_all());
+    }
 
     let intro = execute_introspection(
         schema.schema(),
@@ -528,6 +542,56 @@ async fn resolve_field_with_middleware(
         prepare_field_arguments(schema, parent_type.as_str(), field, variables, context.as_ref())
             .await?;
     let args = argument_set.to_value_map();
+
+    for dir in &field.definition.directives {
+        if dir.name == "throttle" {
+            let throttle_dir = ThrottleDirective::from_ast(dir)?;
+            let throttle_ctx = ThrottleContext::from_graphql_context(
+                parent_type.as_str(),
+                field.name.as_str(),
+                &args,
+                context.as_ref(),
+            )
+            .with_prefix(throttle_dir.prefix.as_deref());
+            schema
+                .rate_limiters()
+                .check_and_hit(&throttle_dir, &throttle_ctx)
+                .await?;
+        }
+    }
+
+    schema
+        .validation_engine()
+        .validate_field(
+            parent_type.as_str(),
+            field.name.as_str(),
+            &field.definition.directives,
+            &argument_set,
+            Some(schema.schema()),
+        )
+        .await?;
+
+    #[cfg(feature = "database")]
+    let bound_models = if !field.definition.directives.has("mock") {
+        resolve_bindings(&field.definition.directives, &argument_set, schema.models()).await?
+    } else {
+        BTreeMap::new()
+    };
+
+    #[cfg(not(feature = "database"))]
+    if !field.definition.directives.has("mock")
+        && (field.definition.directives.has("bind")
+            || argument_set
+                .arguments
+                .values()
+                .any(|a| a.directive("bind").is_some()))
+    {
+        return Err(LighthouseError::directive(format!(
+            "@bind on field `{}` requires the `database` feature on `lighthouse`",
+            field.name
+        )));
+    }
+
     let client_directives = extract_client_directives(&field.directives, ClientDirectiveLocation::Field);
 
     let mut middlewares: Vec<Arc<dyn FieldMiddleware>> = schema.field_middlewares().to_vec();
@@ -550,6 +614,8 @@ async fn resolve_field_with_middleware(
             args.clone(),
             variables,
             client_directives,
+            #[cfg(feature = "database")]
+            bound_models,
             context,
             path,
         )
@@ -583,6 +649,8 @@ async fn resolve_field_with_middleware(
             argument_set,
             args: field_value.args.clone(),
             client_directives,
+            #[cfg(feature = "database")]
+            bound_models,
             context: Arc::clone(context),
         };
 
@@ -626,6 +694,8 @@ fn run_middleware_chain<'a>(
                 field_value.args,
                 &info_template.variable_values,
                 info_template.client_directives.clone(),
+                #[cfg(feature = "database")]
+                info_template.bound_models,
                 &info_template.context,
                 &info_template.path,
             )
@@ -646,6 +716,7 @@ async fn resolve_terminal_field(
     args: ArgumentMap,
     variables: &JsonMap<String, JsonValue>,
     client_directives: Vec<crate::directives::types::ClientDirective>,
+    #[cfg(feature = "database")] bound_models: BTreeMap<String, ModelBinding>,
     context: &Arc<dyn GraphQLContext>,
     path: &[JsonValue],
 ) -> Resolved {
@@ -705,6 +776,8 @@ async fn resolve_terminal_field(
         argument_set: argument_set.clone(),
         args: args_map,
         client_directives: client_directives.clone(),
+        #[cfg(feature = "database")]
+        bound_models: bound_models.clone(),
         context: Arc::clone(context),
     };
 
@@ -722,9 +795,23 @@ async fn resolve_terminal_field(
         return Resolved::sync(resolver(parent.clone(), info).await);
     }
 
-    // 4. `@all` ORM directive
+    // 4. Fase 5 ORM query directives (`@all`, `@find`, `@first`, `@count`, `@aggregate`)
     if let Some(all_dir) = field.definition.directives.get("all") {
-        return Resolved::sync(resolve_all_directive(schema, field, all_dir, &args).await);
+        return Resolved::sync(resolve_all_directive(schema, field, all_dir, &argument_set).await);
+    }
+    if let Some(find_dir) = field.definition.directives.get("find") {
+        return Resolved::sync(resolve_find_directive(schema, field, find_dir, &argument_set).await);
+    }
+    if let Some(first_dir) = field.definition.directives.get("first") {
+        return Resolved::sync(resolve_first_directive(schema, field, first_dir, &argument_set).await);
+    }
+    if let Some(count_dir) = field.definition.directives.get("count") {
+        return Resolved::sync(resolve_count_directive(schema, field, count_dir, &argument_set).await);
+    }
+    if let Some(agg_dir) = field.definition.directives.get("aggregate") {
+        return Resolved::sync(
+            resolve_aggregate_directive(schema, field, agg_dir, &argument_set).await,
+        );
     }
 
     // 5. Registered custom resolver by namespace, coordinate (`Type.field`), or field name
@@ -905,8 +992,8 @@ async fn prepare_field_arguments(
         directives: set.directives.clone(),
     };
     for (k, v) in transformed_map {
-        if let Some(mut existing) = set.arguments.remove(&k) {
-            existing.value = v;
+        if let Some(mut existing) = take_matching_argument(&mut set.arguments, &k) {
+            sync_argument_value(&mut existing, v);
             synced.arguments.insert(k, existing);
         } else {
             synced.arguments.insert(
@@ -924,6 +1011,67 @@ async fn prepare_field_arguments(
     }
 
     Ok(synced)
+}
+
+fn take_matching_argument(prev: &mut BTreeMap<String, Argument>, key: &str) -> Option<Argument> {
+    if let Some(arg) = prev.remove(key) {
+        return Some(arg);
+    }
+    let renamed_orig = prev
+        .iter()
+        .find(|(_, arg)| {
+            arg.directive("rename")
+                .and_then(|d| directive_string_arg(d, "attribute"))
+                .is_some_and(|attr| attr == key)
+        })
+        .map(|(orig_k, _)| orig_k.clone());
+    renamed_orig.and_then(|orig| {
+        prev.remove(&orig).map(|mut arg| {
+            arg.name = key.to_owned();
+            arg
+        })
+    })
+}
+
+fn sync_argument_value(arg: &mut Argument, value: JsonValue) {
+    arg.value = value;
+    match &arg.value {
+        JsonValue::Object(map) => {
+            if let Some(nested) = arg.nested.as_deref_mut() {
+                sync_argument_set_from_map(nested, map);
+            }
+        }
+        JsonValue::Array(items) if !arg.nested_list.is_empty() => {
+            for (idx, nested_set) in arg.nested_list.iter_mut().enumerate() {
+                if let Some(JsonValue::Object(map)) = items.get(idx) {
+                    sync_argument_set_from_map(nested_set, map);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sync_argument_set_from_map(set: &mut ArgumentSet, map: &JsonMap<String, JsonValue>) {
+    let mut prev = std::mem::take(&mut set.arguments);
+    for (k, v) in map {
+        if let Some(mut existing) = take_matching_argument(&mut prev, k) {
+            sync_argument_value(&mut existing, v.clone());
+            set.arguments.insert(k.clone(), existing);
+        } else {
+            set.arguments.insert(
+                k.clone(),
+                Argument::simple(
+                    k.clone(),
+                    v.clone(),
+                    ArgumentType::Named(super::arguments::NamedType {
+                        name: "String".to_owned(),
+                        non_null: false,
+                    }),
+                ),
+            );
+        }
+    }
 }
 
 fn coerce_input_value(
@@ -1034,28 +1182,134 @@ fn coerce_input_value(
 }
 
 #[cfg(feature = "database")]
+fn resolve_model_for_directive<'a>(
+    schema: &'a ExecutableSchema,
+    field: &Field,
+    directive: &apollo_compiler::ast::Directive,
+    allow_return_type_fallback: bool,
+) -> Result<&'a Arc<dyn ErasedModel>> {
+    let model_name = if let Some(explicit) = directive_string_arg(directive, "model") {
+        explicit
+    } else if allow_return_type_fallback {
+        let return_ty = field.ty().inner_named_type().as_str();
+        if let Some(ExtendedType::Object(obj)) = schema.schema().types.get(return_ty)
+            && let Some(model_dir) = obj.directives.get("model")
+            && let Some(class_name) = directive_string_arg(&model_dir.node, "class")
+        {
+            class_name
+        } else {
+            return_ty.to_owned()
+        }
+    } else {
+        return Err(LighthouseError::definition(format!(
+            "@{} on field `{}` requires a `model` argument",
+            directive.name, field.name
+        )));
+    };
+
+    schema.models().get(&model_name).ok_or_else(|| {
+        LighthouseError::definition(format!(
+            "Model `{model_name}` referenced by @{} on field `{}` is not registered",
+            directive.name, field.name
+        ))
+    })
+}
+
+#[cfg(feature = "database")]
 async fn resolve_all_directive(
     schema: &ExecutableSchema,
     field: &Field,
     all_dir: &apollo_compiler::ast::Directive,
-    args: &ArgumentMap,
+    argument_set: &ArgumentSet,
 ) -> Result<ResolvedValue> {
-    let model_name = directive_string_arg(all_dir, "model")
-        .unwrap_or_else(|| field.ty().inner_named_type().as_str().to_owned());
-    let scopes = directive_string_list_arg(all_dir, "scopes");
-
-    let model = schema.models().get(&model_name).ok_or_else(|| {
-        LighthouseError::definition(format!(
-            "Model `{model_name}` referenced by @all on field `{}` is not registered",
-            field.name
-        ))
-    })?;
-
-    let filters = build_eq_filters(field, args);
-    let rows = model.fetch_all(&filters, &scopes).await?;
+    let model = resolve_model_for_directive(schema, field, all_dir, true)?;
+    let spec = extract_query_spec(&field.definition.directives, argument_set, model.primary_key())?;
+    let rows = model.query_all(&spec).await?;
     Ok(ResolvedValue::List(
         rows.into_iter().map(ResolvedValue::Object).collect(),
     ))
+}
+
+#[cfg(feature = "database")]
+async fn resolve_find_directive(
+    schema: &ExecutableSchema,
+    field: &Field,
+    find_dir: &apollo_compiler::ast::Directive,
+    argument_set: &ArgumentSet,
+) -> Result<ResolvedValue> {
+    let model = resolve_model_for_directive(schema, field, find_dir, true)?;
+    let fail = directive_bool_arg(find_dir, "fail").unwrap_or(false);
+    let spec = extract_query_spec(&field.definition.directives, argument_set, model.primary_key())?;
+    let row = model.fetch_find(&spec, fail).await?;
+    Ok(row.map_or(ResolvedValue::Null, ResolvedValue::Object))
+}
+
+#[cfg(feature = "database")]
+async fn resolve_first_directive(
+    schema: &ExecutableSchema,
+    field: &Field,
+    first_dir: &apollo_compiler::ast::Directive,
+    argument_set: &ArgumentSet,
+) -> Result<ResolvedValue> {
+    let model = resolve_model_for_directive(schema, field, first_dir, true)?;
+    let spec = extract_query_spec(&field.definition.directives, argument_set, model.primary_key())?;
+    let row = model.fetch_first(&spec).await?;
+    Ok(row.map_or(ResolvedValue::Null, ResolvedValue::Object))
+}
+
+#[cfg(feature = "database")]
+async fn resolve_count_directive(
+    schema: &ExecutableSchema,
+    field: &Field,
+    count_dir: &apollo_compiler::ast::Directive,
+    argument_set: &ArgumentSet,
+) -> Result<ResolvedValue> {
+    if directive_string_arg(count_dir, "relation").is_some()
+        && directive_string_arg(count_dir, "model").is_none()
+    {
+        return Err(LighthouseError::directive(format!(
+            "@count(relation: ...) on field `{}` requires relation support (Fase 6)",
+            field.name
+        )));
+    }
+    let model = resolve_model_for_directive(schema, field, count_dir, false)?;
+    let spec = extract_query_spec(&field.definition.directives, argument_set, model.primary_key())?;
+    let count = model.fetch_count(&spec).await?;
+    Ok(ResolvedValue::from_json(JsonValue::from(count)))
+}
+
+#[cfg(feature = "database")]
+async fn resolve_aggregate_directive(
+    schema: &ExecutableSchema,
+    field: &Field,
+    agg_dir: &apollo_compiler::ast::Directive,
+    argument_set: &ArgumentSet,
+) -> Result<ResolvedValue> {
+    if directive_string_arg(agg_dir, "relation").is_some()
+        && directive_string_arg(agg_dir, "model").is_none()
+    {
+        return Err(LighthouseError::directive(format!(
+            "@aggregate(relation: ...) on field `{}` requires relation support (Fase 6)",
+            field.name
+        )));
+    }
+    let model = resolve_model_for_directive(schema, field, agg_dir, false)?;
+    let column = directive_string_arg(agg_dir, "column").ok_or_else(|| {
+        LighthouseError::directive(format!(
+            "@aggregate on field `{}` requires a `column` argument",
+            field.name
+        ))
+    })?;
+    let fn_raw = directive_enum_or_string_arg(agg_dir, "function").ok_or_else(|| {
+        LighthouseError::directive(format!(
+            "@aggregate on field `{}` requires a `function` argument",
+            field.name
+        ))
+    })?;
+    let function = AggregateFunction::from_graphql_name(&fn_raw)?;
+    let spec = extract_query_spec(&field.definition.directives, argument_set, model.primary_key())?;
+    let value = model.fetch_aggregate(function, &column, &spec).await?;
+    Ok(ResolvedValue::from_json(value))
 }
 
 #[cfg(not(feature = "database"))]
@@ -1063,7 +1317,7 @@ async fn resolve_all_directive(
     _schema: &ExecutableSchema,
     field: &Field,
     _all_dir: &apollo_compiler::ast::Directive,
-    _args: &ArgumentMap,
+    _argument_set: &ArgumentSet,
 ) -> Result<ResolvedValue> {
     Err(LighthouseError::directive(format!(
         "@all on field `{}` requires the `database` feature on `lighthouse`",
@@ -1071,30 +1325,56 @@ async fn resolve_all_directive(
     )))
 }
 
-#[cfg(feature = "database")]
-fn build_eq_filters(field: &Field, args: &ArgumentMap) -> Vec<ModelFilter> {
-    let mut filters = Vec::new();
-    for arg_def in &field.definition.arguments {
-        let arg_name = arg_def.name.as_str();
-        let effective_key = arg_def
-            .directives
-            .get("rename")
-            .and_then(|dir| directive_string_arg(dir, "attribute"))
-            .unwrap_or_else(|| arg_name.to_owned());
+#[cfg(not(feature = "database"))]
+async fn resolve_find_directive(
+    _schema: &ExecutableSchema,
+    field: &Field,
+    _find_dir: &apollo_compiler::ast::Directive,
+    _argument_set: &ArgumentSet,
+) -> Result<ResolvedValue> {
+    Err(LighthouseError::directive(format!(
+        "@find on field `{}` requires the `database` feature on `lighthouse`",
+        field.name
+    )))
+}
 
-        let Some(val) = args.get(&effective_key) else {
-            continue;
-        };
+#[cfg(not(feature = "database"))]
+async fn resolve_first_directive(
+    _schema: &ExecutableSchema,
+    field: &Field,
+    _first_dir: &apollo_compiler::ast::Directive,
+    _argument_set: &ArgumentSet,
+) -> Result<ResolvedValue> {
+    Err(LighthouseError::directive(format!(
+        "@first on field `{}` requires the `database` feature on `lighthouse`",
+        field.name
+    )))
+}
 
-        if let Some(eq_dir) = arg_def.directives.get("eq") {
-            let column = directive_string_arg(eq_dir, "key").unwrap_or(effective_key);
-            filters.push(ModelFilter::Eq {
-                column,
-                value: val.clone(),
-            });
-        }
-    }
-    filters
+#[cfg(not(feature = "database"))]
+async fn resolve_count_directive(
+    _schema: &ExecutableSchema,
+    field: &Field,
+    _count_dir: &apollo_compiler::ast::Directive,
+    _argument_set: &ArgumentSet,
+) -> Result<ResolvedValue> {
+    Err(LighthouseError::directive(format!(
+        "@count on field `{}` requires the `database` feature on `lighthouse`",
+        field.name
+    )))
+}
+
+#[cfg(not(feature = "database"))]
+async fn resolve_aggregate_directive(
+    _schema: &ExecutableSchema,
+    field: &Field,
+    _agg_dir: &apollo_compiler::ast::Directive,
+    _argument_set: &ArgumentSet,
+) -> Result<ResolvedValue> {
+    Err(LighthouseError::directive(format!(
+        "@aggregate on field `{}` requires the `database` feature on `lighthouse`",
+        field.name
+    )))
 }
 
 fn is_field_visible(schema: &ExecutableSchema, field: &Field) -> bool {
@@ -1222,19 +1502,19 @@ fn collect_fields<'doc>(
 
 fn should_include(directives: &DirectiveList, variables: &JsonMap<String, JsonValue>) -> bool {
     if let Some(skip) = directives.get("skip")
-        && directive_bool_arg(skip, "if", variables) == Some(true)
+        && directive_bool_arg_with_vars(skip, "if", variables) == Some(true)
     {
         return false;
     }
     if let Some(include) = directives.get("include")
-        && directive_bool_arg(include, "if", variables) == Some(false)
+        && directive_bool_arg_with_vars(include, "if", variables) == Some(false)
     {
         return false;
     }
     true
 }
 
-fn directive_bool_arg(
+fn directive_bool_arg_with_vars(
     dir: &apollo_compiler::ast::Directive,
     arg_name: &str,
     variables: &JsonMap<String, JsonValue>,

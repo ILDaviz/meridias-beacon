@@ -1,23 +1,125 @@
-//! ORM bridge and internal adapters over `laravel::model` (`laravel-rust 0.1.4`).
+//! ORM bridge and adapters over `laravel::model` (`laravel-rust 0.1.4`).
 //!
 //! Provides:
-//! - [`GraphQLModel`] trait implemented by `#[lighthouse::model]` on top of `#[laravel::model::model]`.
-//! - [`ModelRegistry`] with `inventory` auto-discovery and explicit override registration.
-//! - [`resolve_model_column`] using `M::META.columns` with strict exact field-name matching.
-//! - Internal adapters for dynamic filters (`@eq`), scopes (`#[lighthouse::scope]`), and
-//!   soft-delete query filtering (compensating for gaps in `laravel-rust 0.1.4`).
+//! - Enriched [`GraphQLModel`] trait (table, primary key, connection, columns, writable columns,
+//!   relations, timestamps, soft deletes).
+//! - [`ModelRegistry`] with `inventory` auto-discovery for models, scopes, global scopes, and
+//!   custom `@builder` callbacks, plus explicit override registration.
+//! - [`filters`] covering all 12 built-in filter directives (`@eq`..`@whereJsonContains`) +
+//!   [`QuerySpec`] extraction (`@limit`, `@scope`, `@builder`, `@withoutGlobalScopes`).
+//! - [`bind`] implementing `@bind` (`BindDirective`, `BindDefinition`, `ModelBinding`,
+//!   `PendingBinding`, and `bind::validation`).
 
+pub mod bind;
+pub mod filters;
+
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use laravel::db::{Builder, Condition, Value as DbValue, col};
+use laravel::db::{Builder, Value as DbValue, col};
 use laravel::model::Model;
 use serde_json::Value as JsonValue;
 
 use crate::error::{LighthouseError, Result};
 use crate::execution::{GraphQLObject, ResolvedValue};
+
+pub use bind::{
+    BIND_DIRECTIVE_SDL, BindDefinition, BindDirective, ModelBinding, PendingBinding,
+    collect_pending_bindings, resolve_bindings,
+};
+pub use filters::{
+    BuilderInvocation, ModelFilter, QuerySpec, ScopeInvocation, apply_filters, extract_query_spec,
+    filter_to_condition, json_to_db_value,
+};
+
+/// Metadata describing a single database column on a [`GraphQLModel`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnDescriptor {
+    /// Exact SQL column name.
+    pub name: &'static str,
+    /// Exact Rust struct field name.
+    pub field: &'static str,
+    /// Whether `create` requires this column to be provided.
+    pub required: bool,
+    /// Whether this column is the model's primary key.
+    pub is_primary_key: bool,
+    /// Whether this column is a managed timestamp (`created_at` / `updated_at`).
+    pub is_timestamp: bool,
+    /// Names of `#[belongs_to]` relations backed by this column.
+    pub relations: &'static [&'static str],
+}
+
+/// Kind of ORM relation declared on a [`GraphQLModel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RelationKind {
+    /// `#[belongs_to]`
+    BelongsTo,
+    /// `#[has_one]`
+    HasOne,
+    /// `#[has_many]`
+    HasMany,
+    /// `#[belongs_to_many]`
+    BelongsToMany,
+    /// `#[has_one_through]`
+    HasOneThrough,
+    /// `#[has_many_through]`
+    HasManyThrough,
+    /// `#[morph_to]`
+    MorphTo,
+    /// `#[morph_one]`
+    MorphOne,
+    /// `#[morph_many]`
+    MorphMany,
+    /// `#[morph_to_many]`
+    MorphToMany,
+    /// `#[morphed_by_many]`
+    MorphedByMany,
+}
+
+/// Metadata describing an ORM relation field declared on a [`GraphQLModel`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelationDescriptor {
+    /// Exact Rust field / relation name.
+    pub name: &'static str,
+    /// Relation cardinality/type.
+    pub kind: RelationKind,
+    /// Target model type name (e.g. `"User"`, `"Comment"`).
+    pub target: &'static str,
+}
+
+/// Supported SQL aggregate functions for `@aggregate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AggregateFunction {
+    /// `COUNT`
+    Count,
+    /// `SUM`
+    Sum,
+    /// `AVG`
+    Avg,
+    /// `MIN`
+    Min,
+    /// `MAX`
+    Max,
+}
+
+impl AggregateFunction {
+    /// Parses a GraphQL `AggregateFunction` enum name (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`).
+    pub fn from_graphql_name(name: &str) -> Result<Self> {
+        match name.trim().to_ascii_uppercase().as_str() {
+            "COUNT" => Ok(Self::Count),
+            "SUM" => Ok(Self::Sum),
+            "AVG" => Ok(Self::Avg),
+            "MIN" => Ok(Self::Min),
+            "MAX" => Ok(Self::Max),
+            other => Err(LighthouseError::directive(format!(
+                "Unknown AggregateFunction `{other}`; expected COUNT, SUM, AVG, MIN, or MAX."
+            ))),
+        }
+    }
+}
 
 /// Trait implemented by `#[lighthouse::model]` to expose a `laravel::model::Model`
 /// to the Lighthouse GraphQL engine.
@@ -27,35 +129,292 @@ pub trait GraphQLModel: Model + GraphQLObject + Sized + 'static {
         Self::META.name
     }
 
+    /// Returns the underlying SQL table name.
+    fn table_name() -> &'static str {
+        Self::META.table
+    }
+
+    /// Returns the primary key column name.
+    fn primary_key() -> &'static str {
+        Self::META.key.name()
+    }
+
+    /// Returns the configured database connection name, or `None` for the default connection.
+    fn connection_name() -> Option<&'static str> {
+        Self::META.connection
+    }
+
+    /// Returns descriptors for all readable columns on this model.
+    fn columns() -> Vec<ColumnDescriptor> {
+        let pk = Self::primary_key();
+        let created_col = Self::META.created_at.as_ref().map(|s| s.name);
+        let updated_col = Self::META.updated_at.as_ref().map(|s| s.name);
+
+        Self::META
+            .columns
+            .iter()
+            .map(|c| ColumnDescriptor {
+                name: c.name,
+                field: c.field,
+                required: c.required,
+                is_primary_key: c.name == pk,
+                is_timestamp: Some(c.name) == created_col || Some(c.name) == updated_col,
+                relations: c.relations,
+            })
+            .collect()
+    }
+
+    /// Returns descriptors for writable columns (excluding primary key and managed timestamps).
+    fn writable_columns() -> Vec<ColumnDescriptor> {
+        Self::columns()
+            .into_iter()
+            .filter(|c| !c.is_primary_key && !c.is_timestamp)
+            .collect()
+    }
+
+    /// Returns descriptors for ORM relations declared on this model (populated by `#[lighthouse::model]`).
+    fn relations() -> Vec<RelationDescriptor> {
+        Vec::new()
+    }
+
+    /// Returns `true` when this model manages `created_at` / `updated_at` timestamps.
+    fn has_timestamps() -> bool {
+        Self::META.created_at.is_some() || Self::META.updated_at.is_some()
+    }
+
     /// Returns the soft-delete timestamp column name if soft deletes are enabled
     /// via `#[lighthouse::model(soft_deletes)]` or `soft_deletes = "..."`.
-    ///
-    /// `laravel-rust 0.1.4` does not natively track soft deletes in `#[model]` /
-    /// `Builder<M>`, so `lighthouse::orm` adapts queries using this metadata.
     fn soft_delete_column() -> Option<&'static str> {
         None
     }
 }
 
-/// Filter applied dynamically to a `laravel::db::Builder<M>` query.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ModelFilter {
-    /// Equality filter (`column = value`, or `column IS NULL` when `value` is `JsonValue::Null`).
-    Eq {
-        /// Exact database column name.
-        column: String,
-        /// Coerced JSON value to bind.
-        value: JsonValue,
-    },
+/// No-argument query scope function (`fn(Builder<M>) -> Builder<M>`).
+pub type ScopeFn<M> = fn(Builder<M>) -> Builder<M>;
+
+/// Argument-accepting query scope function (`fn(Builder<M>, JsonValue) -> Builder<M>`).
+pub type ArgScopeFn<M> = fn(Builder<M>, JsonValue) -> Builder<M>;
+
+/// Global query scope function automatically applied to every query on `M`.
+pub type GlobalScopeFn<M> = fn(Builder<M>) -> Builder<M>;
+
+/// Custom `@builder` query callback function (`fn(Builder<M>, Option<JsonValue>) -> Builder<M>`).
+pub type BuilderFn<M> = fn(Builder<M>, Option<JsonValue>) -> Builder<M>;
+
+/// Type-erased `laravel::db::Builder<M>` boxed for `inventory` and registry storage.
+pub type BoxedBuilder = Box<dyn Any + Send>;
+
+/// Static function pointer applying a type-erased scope to a [`BoxedBuilder`].
+pub type ErasedScopeFn = fn(BoxedBuilder, Option<JsonValue>) -> Result<BoxedBuilder>;
+
+/// Static function pointer applying a type-erased global scope to a [`BoxedBuilder`].
+pub type ErasedGlobalScopeFn = fn(BoxedBuilder) -> Result<BoxedBuilder>;
+
+/// Static function pointer applying a type-erased `@builder` callback to a [`BoxedBuilder`].
+pub type ErasedBuilderFn = fn(BoxedBuilder, Option<JsonValue>) -> Result<BoxedBuilder>;
+
+/// Type-erased runtime scope callback operating on a boxed `Builder<M>`.
+pub type ErasedScopeCallback =
+    Arc<dyn Fn(BoxedBuilder, Option<JsonValue>) -> Result<BoxedBuilder> + Send + Sync + 'static>;
+
+/// Type-erased runtime global-scope callback operating on a boxed `Builder<M>`.
+pub type ErasedGlobalScopeCallback =
+    Arc<dyn Fn(BoxedBuilder) -> Result<BoxedBuilder> + Send + Sync + 'static>;
+
+/// Type-erased runtime `@builder` callback operating on a boxed `Builder<M>`.
+pub type ErasedBuilderCallback =
+    Arc<dyn Fn(BoxedBuilder, Option<JsonValue>) -> Result<BoxedBuilder> + Send + Sync + 'static>;
+
+/// Helper for proc-macros and registrations: applies a typed [`ScopeFn<M>`] to a boxed `Builder<M>`.
+pub fn apply_erased_scope<M: GraphQLModel>(
+    builder: Box<dyn Any + Send>,
+    arg: Option<JsonValue>,
+    scope: ScopeFn<M>,
+) -> Result<Box<dyn Any + Send>> {
+    // When attached to a boolean GraphQL argument (`@scope`), `false` or `null` skips the scope.
+    if matches!(arg, Some(JsonValue::Bool(false) | JsonValue::Null)) {
+        return Ok(builder);
+    }
+    let typed = builder.downcast::<Builder<M>>().map_err(|_| {
+        LighthouseError::Execution(format!(
+            "Scope builder type mismatch for model `{}`.",
+            M::model_name()
+        ))
+    })?;
+    Ok(Box::new(scope(*typed)))
 }
 
-/// Type-erased scope callback (`fn(Builder<M>) -> Builder<M>`) registered by name.
-pub type ScopeFn<M> = fn(Builder<M>) -> Builder<M>;
+/// Helper for proc-macros and registrations: applies a typed [`ArgScopeFn<M>`] to a boxed `Builder<M>`.
+pub fn apply_erased_arg_scope<M: GraphQLModel>(
+    builder: Box<dyn Any + Send>,
+    arg: Option<JsonValue>,
+    scope: ArgScopeFn<M>,
+) -> Result<Box<dyn Any + Send>> {
+    let typed = builder.downcast::<Builder<M>>().map_err(|_| {
+        LighthouseError::Execution(format!(
+            "Argument scope builder type mismatch for model `{}`.",
+            M::model_name()
+        ))
+    })?;
+    Ok(Box::new(scope(*typed, arg.unwrap_or(JsonValue::Null))))
+}
+
+/// Helper for proc-macros and registrations: applies a typed [`GlobalScopeFn<M>`] to a boxed `Builder<M>`.
+pub fn apply_erased_global_scope<M: GraphQLModel>(
+    builder: Box<dyn Any + Send>,
+    scope: GlobalScopeFn<M>,
+) -> Result<Box<dyn Any + Send>> {
+    let typed = builder.downcast::<Builder<M>>().map_err(|_| {
+        LighthouseError::Execution(format!(
+            "Global scope builder type mismatch for model `{}`.",
+            M::model_name()
+        ))
+    })?;
+    Ok(Box::new(scope(*typed)))
+}
+
+/// Helper for registrations: applies a typed [`BuilderFn<M>`] to a boxed `Builder<M>`.
+pub fn apply_erased_builder<M: GraphQLModel>(
+    builder: Box<dyn Any + Send>,
+    value: Option<JsonValue>,
+    callback: BuilderFn<M>,
+) -> Result<Box<dyn Any + Send>> {
+    let typed = builder.downcast::<Builder<M>>().map_err(|_| {
+        LighthouseError::Execution(format!(
+            "Custom @builder type mismatch for model `{}`.",
+            M::model_name()
+        ))
+    })?;
+    Ok(Box::new(callback(*typed, value)))
+}
+
+/// Wraps a typed closure `Fn(Builder<M>, Option<JsonValue>) -> Builder<M>` into an [`ErasedScopeCallback`].
+#[must_use]
+pub fn erase_scope_closure<M, F>(f: F) -> ErasedScopeCallback
+where
+    M: GraphQLModel,
+    F: Fn(Builder<M>, Option<JsonValue>) -> Builder<M> + Send + Sync + 'static,
+{
+    Arc::new(move |builder, arg| {
+        let typed = builder.downcast::<Builder<M>>().map_err(|_| {
+            LighthouseError::Execution(format!(
+                "Scope builder type mismatch for model `{}`.",
+                M::model_name()
+            ))
+        })?;
+        Ok(Box::new(f(*typed, arg)))
+    })
+}
+
+/// Wraps a typed closure `Fn(Builder<M>) -> Builder<M>` into an [`ErasedGlobalScopeCallback`].
+#[must_use]
+pub fn erase_global_scope_closure<M, F>(f: F) -> ErasedGlobalScopeCallback
+where
+    M: GraphQLModel,
+    F: Fn(Builder<M>) -> Builder<M> + Send + Sync + 'static,
+{
+    Arc::new(move |builder| {
+        let typed = builder.downcast::<Builder<M>>().map_err(|_| {
+            LighthouseError::Execution(format!(
+                "Global scope builder type mismatch for model `{}`.",
+                M::model_name()
+            ))
+        })?;
+        Ok(Box::new(f(*typed)))
+    })
+}
+
+/// Wraps a typed closure `Fn(Builder<M>, Option<JsonValue>) -> Builder<M>` into an [`ErasedBuilderCallback`].
+#[must_use]
+pub fn erase_builder_closure<M, F>(f: F) -> ErasedBuilderCallback
+where
+    M: GraphQLModel,
+    F: Fn(Builder<M>, Option<JsonValue>) -> Builder<M> + Send + Sync + 'static,
+{
+    Arc::new(move |builder, value| {
+        let typed = builder.downcast::<Builder<M>>().map_err(|_| {
+            LighthouseError::Execution(format!(
+                "Custom @builder type mismatch for model `{}`.",
+                M::model_name()
+            ))
+        })?;
+        Ok(Box::new(f(*typed, value)))
+    })
+}
+
+/// Auto-discovered model scope submitted via `inventory::submit!` (e.g. by `#[lighthouse::scope]`).
+#[derive(Clone)]
+pub struct ScopeRegistration {
+    /// Function returning the exact target model name (`<M as GraphQLModel>::model_name`).
+    pub model_name: fn() -> &'static str,
+    /// Exact scope name referenced in SDL (`@all(scopes: [...])` / `@scope(name: "...")`).
+    pub name: &'static str,
+    /// Whether this scope expects a GraphQL argument value.
+    pub accepts_arg: bool,
+    /// Type-erased scope application function.
+    pub apply: ErasedScopeFn,
+}
+
+impl fmt::Debug for ScopeRegistration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScopeRegistration")
+            .field("model_name", &(self.model_name)())
+            .field("name", &self.name)
+            .field("accepts_arg", &self.accepts_arg)
+            .finish_non_exhaustive()
+    }
+}
+
+inventory::collect!(ScopeRegistration);
+
+/// Auto-discovered global model scope submitted via `inventory::submit!` (e.g. `#[lighthouse::scope(global)]`).
+#[derive(Clone)]
+pub struct GlobalScopeRegistration {
+    /// Function returning the exact target model name (`<M as GraphQLModel>::model_name`).
+    pub model_name: fn() -> &'static str,
+    /// Exact global scope name (can be excluded via `@withoutGlobalScopes(exclude: ["..."])`).
+    pub name: &'static str,
+    /// Type-erased global scope application function.
+    pub apply: ErasedGlobalScopeFn,
+}
+
+impl fmt::Debug for GlobalScopeRegistration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GlobalScopeRegistration")
+            .field("model_name", &(self.model_name)())
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+inventory::collect!(GlobalScopeRegistration);
+
+/// Auto-discovered custom `@builder` callback submitted via `inventory::submit!`.
+#[derive(Clone)]
+pub struct BuilderRegistration {
+    /// Target model name function (`<M as GraphQLModel>::model_name`).
+    pub model_name: fn() -> &'static str,
+    /// Exact `@builder(method: "...")` name.
+    pub name: &'static str,
+    /// Type-erased builder application function.
+    pub apply: ErasedBuilderFn,
+}
+
+impl fmt::Debug for BuilderRegistration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BuilderRegistration")
+            .field("model_name", &(self.model_name)())
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+inventory::collect!(BuilderRegistration);
 
 /// Object-safe erased model interface stored in [`ModelRegistry`].
 #[async_trait]
 pub trait ErasedModel: Send + Sync + fmt::Debug {
-    /// Returns the registered model name (exact match with SDL `@all(model: ...)` / type name).
+    /// Returns the registered model name (exact match with SDL `@model(class: ...)` / type name).
     fn model_name(&self) -> &'static str;
 
     /// Returns the underlying SQL table name.
@@ -64,29 +423,108 @@ pub trait ErasedModel: Send + Sync + fmt::Debug {
     /// Returns the primary key column name.
     fn primary_key(&self) -> &'static str;
 
+    /// Returns the optional database connection name (`None` = default connection).
+    fn connection_name(&self) -> Option<&'static str>;
+
+    /// Returns descriptors for all readable columns on this model.
+    fn columns(&self) -> Vec<ColumnDescriptor>;
+
+    /// Returns descriptors for writable columns on this model.
+    fn writable_columns(&self) -> Vec<ColumnDescriptor>;
+
+    /// Returns descriptors for ORM relations declared on this model.
+    fn relations(&self) -> Vec<RelationDescriptor>;
+
+    /// Returns whether this model tracks timestamps.
+    fn has_timestamps(&self) -> bool;
+
     /// Returns the optional soft-delete column name.
     fn soft_delete_column(&self) -> Option<&'static str>;
 
-    /// Executes an `@all`-style query against the model's database connection,
-    /// applying soft-delete defaults and dynamic filters.
+    /// Returns a cloned adapter enriched with additional runtime scopes, global scopes, and builders.
+    fn with_extensions(
+        &self,
+        scopes: BTreeMap<String, ErasedScopeCallback>,
+        global_scopes: BTreeMap<String, ErasedGlobalScopeCallback>,
+        builders: BTreeMap<String, ErasedBuilderCallback>,
+    ) -> Arc<dyn ErasedModel>;
+
+    /// Executes an `@all`-style query using a full [`QuerySpec`].
+    async fn query_all(&self, spec: &QuerySpec) -> Result<Vec<Arc<dyn GraphQLObject>>>;
+
+    /// Legacy convenience wrapper for `@all` delegating to [`ErasedModel::query_all`].
     async fn fetch_all(
         &self,
         filters: &[ModelFilter],
         scopes: &[String],
-    ) -> Result<Vec<Arc<dyn GraphQLObject>>>;
+    ) -> Result<Vec<Arc<dyn GraphQLObject>>> {
+        let mut spec = QuerySpec::new();
+        spec.filters = filters.to_vec();
+        spec.scopes = scopes
+            .iter()
+            .cloned()
+            .map(|name| ScopeInvocation {
+                name,
+                argument: None,
+            })
+            .collect();
+        self.query_all(&spec).await
+    }
+
+    /// Executes a `@first` query returning the first matching model or `None`.
+    async fn fetch_first(&self, spec: &QuerySpec) -> Result<Option<Arc<dyn GraphQLObject>>>;
+
+    /// Executes a `@find` query returning a unique matching model.
+    ///
+    /// - Returns `Err(LighthouseError::ClientSafeModelNotFound)` when no row matches and `fail == true`.
+    /// - Returns `Ok(None)` when no row matches and `fail == false`.
+    /// - Returns `Err(LighthouseError::Execution)` when more than one row matches.
+    async fn fetch_find(
+        &self,
+        spec: &QuerySpec,
+        fail: bool,
+    ) -> Result<Option<Arc<dyn GraphQLObject>>>;
+
+    /// Executes a `@count` query returning the matching row count.
+    async fn fetch_count(&self, spec: &QuerySpec) -> Result<u64>;
+
+    /// Executes an `@aggregate` query (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`) on `column`.
+    async fn fetch_aggregate(
+        &self,
+        function: AggregateFunction,
+        column: &str,
+        spec: &QuerySpec,
+    ) -> Result<JsonValue>;
+
+    /// Finds a single model by `column = value` (used by `@bind`), optionally applying a named `scope`.
+    async fn find_by_column(
+        &self,
+        column: &str,
+        value: &JsonValue,
+        scope: Option<&str>,
+    ) -> Result<Option<Arc<dyn GraphQLObject>>>;
 }
 
 /// Concrete [`ErasedModel`] adapter wrapping a [`GraphQLModel`] type `M`.
+#[derive(Clone)]
 pub struct ModelAdapter<M: GraphQLModel> {
-    scopes: BTreeMap<String, ScopeFn<M>>,
+    scopes: BTreeMap<String, ErasedScopeCallback>,
+    global_scopes: BTreeMap<String, ErasedGlobalScopeCallback>,
+    builders: BTreeMap<String, ErasedBuilderCallback>,
+    _marker: std::marker::PhantomData<fn() -> M>,
 }
 
 impl<M: GraphQLModel> fmt::Debug for ModelAdapter<M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ModelAdapter")
             .field("model", &M::model_name())
-            .field("table", &M::META.table)
+            .field("table", &M::table_name())
             .field("scopes", &self.scopes.keys().collect::<Vec<_>>())
+            .field(
+                "global_scopes",
+                &self.global_scopes.keys().collect::<Vec<_>>(),
+            )
+            .field("builders", &self.builders.keys().collect::<Vec<_>>())
             .finish()
     }
 }
@@ -98,19 +536,151 @@ impl<M: GraphQLModel> Default for ModelAdapter<M> {
 }
 
 impl<M: GraphQLModel> ModelAdapter<M> {
-    /// Creates a new adapter for model `M`.
+    /// Creates a new adapter for model `M`, automatically merging `inventory`-discovered
+    /// scopes, global scopes, and builders registered for `M::model_name()`.
     #[must_use]
     pub fn new() -> Self {
+        let target = M::model_name();
+        let mut scopes: BTreeMap<String, ErasedScopeCallback> = BTreeMap::new();
+        let mut global_scopes: BTreeMap<String, ErasedGlobalScopeCallback> = BTreeMap::new();
+        let mut builders: BTreeMap<String, ErasedBuilderCallback> = BTreeMap::new();
+
+        for reg in inventory::iter::<ScopeRegistration> {
+            if (reg.model_name)() == target {
+                scopes.insert(reg.name.to_owned(), Arc::new(reg.apply));
+            }
+        }
+        for reg in inventory::iter::<GlobalScopeRegistration> {
+            if (reg.model_name)() == target {
+                global_scopes.insert(reg.name.to_owned(), Arc::new(reg.apply));
+            }
+        }
+        for reg in inventory::iter::<BuilderRegistration> {
+            if (reg.model_name)() == target {
+                builders.insert(reg.name.to_owned(), Arc::new(reg.apply));
+            }
+        }
+
         Self {
-            scopes: BTreeMap::new(),
+            scopes,
+            global_scopes,
+            builders,
+            _marker: std::marker::PhantomData,
         }
     }
 
-    /// Registers a named query scope adapter (`fn(Builder<M>) -> Builder<M>`).
+    /// Registers a no-argument query scope (`fn(Builder<M>) -> Builder<M>`).
     #[must_use]
     pub fn with_scope(mut self, name: impl Into<String>, scope: ScopeFn<M>) -> Self {
-        self.scopes.insert(name.into(), scope);
+        self.scopes.insert(
+            name.into(),
+            Arc::new(move |b, arg| apply_erased_scope::<M>(b, arg, scope)),
+        );
         self
+    }
+
+    /// Registers an argument-accepting query scope (`fn(Builder<M>, JsonValue) -> Builder<M>`).
+    #[must_use]
+    pub fn with_arg_scope(mut self, name: impl Into<String>, scope: ArgScopeFn<M>) -> Self {
+        self.scopes.insert(
+            name.into(),
+            Arc::new(move |b, arg| apply_erased_arg_scope::<M>(b, arg, scope)),
+        );
+        self
+    }
+
+    /// Registers a global scope automatically applied unless excluded by `@withoutGlobalScopes`.
+    #[must_use]
+    pub fn with_global_scope(mut self, name: impl Into<String>, scope: GlobalScopeFn<M>) -> Self {
+        self.global_scopes.insert(
+            name.into(),
+            Arc::new(move |b| apply_erased_global_scope::<M>(b, scope)),
+        );
+        self
+    }
+
+    /// Registers a custom `@builder(method: "...")` callback.
+    #[must_use]
+    pub fn with_builder(mut self, name: impl Into<String>, callback: BuilderFn<M>) -> Self {
+        self.builders.insert(
+            name.into(),
+            Arc::new(move |b, val| apply_erased_builder::<M>(b, val, callback)),
+        );
+        self
+    }
+
+    fn build_query(&self, spec: &QuerySpec) -> Result<Builder<M>> {
+        let mut query = laravel::model::__query::<M>();
+
+        if let Some(conn) = M::connection_name()
+            && M::META.connection != Some(conn)
+        {
+            query = query.connection(conn);
+        }
+
+        if let Some(deleted_col) = M::soft_delete_column() {
+            query = query.filter(col(deleted_col).is_null());
+        }
+
+        // Apply active global scopes in deterministic name order.
+        for (name, scope_fn) in &self.global_scopes {
+            if spec.is_global_scope_active(name) {
+                let boxed = scope_fn(Box::new(query))?;
+                query = *boxed.downcast::<Builder<M>>().map_err(|_| {
+                    LighthouseError::Execution(format!(
+                        "Global scope `{name}` returned mismatched builder type for `{}`.",
+                        M::model_name()
+                    ))
+                })?;
+            }
+        }
+
+        // Apply explicit scopes.
+        for inv in &spec.scopes {
+            let scope_fn = self.scopes.get(&inv.name).ok_or_else(|| {
+                LighthouseError::Directive(format!(
+                    "Unknown scope `{}` on model `{}`",
+                    inv.name,
+                    M::model_name()
+                ))
+            })?;
+            let boxed = scope_fn(Box::new(query), inv.argument.clone())?;
+            query = *boxed.downcast::<Builder<M>>().map_err(|_| {
+                LighthouseError::Execution(format!(
+                    "Scope `{}` returned mismatched builder type for `{}`.",
+                    inv.name,
+                    M::model_name()
+                ))
+            })?;
+        }
+
+        // Apply custom @builder callbacks.
+        for inv in &spec.builders {
+            let builder_fn = self.builders.get(&inv.method).ok_or_else(|| {
+                LighthouseError::Directive(format!(
+                    "Unknown @builder method `{}` on model `{}`",
+                    inv.method,
+                    M::model_name()
+                ))
+            })?;
+            let boxed = builder_fn(Box::new(query), inv.value.clone())?;
+            query = *boxed.downcast::<Builder<M>>().map_err(|_| {
+                LighthouseError::Execution(format!(
+                    "@builder `{}` returned mismatched builder type for `{}`.",
+                    inv.method,
+                    M::model_name()
+                ))
+            })?;
+        }
+
+        // Apply all filters (supporting `orWhere` clauses).
+        query = apply_filters(query, &spec.filters, M::primary_key())?;
+
+        if let Some(limit) = spec.limit {
+            query = query.limit(limit);
+        }
+
+        Ok(query)
     }
 }
 
@@ -121,42 +691,52 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
     }
 
     fn table_name(&self) -> &'static str {
-        M::META.table
+        M::table_name()
     }
 
     fn primary_key(&self) -> &'static str {
-        M::META.key.name()
+        M::primary_key()
+    }
+
+    fn connection_name(&self) -> Option<&'static str> {
+        M::connection_name()
+    }
+
+    fn columns(&self) -> Vec<ColumnDescriptor> {
+        M::columns()
+    }
+
+    fn writable_columns(&self) -> Vec<ColumnDescriptor> {
+        M::writable_columns()
+    }
+
+    fn relations(&self) -> Vec<RelationDescriptor> {
+        M::relations()
+    }
+
+    fn has_timestamps(&self) -> bool {
+        M::has_timestamps()
     }
 
     fn soft_delete_column(&self) -> Option<&'static str> {
         M::soft_delete_column()
     }
 
-    async fn fetch_all(
+    fn with_extensions(
         &self,
-        filters: &[ModelFilter],
-        scopes: &[String],
-    ) -> Result<Vec<Arc<dyn GraphQLObject>>> {
-        let mut query = laravel::model::__query::<M>();
+        scopes: BTreeMap<String, ErasedScopeCallback>,
+        global_scopes: BTreeMap<String, ErasedGlobalScopeCallback>,
+        builders: BTreeMap<String, ErasedBuilderCallback>,
+    ) -> Arc<dyn ErasedModel> {
+        let mut next = self.clone();
+        next.scopes.extend(scopes);
+        next.global_scopes.extend(global_scopes);
+        next.builders.extend(builders);
+        Arc::new(next)
+    }
 
-        if let Some(deleted_col) = M::soft_delete_column() {
-            query = query.filter(col(deleted_col).is_null());
-        }
-
-        for scope_name in scopes {
-            let scope = self.scopes.get(scope_name).ok_or_else(|| {
-                LighthouseError::Directive(format!(
-                    "Unknown scope `{scope_name}` on model `{}`",
-                    M::model_name()
-                ))
-            })?;
-            query = scope(query);
-        }
-
-        for filter in filters {
-            query = query.filter(filter_to_condition(filter));
-        }
-
+    async fn query_all(&self, spec: &QuerySpec) -> Result<Vec<Arc<dyn GraphQLObject>>> {
+        let query = self.build_query(spec)?;
         let rows: Vec<M> = query
             .get()
             .await
@@ -166,6 +746,152 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
             .into_iter()
             .map(|row| Arc::new(row) as Arc<dyn GraphQLObject>)
             .collect())
+    }
+
+    async fn fetch_first(&self, spec: &QuerySpec) -> Result<Option<Arc<dyn GraphQLObject>>> {
+        let query = self.build_query(spec)?;
+        let row: Option<M> = query
+            .first()
+            .await
+            .map_err(|err| LighthouseError::Execution(format!("Database query failed: {err}")))?;
+
+        Ok(row.map(|r| Arc::new(r) as Arc<dyn GraphQLObject>))
+    }
+
+    async fn fetch_find(
+        &self,
+        spec: &QuerySpec,
+        fail: bool,
+    ) -> Result<Option<Arc<dyn GraphQLObject>>> {
+        let mut find_spec = spec.clone();
+        find_spec.limit = Some(2);
+        let query = self.build_query(&find_spec)?;
+        let mut rows: Vec<M> = query
+            .get()
+            .await
+            .map_err(|err| LighthouseError::Execution(format!("Database query failed: {err}")))?;
+
+        match rows.len() {
+            0 => {
+                if fail {
+                    Err(LighthouseError::model_not_found(
+                        M::model_name(),
+                        format!("No query results for model [{}].", M::model_name()),
+                    ))
+                } else {
+                    Ok(None)
+                }
+            }
+            1 => Ok(Some(Arc::new(rows.remove(0)) as Arc<dyn GraphQLObject>)),
+            _ => Err(LighthouseError::Execution(format!(
+                "The query for @find on model [{}] returned more than one result.",
+                M::model_name()
+            ))),
+        }
+    }
+
+    async fn fetch_count(&self, spec: &QuerySpec) -> Result<u64> {
+        let query = self.build_query(spec)?;
+        query
+            .count()
+            .await
+            .map_err(|err| LighthouseError::Execution(format!("Database count failed: {err}")))
+    }
+
+    async fn fetch_aggregate(
+        &self,
+        function: AggregateFunction,
+        column: &str,
+        spec: &QuerySpec,
+    ) -> Result<JsonValue> {
+        let mut query = self.build_query(spec)?;
+        match function {
+            AggregateFunction::Count => {
+                if column != "*" && !column.trim().is_empty() {
+                    query = query.filter(col(column).is_not_null());
+                }
+                let count = query.count().await.map_err(|err| {
+                    LighthouseError::Execution(format!("Database COUNT aggregate failed: {err}"))
+                })?;
+                Ok(JsonValue::from(count))
+            }
+            AggregateFunction::Sum => match query.sum::<i64>(column).await {
+                Ok(val) => Ok(val.map_or(JsonValue::Null, JsonValue::from)),
+                Err(_) => {
+                    let sum: Option<f64> = query.sum(column).await.map_err(|err| {
+                        LighthouseError::Execution(format!("Database SUM aggregate failed: {err}"))
+                    })?;
+                    Ok(numeric_aggregate_to_json(sum))
+                }
+            },
+            AggregateFunction::Avg => {
+                let avg: Option<f64> = query.avg(column).await.map_err(|err| {
+                    LighthouseError::Execution(format!("Database AVG aggregate failed: {err}"))
+                })?;
+                Ok(avg.map_or(JsonValue::Null, JsonValue::from))
+            }
+            AggregateFunction::Min => match query.min::<i64>(column).await {
+                Ok(val) => Ok(val.map_or(JsonValue::Null, JsonValue::from)),
+                Err(_) => match query.min::<f64>(column).await {
+                    Ok(val) => Ok(numeric_aggregate_to_json(val)),
+                    Err(_) => {
+                        let s: Option<String> = query.min(column).await.map_err(|err| {
+                            LighthouseError::Execution(format!(
+                                "Database MIN aggregate failed: {err}"
+                            ))
+                        })?;
+                        Ok(s.map_or(JsonValue::Null, JsonValue::String))
+                    }
+                },
+            },
+            AggregateFunction::Max => match query.max::<i64>(column).await {
+                Ok(val) => Ok(val.map_or(JsonValue::Null, JsonValue::from)),
+                Err(_) => match query.max::<f64>(column).await {
+                    Ok(val) => Ok(numeric_aggregate_to_json(val)),
+                    Err(_) => {
+                        let s: Option<String> = query.max(column).await.map_err(|err| {
+                            LighthouseError::Execution(format!(
+                                "Database MAX aggregate failed: {err}"
+                            ))
+                        })?;
+                        Ok(s.map_or(JsonValue::Null, JsonValue::String))
+                    }
+                },
+            },
+        }
+    }
+
+    async fn find_by_column(
+        &self,
+        column: &str,
+        value: &JsonValue,
+        scope: Option<&str>,
+    ) -> Result<Option<Arc<dyn GraphQLObject>>> {
+        let mut spec = QuerySpec::new().with_filter(ModelFilter::Eq {
+            column: column.to_owned(),
+            value: value.clone(),
+        });
+        if let Some(scope_name) = scope {
+            spec = spec.with_scope(scope_name);
+        }
+        self.fetch_first(&spec).await
+    }
+}
+
+fn numeric_aggregate_to_json(value: Option<f64>) -> JsonValue {
+    match value {
+        None => JsonValue::Null,
+        Some(v) => {
+            if v.is_finite()
+                && v.fract() == 0.0
+                && v >= (i64::MIN as f64)
+                && v <= (i64::MAX as f64)
+            {
+                JsonValue::from(v as i64)
+            } else {
+                JsonValue::from(v)
+            }
+        }
     }
 }
 
@@ -197,7 +923,8 @@ impl ModelRegistry {
     }
 
     /// Creates a [`ModelRegistry`] populated with all `#[lighthouse::model]` types
-    /// discovered via `inventory`.
+    /// discovered via `inventory` (along with their `inventory`-discovered scopes,
+    /// global scopes, and builders).
     #[must_use]
     pub fn from_inventory() -> Self {
         let mut out = Self::new();
@@ -212,7 +939,8 @@ impl ModelRegistry {
         out
     }
 
-    /// Extracts all ORM-backed models from a [`crate::provider::LighthouseRegistry`].
+    /// Extracts all ORM-backed models from a [`crate::provider::LighthouseRegistry`] and
+    /// merges explicitly registered scopes, global scopes, and custom `@builder` callbacks.
     #[must_use]
     pub fn from_lighthouse_registry(registry: &crate::provider::LighthouseRegistry) -> Self {
         let mut out = Self::new();
@@ -220,7 +948,33 @@ impl ModelRegistry {
             if let Some(meta) = &entry.metadata
                 && let Some(handle) = meta.downcast_ref::<ErasedModelHandle>()
             {
-                out.models.insert(name.clone(), Arc::clone(&handle.0));
+                let mut adapter = Arc::clone(&handle.0);
+                let extra_scopes = registry
+                    .model_scopes
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_default();
+                let extra_global_scopes = registry
+                    .model_global_scopes
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_default();
+                let extra_builders = registry
+                    .model_builders
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_default();
+                if !extra_scopes.is_empty()
+                    || !extra_global_scopes.is_empty()
+                    || !extra_builders.is_empty()
+                {
+                    adapter = adapter.with_extensions(
+                        extra_scopes,
+                        extra_global_scopes,
+                        extra_builders,
+                    );
+                }
+                out.models.insert(name.clone(), adapter);
             }
         }
         out
@@ -233,7 +987,7 @@ impl ModelRegistry {
             .insert(adapter.model_name().to_owned(), adapter);
     }
 
-    /// Explicitly registers a custom [`ErasedModel`] adapter (e.g. with scopes).
+    /// Explicitly registers a custom [`ErasedModel`] adapter (e.g. with explicit scopes/builders).
     pub fn register_adapter(&mut self, adapter: Arc<dyn ErasedModel>) {
         self.models
             .insert(adapter.model_name().to_owned(), adapter);
@@ -261,6 +1015,12 @@ impl ModelRegistry {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.models.is_empty()
+    }
+
+    /// Returns all registered model names.
+    #[must_use]
+    pub fn names(&self) -> Vec<&str> {
+        self.models.keys().map(String::as_str).collect()
     }
 }
 
@@ -301,31 +1061,4 @@ pub fn db_value_to_resolved(value: &DbValue<'_>) -> Result<ResolvedValue> {
         _ => JsonValue::Null,
     };
     Ok(ResolvedValue::from_json(json))
-}
-
-fn filter_to_condition(filter: &ModelFilter) -> Condition {
-    match filter {
-        ModelFilter::Eq { column, value } => {
-            let expr = col(column);
-            match value {
-                JsonValue::Null => expr.is_null(),
-                JsonValue::Bool(b) => expr.eq(*b),
-                JsonValue::Number(n) => {
-                    if let Some(i) = n.as_i64() {
-                        expr.eq(i)
-                    } else if let Some(u) = n.as_u64() {
-                        expr.eq(u)
-                    } else if let Some(f) = n.as_f64() {
-                        expr.eq(f)
-                    } else {
-                        expr.eq(n.to_string())
-                    }
-                }
-                JsonValue::String(s) => expr.eq(s.as_str()),
-                other @ (JsonValue::Array(_) | JsonValue::Object(_)) => {
-                    expr.eq(DbValue::json(other))
-                }
-            }
-        }
-    }
 }

@@ -8,6 +8,10 @@ use apollo_compiler::validation::Valid;
 use crate::ast::{ASTHelper, DocumentAST};
 use crate::directives::arguments::{SanitizeDirective, SanitizeMode};
 use crate::error::{LighthouseError, Result};
+use crate::validation::{
+    ComplexityDirective, RulesDirective, RulesForArrayDirective, ThrottleDirective,
+    ValidatorDirective,
+};
 
 use super::directive_locator::DirectiveLocator;
 use super::root_type::RootType;
@@ -83,11 +87,14 @@ fn validate_lighthouse_directives(
                         validate_field_directive(schema, dir, &field.ty, &coord)?;
                     }
 
+                    #[cfg(feature = "database")]
+                    crate::orm::bind::validation::validate_field_bindings(field, None)?;
+
                     for arg in &field.arguments {
                         let arg_coord = format!("{coord}({}:)", arg.name);
                         for dir in &arg.directives {
                             check_directive_known(schema, locator, dir, &arg_coord)?;
-                            validate_arg_or_input_directive(dir, &arg_coord)?;
+                            validate_arg_or_input_directive(dir, &arg.ty, &arg_coord)?;
                         }
                     }
                 }
@@ -107,12 +114,13 @@ fn validate_lighthouse_directives(
                     let coord = format!("{type_name}.{field_name}");
                     for dir in &field.directives {
                         check_directive_known(schema, locator, dir, &coord)?;
+                        validate_field_directive(schema, dir, &field.ty, &coord)?;
                     }
                     for arg in &field.arguments {
                         let arg_coord = format!("{coord}({}:)", arg.name);
                         for dir in &arg.directives {
                             check_directive_known(schema, locator, dir, &arg_coord)?;
-                            validate_arg_or_input_directive(dir, &arg_coord)?;
+                            validate_arg_or_input_directive(dir, &arg.ty, &arg_coord)?;
                         }
                     }
                 }
@@ -122,13 +130,15 @@ fn validate_lighthouse_directives(
                     check_directive_known(schema, locator, &dir.node, type_name.as_str())?;
                     if dir.name == "sanitize" {
                         validate_sanitize_directive(&dir.node, type_name.as_str())?;
+                    } else if dir.name == "validator" {
+                        validate_validator_directive(&dir.node, type_name.as_str())?;
                     }
                 }
                 for (field_name, field) in &input.fields {
                     let coord = format!("{type_name}.{field_name}");
                     for dir in &field.directives {
                         check_directive_known(schema, locator, dir, &coord)?;
-                        validate_arg_or_input_directive(dir, &coord)?;
+                        validate_arg_or_input_directive(dir, &field.ty, &coord)?;
                     }
                 }
             }
@@ -206,8 +216,12 @@ fn validate_field_directive(
         "event" => validate_non_empty_required_string(dir, "dispatch", coord),
         "inject" => validate_non_empty_required_string(dir, "context", coord),
         "sanitize" => validate_sanitize_directive(dir, coord),
+        "complexity" => validate_complexity_directive(dir, coord),
+        "throttle" => validate_throttle_directive(dir, coord),
+        "validator" => validate_validator_directive(dir, coord),
         "all" => {
             validate_non_empty_optional_string(dir, "model", coord)?;
+            validate_non_empty_string_list(dir, "scopes", coord)?;
             if !ASTHelper::is_list(field_ty) {
                 return Err(LighthouseError::directive(format!(
                     "@all on `{coord}` requires a list return type (e.g. `[Post!]!`)"
@@ -217,6 +231,7 @@ fn validate_field_directive(
         }
         "find" | "first" => {
             validate_non_empty_optional_string(dir, "model", coord)?;
+            validate_non_empty_string_list(dir, "scopes", coord)?;
             if ASTHelper::is_list(field_ty) {
                 return Err(LighthouseError::directive(format!(
                     "@{} on `{coord}` cannot return a list type",
@@ -225,18 +240,247 @@ fn validate_field_directive(
             }
             validate_object_return_type(schema, field_ty, &format!("@{}", dir.name), coord)
         }
+        "count" => validate_count_directive(dir, field_ty, coord),
+        "aggregate" => validate_aggregate_directive(dir, field_ty, coord),
+        "scope" => validate_non_empty_required_string(dir, "name", coord),
+        "builder" => validate_non_empty_required_string(dir, "method", coord),
+        "withoutGlobalScopes" => validate_non_empty_string_list(dir, "exclude", coord),
+        "where" => {
+            validate_non_empty_required_string(dir, "key", coord)?;
+            validate_where_directive_args(dir, coord)
+        }
+        "bind" => validate_bind_directive_args(dir, coord),
         _ => Ok(()),
     }
 }
 
-fn validate_arg_or_input_directive(dir: &Directive, coord: &str) -> Result<()> {
+fn validate_arg_or_input_directive(
+    dir: &Directive,
+    ty: &apollo_compiler::ast::Type,
+    coord: &str,
+) -> Result<()> {
     match dir.name.as_str() {
         "rename" => validate_non_empty_required_string(dir, "attribute", coord),
-        "eq" => validate_non_empty_optional_string(dir, "key", coord),
+        "eq" | "neq" | "whereBetween" | "whereNotBetween" | "whereJsonContains" => {
+            validate_non_empty_optional_string(dir, "key", coord)
+        }
+        "in" | "notIn" => {
+            validate_non_empty_optional_string(dir, "key", coord)?;
+            if !ASTHelper::is_list(ty) {
+                return Err(LighthouseError::directive(format!(
+                    "@{} on `{coord}` requires a list type",
+                    dir.name
+                )));
+            }
+            Ok(())
+        }
+        "like" => {
+            validate_non_empty_optional_string(dir, "key", coord)?;
+            validate_non_empty_optional_string(dir, "template", coord)
+        }
+        "where" => {
+            validate_non_empty_optional_string(dir, "key", coord)?;
+            validate_where_directive_args(dir, coord)
+        }
+        "whereNull" | "whereNotNull" => {
+            validate_non_empty_optional_string(dir, "key", coord)?;
+            if ASTHelper::is_list(ty) || ASTHelper::unwrap_named_type(ty) != "Boolean" {
+                return Err(LighthouseError::directive(format!(
+                    "@{} on `{coord}` requires a Boolean type",
+                    dir.name
+                )));
+            }
+            Ok(())
+        }
+        "limit" => {
+            if ASTHelper::is_list(ty) || ASTHelper::unwrap_named_type(ty) != "Int" {
+                return Err(LighthouseError::directive(format!(
+                    "@limit on `{coord}` requires an Int type"
+                )));
+            }
+            Ok(())
+        }
+        "scope" => validate_non_empty_optional_string(dir, "name", coord),
+        "builder" => validate_non_empty_required_string(dir, "method", coord),
+        "bind" => validate_bind_directive_args(dir, coord),
         "upload" => validate_non_empty_optional_string(dir, "disk", coord),
         "sanitize" => validate_sanitize_directive(dir, coord),
+        "rules" => {
+            validate_non_empty_optional_string(dir, "attribute", coord)?;
+            let parsed = RulesDirective::from_ast(dir)?;
+            if parsed.apply.is_empty() || parsed.apply.iter().any(|r| r.trim().is_empty()) {
+                return Err(LighthouseError::directive(format!(
+                    "@rules(apply) on `{coord}` must contain at least one non-empty rule"
+                )));
+            }
+            Ok(())
+        }
+        "rulesForArray" => {
+            if !ASTHelper::is_list(ty) {
+                return Err(LighthouseError::directive(format!(
+                    "@rulesForArray on `{coord}` requires a list type"
+                )));
+            }
+            validate_non_empty_optional_string(dir, "attribute", coord)?;
+            let parsed = RulesForArrayDirective::from_ast(dir)?;
+            if parsed.apply.is_empty() || parsed.apply.iter().any(|r| r.trim().is_empty()) {
+                return Err(LighthouseError::directive(format!(
+                    "@rulesForArray(apply) on `{coord}` must contain at least one non-empty rule"
+                )));
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
+}
+
+fn validate_count_directive(
+    dir: &Directive,
+    field_ty: &apollo_compiler::ast::Type,
+    coord: &str,
+) -> Result<()> {
+    validate_non_empty_optional_string(dir, "model", coord)?;
+    validate_non_empty_optional_string(dir, "relation", coord)?;
+    validate_non_empty_string_list(dir, "scopes", coord)?;
+    if ASTHelper::is_list(field_ty) {
+        return Err(LighthouseError::directive(format!(
+            "@count on `{coord}` cannot return a list type"
+        )));
+    }
+    let has_target = ASTHelper::directive_arg_string(dir, "model").is_some()
+        || ASTHelper::directive_arg_string(dir, "relation").is_some();
+    if !has_target {
+        return Err(LighthouseError::directive(format!(
+            "@count on `{coord}` requires a `model` or `relation` argument"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_aggregate_directive(
+    dir: &Directive,
+    field_ty: &apollo_compiler::ast::Type,
+    coord: &str,
+) -> Result<()> {
+    validate_non_empty_optional_string(dir, "model", coord)?;
+    validate_non_empty_optional_string(dir, "relation", coord)?;
+    validate_non_empty_required_string(dir, "column", coord)?;
+    validate_non_empty_string_list(dir, "scopes", coord)?;
+    if ASTHelper::is_list(field_ty) {
+        return Err(LighthouseError::directive(format!(
+            "@aggregate on `{coord}` cannot return a list type"
+        )));
+    }
+    let has_target = ASTHelper::directive_arg_string(dir, "model").is_some()
+        || ASTHelper::directive_arg_string(dir, "relation").is_some();
+    if !has_target {
+        return Err(LighthouseError::directive(format!(
+            "@aggregate on `{coord}` requires a `model` or `relation` argument"
+        )));
+    }
+    let fn_val = dir.specified_argument_by_name("function").and_then(|v| match v.as_ref() {
+        apollo_compiler::ast::Value::Enum(name) => Some(name.as_str().to_owned()),
+        apollo_compiler::ast::Value::String(s) => Some(s.to_string()),
+        _ => None,
+    });
+    match fn_val.as_deref().map(str::to_ascii_uppercase).as_deref() {
+        Some("COUNT" | "SUM" | "AVG" | "MIN" | "MAX") => Ok(()),
+        Some(other) => Err(LighthouseError::directive(format!(
+            "@aggregate(function) on `{coord}` has unsupported function `{other}`"
+        ))),
+        None => Err(LighthouseError::directive(format!(
+            "@aggregate on `{coord}` requires a `function` argument"
+        ))),
+    }
+}
+
+fn validate_bind_directive_args(dir: &Directive, coord: &str) -> Result<()> {
+    validate_non_empty_optional_string(dir, "model", coord)?;
+    validate_non_empty_optional_string(dir, "find", coord)?;
+    if let Some(col_name) = ASTHelper::directive_arg_string(dir, "column") {
+        let mut chars = col_name.chars();
+        let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid {
+            return Err(LighthouseError::directive(format!(
+                "@bind argument `column` on `{coord}` has invalid SQL identifier `{col_name}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_where_directive_args(dir: &Directive, coord: &str) -> Result<()> {
+    if let Some(op) = ASTHelper::directive_arg_string(dir, "operator") {
+        let normalized = op.trim().to_ascii_lowercase();
+        if !matches!(
+            normalized.as_str(),
+            "=" | "==" | "!=" | "<>" | ">" | ">=" | "<" | "<=" | "like" | "ilike" | "not like" | "not_like" | "in" | "not in" | "not_in"
+        ) {
+            return Err(LighthouseError::directive(format!(
+                "Unsupported @where operator `{op}` on `{coord}`"
+            )));
+        }
+    }
+    if let Some(clause) = ASTHelper::directive_arg_string(dir, "clause") {
+        let normalized = clause.trim().to_ascii_lowercase();
+        if !matches!(
+            normalized.as_str(),
+            "where"
+                | "orwhere"
+                | "wherenull"
+                | "wherenotnull"
+                | "wherejsoncontains"
+                | "wherein"
+                | "wherenotin"
+                | "wherebetween"
+                | "wherenotbetween"
+        ) {
+            return Err(LighthouseError::directive(format!(
+                "Unsupported @where clause `{clause}` on `{coord}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_non_empty_string_list(dir: &Directive, arg_name: &str, coord: &str) -> Result<()> {
+    let Some(val) = dir.specified_argument_by_name(arg_name) else {
+        return Ok(());
+    };
+    let Some(items) = val.as_list() else {
+        return Err(LighthouseError::directive(format!(
+            "@{} argument `{arg_name}` on `{coord}` must be a list of strings",
+            dir.name
+        )));
+    };
+    for item in items {
+        if item.as_str().is_none_or(|s| s.trim().is_empty()) {
+            return Err(LighthouseError::directive(format!(
+                "@{} argument `{arg_name}` entries on `{coord}` cannot be empty",
+                dir.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_complexity_directive(dir: &Directive, coord: &str) -> Result<()> {
+    validate_non_empty_optional_string(dir, "resolver", coord)?;
+    ComplexityDirective::from_ast(dir)?;
+    Ok(())
+}
+
+fn validate_throttle_directive(dir: &Directive, coord: &str) -> Result<()> {
+    validate_non_empty_optional_string(dir, "name", coord)?;
+    ThrottleDirective::from_ast(dir)?;
+    Ok(())
+}
+
+fn validate_validator_directive(dir: &Directive, coord: &str) -> Result<()> {
+    validate_non_empty_optional_string(dir, "class", coord)?;
+    ValidatorDirective::from_ast(dir)?;
+    Ok(())
 }
 
 fn validate_sanitize_directive(dir: &Directive, coord: &str) -> Result<()> {

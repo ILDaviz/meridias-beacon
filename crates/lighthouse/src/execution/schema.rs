@@ -14,14 +14,19 @@ use apollo_compiler::schema::ExtendedType;
 use apollo_compiler::validation::{DiagnosticList, Valid};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
-use crate::config::{LighthouseConfig, NamespacesConfig};
-use crate::directives::contracts::{FieldMiddleware, TypeResolver};
+use crate::config::{LighthouseConfig, NamespacesConfig, SecurityConfig};
+use crate::directives::contracts::{ComplexityResolverDirective, FieldMiddleware, TypeResolver};
 use crate::directives::mock::MockResolverService;
 use crate::directives::types::{ClientDirective, DetectDeprecatedUsage, ScalarDirective};
 use crate::error::{LighthouseError, Result};
 use crate::events::LifecycleEventBus;
 use crate::provider::{EventDispatcherFn, LighthouseRegistry};
 use crate::scalars::{EnumRegistry, GraphQLEnum, GraphQLScalar, LaravelEnumType, ScalarRegistry};
+use crate::validation::{
+    AsyncValidationRule, CacheableValidationRulesProvider, QueryValidationContext,
+    QueryValidationRule, RateLimiterConfig, RateLimiterRegistry, ThrottleContext, ValidationEngine,
+    ValidationRulesProvider, Validator, ValidatorRegistry,
+};
 
 use super::ResolvedValue;
 use super::arguments::ArgumentSet;
@@ -30,7 +35,7 @@ use super::error_handler::ErrorHandler;
 use super::introspection::IntrospectionFilter;
 
 #[cfg(feature = "database")]
-use crate::orm::ModelRegistry;
+use crate::orm::{ModelBinding, ModelRegistry};
 
 /// Boxed future returned by an execution-level field resolver.
 pub type BoxFieldFuture<'a> = Pin<Box<dyn Future<Output = Result<ResolvedValue>> + Send + 'a>>;
@@ -59,6 +64,9 @@ pub struct ResolveInfo {
     pub args: ArgumentMap,
     /// Client-side directives attached to this executable field selection.
     pub client_directives: Vec<ClientDirective>,
+    /// Models resolved via `@bind` on arguments of this field (when `database` is enabled).
+    #[cfg(feature = "database")]
+    pub bound_models: BTreeMap<String, ModelBinding>,
     /// Shared execution context (`HttpGraphQLContext` or `UserGraphQLContext`).
     pub context: Arc<dyn GraphQLContext>,
 }
@@ -81,8 +89,28 @@ impl ResolveInfo {
             argument_set: ArgumentSet::new(),
             args,
             client_directives: Vec::new(),
+            #[cfg(feature = "database")]
+            bound_models: BTreeMap::new(),
             context: Arc::new(UserGraphQLContext::new()),
         }
+    }
+
+    /// Returns a single resolved `@bind` model instance for argument `name`, if present.
+    #[cfg(feature = "database")]
+    #[must_use]
+    pub fn bound_model(&self, name: &str) -> Option<&Arc<dyn super::GraphQLObject>> {
+        self.bound_models
+            .get(name)
+            .and_then(ModelBinding::as_single)
+    }
+
+    /// Returns the list of resolved `@bind` model instances for list argument `name`.
+    #[cfg(feature = "database")]
+    #[must_use]
+    pub fn bound_many(&self, name: &str) -> &[Arc<dyn super::GraphQLObject>] {
+        self.bound_models
+            .get(name)
+            .map_or(&[], ModelBinding::as_many)
     }
 }
 
@@ -106,6 +134,13 @@ pub struct ExecutableSchema {
     mocks: MockResolverService,
     events: LifecycleEventBus,
     deprecated_usage: DetectDeprecatedUsage,
+    security: SecurityConfig,
+    complexity_resolvers: BTreeMap<String, Arc<dyn ComplexityResolverDirective>>,
+    rate_limiters: RateLimiterRegistry,
+    validators: ValidatorRegistry,
+    async_validation_rules: BTreeMap<String, Arc<dyn AsyncValidationRule>>,
+    validation_engine: ValidationEngine,
+    validation_rules: Vec<Arc<dyn QueryValidationRule>>,
     field_middlewares: Vec<Arc<dyn FieldMiddleware>>,
     directive_middlewares: BTreeMap<String, Vec<Arc<dyn FieldMiddleware>>>,
     error_handlers: Vec<Arc<dyn ErrorHandler>>,
@@ -132,6 +167,18 @@ impl fmt::Debug for ExecutableSchema {
             .field("app_env", &self.app_env)
             .field("mocks", &self.mocks)
             .field("deprecated_usage", &self.deprecated_usage)
+            .field("security", &self.security)
+            .field(
+                "complexity_resolvers",
+                &self.complexity_resolvers.keys().collect::<Vec<_>>(),
+            )
+            .field("rate_limiters", &self.rate_limiters)
+            .field("validators", &self.validators)
+            .field(
+                "async_validation_rules",
+                &self.async_validation_rules.keys().collect::<Vec<_>>(),
+            )
+            .field("validation_rules_count", &self.validation_rules.len())
             .field("field_middlewares_count", &self.field_middlewares.len())
             .field("error_handlers_count", &self.error_handlers.len());
         #[cfg(feature = "database")]
@@ -163,6 +210,9 @@ impl ExecutableSchema {
         register_sdl_enums(&schema, &mut enums);
 
         let introspection_filter = IntrospectionFilter::new().with_app_env(registry.app_env.clone());
+        let validators = ValidatorRegistry::from_registry(registry);
+        let async_validation_rules = registry.async_validation_rules.clone();
+        let validation_engine = build_validation_engine(&validators, &async_validation_rules);
 
         Self {
             schema,
@@ -178,6 +228,13 @@ impl ExecutableSchema {
             mocks: registry.mocks.clone(),
             events: registry.events.clone(),
             deprecated_usage: DetectDeprecatedUsage::new(),
+            security: registry.security.clone(),
+            complexity_resolvers: registry.complexity_resolvers.clone(),
+            rate_limiters: registry.rate_limiters.clone(),
+            validators,
+            async_validation_rules,
+            validation_engine,
+            validation_rules: registry.validation_rules.clone(),
             field_middlewares: registry.field_middlewares.clone(),
             directive_middlewares,
             error_handlers: registry.error_handlers.clone(),
@@ -195,11 +252,14 @@ impl ExecutableSchema {
     }
 
     /// Parses and validates an SDL string without a [`LighthouseRegistry`]
-    /// (useful for unit tests; auto-discovers ORM models, scalars, and enums via `inventory`).
+    /// (useful for unit tests; auto-discovers ORM models, scalars, enums, and validators via `inventory`).
     pub fn parse(sdl: &str) -> Result<Self> {
         let schema = parse_and_validate_sdl(sdl)?;
         let mut enums = EnumRegistry::from_inventory();
         register_sdl_enums(&schema, &mut enums);
+        let validators = ValidatorRegistry::from_inventory();
+        let async_validation_rules = BTreeMap::new();
+        let validation_engine = build_validation_engine(&validators, &async_validation_rules);
 
         Ok(Self {
             schema,
@@ -215,6 +275,13 @@ impl ExecutableSchema {
             mocks: MockResolverService::new(),
             events: LifecycleEventBus::new(),
             deprecated_usage: DetectDeprecatedUsage::new(),
+            security: SecurityConfig::default(),
+            complexity_resolvers: BTreeMap::new(),
+            rate_limiters: RateLimiterRegistry::new(),
+            validators,
+            async_validation_rules,
+            validation_engine,
+            validation_rules: Vec::new(),
             field_middlewares: Vec::new(),
             directive_middlewares: BTreeMap::new(),
             error_handlers: Vec::new(),
@@ -375,6 +442,114 @@ impl ExecutableSchema {
         &self.deprecated_usage
     }
 
+    /// Returns the active [`SecurityConfig`].
+    #[must_use]
+    pub const fn security(&self) -> &SecurityConfig {
+        &self.security
+    }
+
+    /// Replaces the active [`SecurityConfig`].
+    pub fn set_security(&mut self, security: SecurityConfig) {
+        self.security = security;
+    }
+
+    /// Builds a [`ValidationRulesProvider`] configured from [`Self::security`] and registered custom rules.
+    #[must_use]
+    pub fn validation_rules_provider(&self) -> ValidationRulesProvider {
+        let mut provider = ValidationRulesProvider::from_security(self.security.clone());
+        for rule in &self.validation_rules {
+            provider = provider.with_rule(SharedQueryRule(Arc::clone(rule)));
+        }
+        provider
+    }
+
+    /// Builds a [`CacheableValidationRulesProvider`] configured from [`Self::security`] and cacheable custom rules.
+    #[must_use]
+    pub fn cacheable_validation_rules_provider(&self) -> CacheableValidationRulesProvider {
+        let mut provider = CacheableValidationRulesProvider::from_security(self.security.clone());
+        for rule in &self.validation_rules {
+            provider = provider.with_rule(SharedQueryRule(Arc::clone(rule)));
+        }
+        provider
+    }
+
+    /// Appends a custom [`QueryValidationRule`].
+    pub fn register_validation_rule(&mut self, rule: Arc<dyn QueryValidationRule>) {
+        self.validation_rules.push(rule);
+    }
+
+    /// Registers a custom [`ComplexityResolverDirective`] under `name` (`@complexity(resolver: "...")`).
+    pub fn register_complexity_resolver(
+        &mut self,
+        name: impl Into<String>,
+        resolver: Arc<dyn ComplexityResolverDirective>,
+    ) {
+        self.complexity_resolvers.insert(name.into(), resolver);
+    }
+
+    /// Returns registered [`ComplexityResolverDirective`]s.
+    #[must_use]
+    pub fn complexity_resolvers(&self) -> &BTreeMap<String, Arc<dyn ComplexityResolverDirective>> {
+        &self.complexity_resolvers
+    }
+
+    /// Registers a dynamic named rate limiter for `@throttle(name: "...")`.
+    pub fn register_rate_limiter<F>(&mut self, name: impl Into<String>, limiter: F)
+    where
+        F: Fn(&ThrottleContext<'_>) -> Option<RateLimiterConfig> + Send + Sync + 'static,
+    {
+        self.rate_limiters.register(name, limiter);
+    }
+
+    /// Registers a fixed-window named rate limiter (`max_attempts` per `decay_seconds`).
+    pub fn register_fixed_rate_limiter(
+        &mut self,
+        name: impl Into<String>,
+        max_attempts: u32,
+        decay_seconds: u64,
+    ) {
+        self.rate_limiters
+            .register_fixed(name, max_attempts, decay_seconds);
+    }
+
+    /// Returns the [`RateLimiterRegistry`].
+    #[must_use]
+    pub fn rate_limiters(&self) -> &RateLimiterRegistry {
+        &self.rate_limiters
+    }
+
+    /// Returns a mutable reference to the [`RateLimiterRegistry`].
+    pub fn rate_limiters_mut(&mut self) -> &mut RateLimiterRegistry {
+        &mut self.rate_limiters
+    }
+
+    /// Registers (or overrides) a [`Validator`] under `name` (`@validator(class: "...")`).
+    pub fn register_validator(&mut self, name: impl Into<String>, validator: Arc<dyn Validator>) {
+        self.validators.register(name, validator);
+        self.validation_engine =
+            build_validation_engine(&self.validators, &self.async_validation_rules);
+    }
+
+    /// Returns the [`ValidatorRegistry`].
+    #[must_use]
+    pub fn validators(&self) -> &ValidatorRegistry {
+        &self.validators
+    }
+
+    /// Registers a custom named [`AsyncValidationRule`] for `@rules(apply: ["..."])`.
+    pub fn register_async_validation_rule(&mut self, rule: Arc<dyn AsyncValidationRule>) {
+        self.async_validation_rules
+            .insert(rule.name().to_owned(), rule);
+        self.validation_engine =
+            build_validation_engine(&self.validators, &self.async_validation_rules);
+    }
+
+    /// Returns the configured [`ValidationEngine`].
+    #[must_use]
+    pub const fn validation_engine(&self) -> &ValidationEngine {
+        &self.validation_engine
+    }
+
     /// Appends a global [`FieldMiddleware`] to the execution pipeline.
     pub fn register_field_middleware(&mut self, middleware: Arc<dyn FieldMiddleware>) {
         self.field_middlewares.push(middleware);
@@ -505,6 +680,34 @@ impl ExecutableSchema {
     }
 }
 
+#[derive(Debug, Clone)]
+struct SharedQueryRule(Arc<dyn QueryValidationRule>);
+
+impl QueryValidationRule for SharedQueryRule {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn is_cacheable(&self) -> bool {
+        self.0.is_cacheable()
+    }
+
+    fn validate(&self, ctx: &QueryValidationContext<'_>) -> Result<()> {
+        self.0.validate(ctx)
+    }
+}
+
+fn build_validation_engine(
+    validators: &ValidatorRegistry,
+    async_rules: &BTreeMap<String, Arc<dyn AsyncValidationRule>>,
+) -> ValidationEngine {
+    let mut engine = ValidationEngine::with_validators(validators.clone());
+    for rule in async_rules.values() {
+        engine.register_async_rule(Arc::clone(rule));
+    }
+    engine
+}
+
 fn register_sdl_enums(schema: &Schema, enums: &mut EnumRegistry) {
     for (name, ty) in &schema.types {
         if let ExtendedType::Enum(enum_def) = ty
@@ -519,17 +722,10 @@ fn register_sdl_enums(schema: &Schema, enums: &mut EnumRegistry) {
     }
 }
 
-/// Parses and validates SDL combined with `crate::DEFAULT_SCHEMA`.
+/// Parses and validates SDL combined with `crate::DEFAULT_SCHEMA` (user-declared
+/// types and directives take precedence over defaults).
 pub fn parse_and_validate_sdl(user_sdl: &str) -> Result<Valid<Schema>> {
-    let schema = Schema::builder()
-        .parse(crate::DEFAULT_SCHEMA, "default-schema.graphql")
-        .parse(user_sdl, "schema.graphql")
-        .build()
-        .map_err(|with_errs| diagnostics_to_schema_error(&with_errs.errors))?;
-
-    schema
-        .validate()
-        .map_err(|with_errs| diagnostics_to_schema_error(&with_errs.errors))
+    crate::ast::DocumentAST::from_sdl(user_sdl)?.validate()
 }
 
 fn diagnostics_to_schema_error(errors: &DiagnosticList) -> LighthouseError {
@@ -551,6 +747,25 @@ pub fn directive_string_arg(directive: &Directive, arg_name: &str) -> Option<Str
         .specified_argument_by_name(arg_name)
         .and_then(|val| val.as_str())
         .map(str::to_owned)
+}
+
+/// Helper to read a boolean argument from an AST directive (e.g. `@find(fail: true)`).
+#[must_use]
+pub fn directive_bool_arg(directive: &Directive, arg_name: &str) -> Option<bool> {
+    directive
+        .specified_argument_by_name(arg_name)
+        .and_then(|val| val.to_bool())
+}
+
+/// Helper to read an enum or string argument from an AST directive (e.g. `@aggregate(function: COUNT)`).
+#[must_use]
+pub fn directive_enum_or_string_arg(directive: &Directive, arg_name: &str) -> Option<String> {
+    let val = directive.specified_argument_by_name(arg_name)?;
+    match val.as_ref() {
+        apollo_compiler::ast::Value::Enum(name) => Some(name.as_str().to_owned()),
+        apollo_compiler::ast::Value::String(s) => Some(s.to_string()),
+        _ => None,
+    }
 }
 
 /// Helper to read a list of string arguments from an AST directive (e.g. `@all(scopes: ["..."])`).

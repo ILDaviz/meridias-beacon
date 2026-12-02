@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use crate::ast::ASTCache;
-use crate::config::LighthouseConfig;
+use crate::config::{LighthouseConfig, SecurityConfig};
 use crate::error::{ClientSafe, LighthouseError, Result};
 use crate::events::{
     EndOperationOrOperations, EndRequest, LifecycleEventBus, StartOperationOrOperations,
@@ -30,6 +30,9 @@ use crate::schema::{
     FileSchemaSourceProvider, InMemorySchemaSourceProvider, SchemaBuilder, SchemaSourceProvider,
 };
 use crate::testing::RethrowingErrorHandler;
+use crate::validation::{
+    CacheableValidationRulesProvider, ValidationErrorHandler, ValidationRulesProvider,
+};
 
 use super::middleware::AttemptedAuth;
 
@@ -154,6 +157,21 @@ impl GraphQLService {
                 builder
                     .build_sync()
                     .map(|mut compiled| {
+                        let effective_security = SecurityConfig {
+                            max_query_complexity: if registry.security.max_query_complexity > 0 {
+                                registry.security.max_query_complexity
+                            } else {
+                                config.security.max_query_complexity
+                            },
+                            max_query_depth: if registry.security.max_query_depth > 0 {
+                                registry.security.max_query_depth
+                            } else {
+                                config.security.max_query_depth
+                            },
+                            disable_introspection: registry.security.disable_introspection
+                                || config.security.disable_introspection,
+                        };
+                        compiled.set_security(effective_security);
                         if !configured_handlers.is_empty() {
                             compiled.set_error_handlers(configured_handlers);
                         }
@@ -205,6 +223,20 @@ impl GraphQLService {
     #[must_use]
     pub fn schema(&self) -> Option<&ExecutableSchema> {
         self.schema.as_ref().ok().and_then(|opt| opt.as_deref())
+    }
+
+    /// Returns the active [`ValidationRulesProvider`] when a schema is loaded.
+    #[must_use]
+    pub fn validation_rules_provider(&self) -> Option<ValidationRulesProvider> {
+        self.schema()
+            .map(ExecutableSchema::validation_rules_provider)
+    }
+
+    /// Returns the active [`CacheableValidationRulesProvider`] when a schema is loaded.
+    #[must_use]
+    pub fn cacheable_validation_rules_provider(&self) -> Option<CacheableValidationRulesProvider> {
+        self.schema()
+            .map(ExecutableSchema::cacheable_validation_rules_provider)
     }
 
     /// Returns the shared [`LifecycleEventBus`].
@@ -331,6 +363,9 @@ fn resolve_configured_error_handlers(names: &[String]) -> Vec<Arc<dyn ErrorHandl
     for name in names {
         match name.trim() {
             "RethrowingErrorHandler" => handlers.push(Arc::new(RethrowingErrorHandler::new())),
+            "ValidationErrorHandler" => {
+                handlers.push(Arc::new(ValidationErrorHandler::new()));
+            }
             "AlwaysReportingErrorHandler" => {
                 handlers.push(Arc::new(AlwaysReportingErrorHandler::new()));
             }
