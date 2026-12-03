@@ -79,6 +79,10 @@ fn validate_lighthouse_directives(
                     check_directive_known(schema, locator, &dir.node, type_name.as_str())?;
                     if dir.name == "model" {
                         validate_non_empty_optional_string(&dir.node, "class", type_name.as_str())?;
+                    } else if dir.name == "guard" {
+                        validate_non_empty_present_string_list(&dir.node, "with", type_name.as_str())?;
+                    } else if dir.name == "cacheControl" {
+                        validate_cache_control_directive(&dir.node, type_name.as_str())?;
                     }
                 }
 
@@ -110,6 +114,8 @@ fn validate_lighthouse_directives(
                             "resolveType",
                             type_name.as_str(),
                         )?;
+                    } else if dir.name == "cacheControl" {
+                        validate_cache_control_directive(&dir.node, type_name.as_str())?;
                     }
                 }
                 for (field_name, field) in &iface.fields {
@@ -165,6 +171,8 @@ fn validate_lighthouse_directives(
                             "resolveType",
                             type_name.as_str(),
                         )?;
+                    } else if dir.name == "cacheControl" {
+                        validate_cache_control_directive(&dir.node, type_name.as_str())?;
                     }
                 }
             }
@@ -278,6 +286,52 @@ fn validate_field_directive(
             validate_object_return_type(schema, field_ty, &format!("@{}", dir.name), coord)
         }
         "softDeletes" => Ok(()),
+        "guard" => validate_non_empty_present_string_list(dir, "with", coord),
+        "auth" => validate_non_empty_optional_string(dir, "guard", coord),
+        "whereAuth" => {
+            validate_non_empty_optional_string(dir, "relation", coord)?;
+            validate_non_empty_optional_string(dir, "column", coord)?;
+            validate_non_empty_optional_string(dir, "guard", coord)
+        }
+        "can" => {
+            validate_non_empty_required_string(dir, "ability", coord)?;
+            validate_non_empty_optional_string(dir, "model", coord)?;
+            validate_non_empty_optional_string(dir, "find", coord)
+        }
+        "canFind" => {
+            validate_non_empty_required_string(dir, "ability", coord)?;
+            validate_non_empty_optional_string(dir, "find", coord)?;
+            validate_non_empty_optional_string(dir, "model", coord)
+        }
+        "canModel" | "canQuery" | "canResolved" | "canRoot" => {
+            validate_non_empty_required_string(dir, "ability", coord)?;
+            validate_non_empty_optional_string(dir, "model", coord)
+        }
+        "cache" => {
+            validate_non_negative_optional_int(dir, "maxAge", coord)?;
+            validate_non_empty_string_list(dir, "tags", coord)
+        }
+        "cacheKey" => {
+            if ASTHelper::is_list(field_ty) {
+                return Err(LighthouseError::directive(format!(
+                    "@cacheKey on `{coord}` cannot be placed on a list field"
+                )));
+            }
+            let named = ASTHelper::unwrap_named_type(field_ty);
+            match schema.types.get(named) {
+                Some(ExtendedType::Scalar(_)) => Ok(()),
+                _ => Err(LighthouseError::directive(format!(
+                    "@cacheKey on `{coord}` must return a scalar type (e.g. `ID!`, `String!`, `Int!`), found `{named}`"
+                ))),
+            }
+        }
+        "clearCache" => {
+            validate_non_empty_required_string(dir, "type", coord)?;
+            validate_non_empty_optional_string(dir, "field", coord)?;
+            validate_non_empty_string_list(dir, "tags", coord)?;
+            crate::cache::ClearCacheDirective::from_ast(dir).map(|_| ())
+        }
+        "cacheControl" => validate_cache_control_directive(dir, coord),
         _ => Ok(()),
     }
 }
@@ -495,6 +549,24 @@ fn validate_where_directive_args(dir: &Directive, coord: &str) -> Result<()> {
                 "Unsupported @where clause `{clause}` on `{coord}`"
             )));
         }
+    }
+    Ok(())
+}
+
+fn validate_non_empty_present_string_list(
+    dir: &Directive,
+    arg_name: &str,
+    coord: &str,
+) -> Result<()> {
+    validate_non_empty_string_list(dir, arg_name, coord)?;
+    if let Some(val) = dir.specified_argument_by_name(arg_name)
+        && let Some(items) = val.as_list()
+        && items.is_empty()
+    {
+        return Err(LighthouseError::directive(format!(
+            "@{} argument `{arg_name}` on `{coord}` cannot be empty",
+            dir.name
+        )));
     }
     Ok(())
 }
@@ -872,6 +944,42 @@ fn validate_order_by_directive(schema: &Schema, dir: &Directive, coord: &str) ->
         )?;
     }
     Ok(())
+}
+
+fn validate_cache_control_directive(dir: &Directive, coord: &str) -> Result<()> {
+    validate_non_negative_optional_int(dir, "maxAge", coord)
+}
+
+fn validate_non_negative_optional_int(
+    dir: &Directive,
+    arg_name: &str,
+    coord: &str,
+) -> Result<()> {
+    let Some(val) = dir.specified_argument_by_name(arg_name) else {
+        return Ok(());
+    };
+    match val.as_ref() {
+        apollo_compiler::ast::Value::Int(i) => {
+            let parsed = i.as_str().parse::<i64>().map_err(|err| {
+                LighthouseError::directive(format!(
+                    "Invalid `{arg_name}` integer on `@{}` ({coord}): {err}",
+                    dir.name
+                ))
+            })?;
+            if parsed < 0 {
+                return Err(LighthouseError::directive(format!(
+                    "@{} `{arg_name}` on `{coord}` must be >= 0",
+                    dir.name
+                )));
+            }
+            Ok(())
+        }
+        apollo_compiler::ast::Value::Null => Ok(()),
+        other => Err(LighthouseError::directive(format!(
+            "@{} `{arg_name}` on `{coord}` expects an Int, got {other:?}",
+            dir.name
+        ))),
+    }
 }
 
 fn validate_object_return_type(

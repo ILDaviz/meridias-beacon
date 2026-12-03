@@ -20,6 +20,9 @@ pub struct GraphQLResponse {
     /// Optional GraphQL response `extensions` map (e.g. tracing, cacheControl).
     #[serde(skip_serializing_if = "JsonMap::is_empty")]
     pub extensions: JsonMap<String, JsonValue>,
+    /// Computed HTTP `Cache-Control` header value from `@cacheControl`, `@guard`, `@auth`, or `@cache`.
+    #[serde(skip)]
+    pub cache_control_header: Option<String>,
 }
 
 /// Alias matching Lighthouse's `SingleResponse` naming.
@@ -33,6 +36,7 @@ impl GraphQLResponse {
             data: Some(data),
             errors: Vec::new(),
             extensions: JsonMap::new(),
+            cache_control_header: None,
         }
     }
 
@@ -43,7 +47,26 @@ impl GraphQLResponse {
             data: None,
             errors,
             extensions: JsonMap::new(),
+            cache_control_header: None,
         }
+    }
+
+    /// Attaches an HTTP `Cache-Control` header value to this response.
+    #[must_use]
+    pub fn with_cache_control(mut self, header: impl Into<String>) -> Self {
+        self.cache_control_header = Some(header.into());
+        self
+    }
+
+    /// Sets or clears the HTTP `Cache-Control` header value on this response.
+    pub fn set_cache_control(&mut self, header: Option<String>) {
+        self.cache_control_header = header;
+    }
+
+    /// Returns the computed HTTP `Cache-Control` header value, if any.
+    #[must_use]
+    pub fn cache_control_header(&self) -> Option<&str> {
+        self.cache_control_header.as_deref()
     }
 
     /// Inserts an extension entry into `extensions`.

@@ -18,6 +18,7 @@ use apollo_compiler::validation::Valid;
 use apollo_compiler::{ExecutableDocument, Schema};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
+use crate::cache_control::CacheControl;
 use crate::directives::arguments::{ArgPipelineContext, apply_arg_directives};
 use crate::directives::contracts::{FieldMiddleware, FieldValue, NextField};
 use crate::directives::mock::MockDirective;
@@ -35,6 +36,11 @@ use crate::scalars::UploadedFile;
 use crate::validation::{QueryValidationContext, ThrottleContext, ThrottleDirective};
 
 use super::arguments::{Argument, ArgumentSet, ArgumentSetFactory, ArgumentType, ast_value_to_json};
+use super::auth_cache::{
+    apply_cache_control_for_cached_selection, apply_field_cache_control, apply_type_cache_control,
+    enforce_can_resolved, enforce_pre_resolution_auth, invalidate_clear_cache,
+    prepare_field_cache, resolve_auth_directive, store_cached_field,
+};
 use super::context::{GraphQLContext, UserGraphQLContext};
 use super::error_handler::{ErrorPool, GraphQLErrorItem, GraphQLLocation};
 use super::introspection::{
@@ -42,7 +48,8 @@ use super::introspection::{
 };
 use super::response::{BatchResponse, ExtensionsResponse, GraphQLResponse, SingleResponse};
 use super::schema::{
-    ArgumentMap, ExecutableSchema, FieldResolverFn, ResolveInfo, directive_string_arg,
+    ArgumentMap, ExecutableSchema, FieldResolverFn, QueryAuthContext, ResolveInfo,
+    directive_string_arg,
 };
 use super::value::{Resolved, ResolvedValue};
 
@@ -144,10 +151,10 @@ async fn execute_inner(
     context: Arc<dyn GraphQLContext>,
     debug: bool,
 ) -> SingleResponse {
-    let doc = match ExecutableDocument::parse_and_validate(
+    let doc = match schema.query_cache().get_or_parse_document(
         schema.schema(),
+        schema.schema_fingerprint(),
         &request.query,
-        "query.graphql",
     ) {
         Ok(valid) => valid,
         Err(with_errs) => {
@@ -292,6 +299,10 @@ async fn execute_inner(
         .effective_batchload_relations()
         .then(BatchLoaderRegistry::new);
 
+    let cache_control = CacheControl::new();
+    let active_cache_control =
+        matches!(operation.operation_type, OperationType::Query).then_some(&cache_control);
+
     let data = execute_selection_set(
         schema,
         &doc,
@@ -302,6 +313,8 @@ async fn execute_inner(
         &context,
         Vec::new(),
         &error_pool,
+        active_cache_control,
+        None,
         #[cfg(feature = "database")]
         batch_registry.as_ref(),
         debug,
@@ -310,6 +323,10 @@ async fn execute_inner(
 
     let errors = error_pool.take_all();
     let has_errors = !errors.is_empty();
+    if has_errors && cache_control.max_age().is_some() {
+        cache_control.add_max_age(0);
+    }
+    let cache_control_header = active_cache_control.and_then(CacheControl::to_header_value);
 
     let extensions_resp = ExtensionsResponse::new();
     let _ = dispatch(BuildExtensionsResponse {
@@ -321,6 +338,7 @@ async fn execute_inner(
         data: Some(data),
         errors,
         extensions: JsonMap::new(),
+        cache_control_header,
     };
     extensions_resp.apply_to(&mut response);
 
@@ -341,6 +359,8 @@ fn execute_selection_set<'a>(
     context: &'a Arc<dyn GraphQLContext>,
     path: Vec<JsonValue>,
     error_pool: &'a ErrorPool,
+    cache_control: Option<&'a CacheControl>,
+    parent_max_age: Option<u64>,
     #[cfg(feature = "database")] batch_registry: Option<&'a BatchLoaderRegistry>,
     debug: bool,
 ) -> BoxExecFuture<'a, JsonValue> {
@@ -352,6 +372,14 @@ fn execute_selection_set<'a>(
                 return JsonValue::Null;
             }
         };
+
+        let type_max_age = apply_type_cache_control(
+            schema,
+            selection_set.ty.as_str(),
+            &runtime_type,
+            cache_control,
+            parent_max_age,
+        );
 
         let mut fields = Vec::new();
         collect_fields(
@@ -399,12 +427,130 @@ fn execute_selection_set<'a>(
 
             record_field_deprecation(schema, selection_set.ty.as_str(), field);
 
+            let field_max_age = match apply_field_cache_control(
+                schema,
+                &runtime_type,
+                field,
+                cache_control,
+                type_max_age,
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+                    map.insert(response_key, JsonValue::Null);
+                    continue;
+                }
+            };
+
+            let argument_set = match prepare_field_arguments(
+                schema,
+                runtime_type.as_str(),
+                field,
+                variables,
+                context.as_ref(),
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+                    map.insert(response_key, JsonValue::Null);
+                    continue;
+                }
+            };
+            let args = argument_set.to_value_map();
+
+            if let Err(err) = check_throttle_and_validation(
+                schema,
+                runtime_type.as_str(),
+                field,
+                &argument_set,
+                &args,
+                context.as_ref(),
+            )
+            .await
+            {
+                error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+                map.insert(response_key, JsonValue::Null);
+                continue;
+            }
+
+            let pre_auth = match enforce_pre_resolution_auth(
+                schema,
+                runtime_type.as_str(),
+                field,
+                parent,
+                &args,
+                context.as_ref(),
+            )
+            .await
+            {
+                Ok(auth) => auth,
+                Err(err) => {
+                    error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+                    map.insert(response_key, JsonValue::Null);
+                    continue;
+                }
+            };
+
+            let prepared_cache = match prepare_field_cache(
+                schema,
+                &runtime_type,
+                field,
+                parent,
+                &args,
+                pre_auth.auth_user.as_ref(),
+                context.as_ref(),
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+                    map.insert(response_key, JsonValue::Null);
+                    continue;
+                }
+            };
+
+            if let Some(ref cache_entry) = prepared_cache {
+                match schema.query_cache().get::<JsonValue>(&cache_entry.key).await {
+                    Ok(Some(cached_json)) => {
+                        if !field.selection_set.selections.is_empty() {
+                            apply_cache_control_for_cached_selection(
+                                schema,
+                                doc,
+                                &field.selection_set,
+                                &cached_json,
+                                variables,
+                                cache_control,
+                                field_max_age,
+                            );
+                        }
+                        map.insert(response_key, cached_json);
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        error_pool.record(
+                            &err,
+                            field_path,
+                            locations,
+                            schema.error_handlers(),
+                            debug,
+                        );
+                        map.insert(response_key, JsonValue::Null);
+                        continue;
+                    }
+                }
+            }
+
             let resolved = match resolve_field_with_middleware(
                 schema,
                 &selection_set.ty,
                 field,
                 parent,
                 variables,
+                argument_set,
+                args.clone(),
+                pre_auth.query_auth,
                 context,
                 &field_path,
                 #[cfg(feature = "database")]
@@ -419,6 +565,42 @@ fn execute_selection_set<'a>(
                     continue;
                 }
             };
+
+            if let Err(err) = enforce_can_resolved(
+                schema,
+                runtime_type.as_str(),
+                field,
+                &resolved,
+                &args,
+                pre_auth.auth_user.as_ref(),
+                context.as_ref(),
+            )
+            .await
+            {
+                error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+                map.insert(response_key, JsonValue::Null);
+                continue;
+            }
+
+            if let Err(err) = dispatch_field_events(
+                schema,
+                runtime_type.as_str(),
+                field,
+                &resolved,
+                &args,
+            )
+            .await
+            {
+                error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+                map.insert(response_key, JsonValue::Null);
+                continue;
+            }
+
+            if let Err(err) = invalidate_clear_cache(schema, field, &args, &resolved).await {
+                error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+                map.insert(response_key, JsonValue::Null);
+                continue;
+            }
 
             #[cfg(feature = "database")]
             let resolved = match super::batching::apply_eager_load_directives(
@@ -474,6 +656,7 @@ fn execute_selection_set<'a>(
                 continue;
             }
 
+            let err_before = error_pool.len();
             let completed = complete_value(
                 schema,
                 doc,
@@ -481,13 +664,33 @@ fn execute_selection_set<'a>(
                 &resolved,
                 variables,
                 context,
-                field_path,
+                field_path.clone(),
                 error_pool,
+                cache_control,
+                field_max_age,
                 #[cfg(feature = "database")]
                 batch_registry,
                 debug,
             )
             .await;
+
+            if let Some(ref cache_entry) = prepared_cache
+                && error_pool.len() == err_before
+                && let Err(err) = store_cached_field(
+                    schema,
+                    &runtime_type,
+                    field,
+                    cache_entry,
+                    &resolved,
+                    &completed,
+                )
+                .await
+            {
+                error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+                map.insert(response_key, JsonValue::Null);
+                continue;
+            }
+
             map.insert(response_key, completed);
         }
 
@@ -505,6 +708,8 @@ fn complete_value<'a>(
     context: &'a Arc<dyn GraphQLContext>,
     path: Vec<JsonValue>,
     error_pool: &'a ErrorPool,
+    cache_control: Option<&'a CacheControl>,
+    field_max_age: Option<u64>,
     #[cfg(feature = "database")] batch_registry: Option<&'a BatchLoaderRegistry>,
     debug: bool,
 ) -> BoxExecFuture<'a, JsonValue> {
@@ -525,6 +730,8 @@ fn complete_value<'a>(
                         context,
                         item_path,
                         error_pool,
+                        cache_control,
+                        field_max_age,
                         #[cfg(feature = "database")]
                         batch_registry,
                         debug,
@@ -548,6 +755,8 @@ fn complete_value<'a>(
                     context,
                     path,
                     error_pool,
+                    cache_control,
+                    field_max_age,
                     #[cfg(feature = "database")]
                     batch_registry,
                     debug,
@@ -601,30 +810,22 @@ fn serialize_leaf_value(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn resolve_field_with_middleware(
+async fn check_throttle_and_validation(
     schema: &ExecutableSchema,
-    parent_type: &NamedType,
+    parent_type: &str,
     field: &Field,
-    parent: &ResolvedValue,
-    variables: &JsonMap<String, JsonValue>,
-    context: &Arc<dyn GraphQLContext>,
-    path: &[JsonValue],
-    #[cfg(feature = "database")] batch_registry: Option<&BatchLoaderRegistry>,
-) -> Result<ResolvedValue> {
-    let argument_set =
-        prepare_field_arguments(schema, parent_type.as_str(), field, variables, context.as_ref())
-            .await?;
-    let args = argument_set.to_value_map();
-
+    argument_set: &ArgumentSet,
+    args: &ArgumentMap,
+    context: &dyn GraphQLContext,
+) -> Result<()> {
     for dir in &field.definition.directives {
         if dir.name == "throttle" {
             let throttle_dir = ThrottleDirective::from_ast(dir)?;
             let throttle_ctx = ThrottleContext::from_graphql_context(
-                parent_type.as_str(),
+                parent_type,
                 field.name.as_str(),
-                &args,
-                context.as_ref(),
+                args,
+                context,
             )
             .with_prefix(throttle_dir.prefix.as_deref());
             schema
@@ -637,14 +838,29 @@ async fn resolve_field_with_middleware(
     schema
         .validation_engine()
         .validate_field(
-            parent_type.as_str(),
+            parent_type,
             field.name.as_str(),
             &field.definition.directives,
-            &argument_set,
+            argument_set,
             Some(schema.schema()),
         )
-        .await?;
+        .await
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn resolve_field_with_middleware(
+    schema: &ExecutableSchema,
+    parent_type: &NamedType,
+    field: &Field,
+    parent: &ResolvedValue,
+    variables: &JsonMap<String, JsonValue>,
+    argument_set: ArgumentSet,
+    args: ArgumentMap,
+    query_auth: QueryAuthContext,
+    context: &Arc<dyn GraphQLContext>,
+    path: &[JsonValue],
+    #[cfg(feature = "database")] batch_registry: Option<&BatchLoaderRegistry>,
+) -> Result<ResolvedValue> {
     #[cfg(feature = "database")]
     let bound_models = if !field.definition.directives.has("mock") {
         resolve_bindings(&field.definition.directives, &argument_set, schema.models()).await?
@@ -678,16 +894,17 @@ async fn resolve_field_with_middleware(
         );
     }
 
-    let resolved = if middlewares.is_empty() {
+    if middlewares.is_empty() {
         resolve_terminal_field(
             schema,
             parent_type,
             field,
             parent,
             argument_set,
-            args.clone(),
+            args,
             variables,
             client_directives,
+            query_auth,
             #[cfg(feature = "database")]
             bound_models,
             #[cfg(feature = "database")]
@@ -697,13 +914,13 @@ async fn resolve_field_with_middleware(
         )
         .await
         .resolve()
-        .await?
+        .await
     } else {
         let mut field_value = FieldValue::new(
             parent.clone(),
             parent_type.as_str(),
             field.name.as_str(),
-            args.clone(),
+            args,
         )
         .with_context(Arc::new(Arc::clone(context)));
 
@@ -737,16 +954,15 @@ async fn resolve_field_with_middleware(
             parent_type,
             field,
             info_template,
+            query_auth,
             #[cfg(feature = "database")]
             batch_registry,
         )
-        .await?
-    };
-
-    dispatch_field_events(schema, parent_type.as_str(), field, &resolved, &args).await?;
-    Ok(resolved)
+        .await
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_middleware_chain<'a>(
     middlewares: &'a [Arc<dyn FieldMiddleware>],
     field_value: FieldValue,
@@ -754,6 +970,7 @@ fn run_middleware_chain<'a>(
     parent_type: &'a NamedType,
     field: &'a Field,
     mut info_template: ResolveInfo,
+    query_auth: QueryAuthContext,
     #[cfg(feature = "database")] batch_registry: Option<&'a BatchLoaderRegistry>,
 ) -> BoxExecFuture<'a, Result<ResolvedValue>> {
     Box::pin(async move {
@@ -766,6 +983,7 @@ fn run_middleware_chain<'a>(
                     parent_type,
                     field,
                     info_template,
+                    query_auth,
                     #[cfg(feature = "database")]
                     batch_registry,
                 )
@@ -782,6 +1000,7 @@ fn run_middleware_chain<'a>(
                 field_value.args,
                 &info_template.variable_values,
                 info_template.client_directives.clone(),
+                query_auth,
                 #[cfg(feature = "database")]
                 info_template.bound_models,
                 #[cfg(feature = "database")]
@@ -806,6 +1025,7 @@ async fn resolve_terminal_field(
     args: ArgumentMap,
     variables: &JsonMap<String, JsonValue>,
     client_directives: Vec<crate::directives::types::ClientDirective>,
+    query_auth: QueryAuthContext,
     #[cfg(feature = "database")] bound_models: BTreeMap<String, ModelBinding>,
     #[cfg(feature = "database")] batch_registry: Option<&BatchLoaderRegistry>,
     context: &Arc<dyn GraphQLContext>,
@@ -853,6 +1073,11 @@ async fn resolve_terminal_field(
         return Resolved::sync(res);
     }
 
+    // 2b. `@auth(guard: "...")` returns the currently authenticated user or null
+    if let Some(auth_dir) = field.definition.directives.get("auth") {
+        return Resolved::sync(resolve_auth_directive(schema, auth_dir, context.as_ref()).await);
+    }
+
     let make_info = |args_map: ArgumentMap| ResolveInfo {
         parent_type: parent_type.to_string(),
         field_name: field.name.to_string(),
@@ -889,14 +1114,28 @@ async fn resolve_terminal_field(
     // 4. Fase 5 & 6 ORM query, pagination, and relation directives
     if let Some(all_dir) = field.definition.directives.get("all") {
         return Resolved::sync(
-            resolve_all_directive(schema, parent_type.as_str(), field, all_dir, &argument_set)
-                .await,
+            resolve_all_directive(
+                schema,
+                parent_type.as_str(),
+                field,
+                all_dir,
+                &argument_set,
+                &query_auth,
+            )
+            .await,
         );
     }
     if let Some(find_dir) = field.definition.directives.get("find") {
         return Resolved::sync(
-            resolve_find_directive(schema, parent_type.as_str(), field, find_dir, &argument_set)
-                .await,
+            resolve_find_directive(
+                schema,
+                parent_type.as_str(),
+                field,
+                find_dir,
+                &argument_set,
+                &query_auth,
+            )
+            .await,
         );
     }
     if let Some(first_dir) = field.definition.directives.get("first") {
@@ -907,6 +1146,7 @@ async fn resolve_terminal_field(
                 field,
                 first_dir,
                 &argument_set,
+                &query_auth,
             )
             .await,
         );
@@ -921,6 +1161,7 @@ async fn resolve_terminal_field(
                 parent,
                 &argument_set,
                 &args,
+                &query_auth,
                 #[cfg(feature = "database")]
                 batch_registry,
             )
@@ -937,6 +1178,7 @@ async fn resolve_terminal_field(
                 parent,
                 &argument_set,
                 &args,
+                &query_auth,
                 #[cfg(feature = "database")]
                 batch_registry,
             )
@@ -953,6 +1195,7 @@ async fn resolve_terminal_field(
                     paginate_dir,
                     &argument_set,
                     &args,
+                    Some(&query_auth),
                 )
                 .await,
             );
@@ -1114,6 +1357,7 @@ async fn resolve_terminal_field(
                 &argument_set,
                 &args,
                 batch_registry,
+                Some(&query_auth),
             )
             .await,
         );
@@ -1567,15 +1811,17 @@ async fn resolve_all_directive(
     field: &Field,
     all_dir: &apollo_compiler::ast::Directive,
     argument_set: &ArgumentSet,
+    query_auth: &QueryAuthContext,
 ) -> Result<ResolvedValue> {
     let model = resolve_model_for_directive(schema, field, all_dir, true)?;
-    let spec = super::batching::build_query_spec(
+    let spec = super::batching::build_query_spec_with_auth(
         schema,
         Some(parent_type),
         field,
         argument_set,
         Some(model),
         false,
+        Some(query_auth),
     )?;
     let rows = model.query_all_with_models(&spec, schema.models()).await?;
     Ok(ResolvedValue::List(
@@ -1590,16 +1836,18 @@ async fn resolve_find_directive(
     field: &Field,
     find_dir: &apollo_compiler::ast::Directive,
     argument_set: &ArgumentSet,
+    query_auth: &QueryAuthContext,
 ) -> Result<ResolvedValue> {
     let model = resolve_model_for_directive(schema, field, find_dir, true)?;
     let fail = directive_bool_arg(find_dir, "fail").unwrap_or(false);
-    let spec = super::batching::build_query_spec(
+    let spec = super::batching::build_query_spec_with_auth(
         schema,
         Some(parent_type),
         field,
         argument_set,
         Some(model),
         false,
+        Some(query_auth),
     )?;
     let row = model.fetch_find(&spec, fail).await?;
     Ok(row.map_or(ResolvedValue::Null, ResolvedValue::Object))
@@ -1612,15 +1860,17 @@ async fn resolve_first_directive(
     field: &Field,
     first_dir: &apollo_compiler::ast::Directive,
     argument_set: &ArgumentSet,
+    query_auth: &QueryAuthContext,
 ) -> Result<ResolvedValue> {
     let model = resolve_model_for_directive(schema, field, first_dir, true)?;
-    let spec = super::batching::build_query_spec(
+    let spec = super::batching::build_query_spec_with_auth(
         schema,
         Some(parent_type),
         field,
         argument_set,
         Some(model),
         false,
+        Some(query_auth),
     )?;
     let row = model.fetch_first_with_models(&spec, schema.models()).await?;
     Ok(row.map_or(ResolvedValue::Null, ResolvedValue::Object))
@@ -1636,6 +1886,7 @@ async fn resolve_count_directive(
     parent: &ResolvedValue,
     argument_set: &ArgumentSet,
     args: &ArgumentMap,
+    query_auth: &QueryAuthContext,
     batch_registry: Option<&BatchLoaderRegistry>,
 ) -> Result<ResolvedValue> {
     if let Some(relation_name) = directive_string_arg(count_dir, "relation")
@@ -1650,17 +1901,19 @@ async fn resolve_count_directive(
             argument_set,
             args,
             batch_registry,
+            Some(query_auth),
         )
         .await;
     }
     let model = resolve_model_for_directive(schema, field, count_dir, false)?;
-    let spec = super::batching::build_query_spec(
+    let spec = super::batching::build_query_spec_with_auth(
         schema,
         Some(parent_type),
         field,
         argument_set,
         Some(model),
         false,
+        Some(query_auth),
     )?;
     let count = model.fetch_count(&spec).await?;
     Ok(ResolvedValue::from_json(JsonValue::from(count)))
@@ -1676,6 +1929,7 @@ async fn resolve_aggregate_directive(
     parent: &ResolvedValue,
     argument_set: &ArgumentSet,
     args: &ArgumentMap,
+    query_auth: &QueryAuthContext,
     batch_registry: Option<&BatchLoaderRegistry>,
 ) -> Result<ResolvedValue> {
     let column = directive_string_arg(agg_dir, "column").ok_or_else(|| {
@@ -1706,17 +1960,19 @@ async fn resolve_aggregate_directive(
             argument_set,
             args,
             batch_registry,
+            Some(query_auth),
         )
         .await;
     }
     let model = resolve_model_for_directive(schema, field, agg_dir, false)?;
-    let spec = super::batching::build_query_spec(
+    let spec = super::batching::build_query_spec_with_auth(
         schema,
         Some(parent_type),
         field,
         argument_set,
         Some(model),
         false,
+        Some(query_auth),
     )?;
     let value = model.fetch_aggregate(function, &column, &spec).await?;
     Ok(ResolvedValue::from_json(value))
@@ -1863,6 +2119,7 @@ async fn resolve_all_directive(
     field: &Field,
     _all_dir: &apollo_compiler::ast::Directive,
     _argument_set: &ArgumentSet,
+    _query_auth: &QueryAuthContext,
 ) -> Result<ResolvedValue> {
     Err(LighthouseError::directive(format!(
         "@all on field `{}` requires the `database` feature on `lighthouse`",
@@ -1877,6 +2134,7 @@ async fn resolve_find_directive(
     field: &Field,
     _find_dir: &apollo_compiler::ast::Directive,
     _argument_set: &ArgumentSet,
+    _query_auth: &QueryAuthContext,
 ) -> Result<ResolvedValue> {
     Err(LighthouseError::directive(format!(
         "@find on field `{}` requires the `database` feature on `lighthouse`",
@@ -1891,6 +2149,7 @@ async fn resolve_first_directive(
     field: &Field,
     _first_dir: &apollo_compiler::ast::Directive,
     _argument_set: &ArgumentSet,
+    _query_auth: &QueryAuthContext,
 ) -> Result<ResolvedValue> {
     Err(LighthouseError::directive(format!(
         "@first on field `{}` requires the `database` feature on `lighthouse`",
@@ -1908,6 +2167,7 @@ async fn resolve_count_directive(
     _parent: &ResolvedValue,
     _argument_set: &ArgumentSet,
     _args: &ArgumentMap,
+    _query_auth: &QueryAuthContext,
 ) -> Result<ResolvedValue> {
     Err(LighthouseError::directive(format!(
         "@count on field `{}` requires the `database` feature on `lighthouse`",
@@ -1925,6 +2185,7 @@ async fn resolve_aggregate_directive(
     _parent: &ResolvedValue,
     _argument_set: &ArgumentSet,
     _args: &ArgumentMap,
+    _query_auth: &QueryAuthContext,
 ) -> Result<ResolvedValue> {
     Err(LighthouseError::directive(format!(
         "@aggregate on field `{}` requires the `database` feature on `lighthouse`",

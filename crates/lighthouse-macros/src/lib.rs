@@ -5,6 +5,7 @@ mod directive;
 mod enum_type;
 mod include_schema;
 mod model;
+mod policy;
 mod resolver;
 mod scalar;
 mod scope;
@@ -190,6 +191,24 @@ pub fn directive(args: TokenStream, input: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn validator(args: TokenStream, input: TokenStream) -> TokenStream {
     match validator::expand(args.into(), input.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Bridges an inherent `#[laravel::auth::policy]` `impl` block to `lighthouse`'s
+/// [`GraphQLPolicy`](::lighthouse::auth::GraphQLPolicy),
+/// [`RegisteredPolicy`](::lighthouse::provider::RegisteredPolicy), and `inventory`
+/// auto-discovery.
+///
+/// Compatible above or below `#[laravel::auth::policy]`.
+///
+/// Optional arguments:
+/// - `name = "CustomPolicy"`: override the registered policy name (defaults to the struct name).
+/// - `model = "Post"`: override the associated GraphQL/ORM model name (defaults to stripping a trailing `"Policy"` suffix).
+#[proc_macro_attribute]
+pub fn policy(args: TokenStream, input: TokenStream) -> TokenStream {
+    match policy::expand(args.into(), input.into()) {
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
     }

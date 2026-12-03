@@ -2,6 +2,9 @@
 //! `lighthouse` — SDL-first GraphQL server framework for Laravel Rust.
 
 pub mod ast;
+pub mod auth;
+pub mod cache;
+pub mod cache_control;
 pub mod config;
 pub mod directives;
 pub mod error;
@@ -20,6 +23,8 @@ pub mod validation;
 pub mod where_conditions;
 
 #[doc(hidden)]
+pub use async_trait as __async_trait;
+#[doc(hidden)]
 pub use inventory as __inventory;
 
 /// Default embedded GraphQL schema containing Lighthouse's built-in scalars,
@@ -27,6 +32,22 @@ pub use inventory as __inventory;
 pub const DEFAULT_SCHEMA: &str = include_str!("../resources/default-schema.graphql");
 
 pub use ast::{ASTBuilder, ASTCache, ASTHelper, CachedAST, DocumentAST};
+pub use auth::{
+    AuthDirective, AuthGuard, AuthenticatedUser, AuthenticationErrorHandler,
+    AuthorizationErrorHandler, CanDirective, CanFindDirective, CanModelDirective,
+    CanQueryDirective, CanResolvedDirective, CanRootDirective, ContextAuthGuard, FnAuthGuard,
+    GateCallback, GraphQLPolicy, GuardDirective, GuardRegistry, PolicyContext, PolicyRegistry,
+    QueryAuthorization, QueryPolicyCallback, WhereAuthDirective, access_to_result, box_policy,
+    build_policy_args, unbox_policy,
+};
+pub use cache::{
+    CACHE_DIRECTIVE_SDL, CACHE_KEY_DIRECTIVE_SDL, CLEAR_CACHE_DIRECTIVE_SDL, CacheClearIdSource,
+    CacheDirective, CacheKeyAndTags, CacheKeyAndTagsGenerator, CacheKeyDirective,
+    ClearCacheDirective, QueryCache, extract_parent_cache_key, find_cache_key_field,
+};
+pub use cache_control::{
+    CACHE_CONTROL_DIRECTIVE_SDL, CacheControl, CacheControlDirective, CacheControlScope,
+};
 pub use config::LighthouseConfig;
 pub use directives::{
     Directive, FieldMiddleware, FieldResolver, FieldValue, MockDirective, MockResolverService,
@@ -35,7 +56,7 @@ pub use directives::{
 pub use error::{ClientSafe, LighthouseError, Result};
 pub use events::{LifecycleEvent, LifecycleEventBus};
 pub use lighthouse_macros::{
-    directive, enum_type, include_schema, model, resolver, scalar, scope, scopes, validator,
+    directive, enum_type, include_schema, model, policy, resolver, scalar, scope, scopes, validator,
 };
 pub use order_by::{
     OrderByAggregate, OrderByClause, OrderByDirectiveConfig, OrderByHandler, OrderByManipulator,
@@ -92,6 +113,22 @@ pub mod prelude {
         ExecutableTypeNodeConverter, FallbackTypeNodeConverter, FieldManipulator,
         InputFieldManipulator, ManipulatorSet, TypeExtensionManipulator, TypeManipulator,
         TypeNodeConverter,
+    };
+    pub use crate::auth::{
+        AuthDirective, AuthGuard, AuthenticatedUser, AuthenticationErrorHandler,
+        AuthorizationErrorHandler, CanDirective, CanFindDirective, CanModelDirective,
+        CanQueryDirective, CanResolvedDirective, CanRootDirective, ContextAuthGuard, FnAuthGuard,
+        GateCallback, GraphQLPolicy, GuardDirective, GuardRegistry, PolicyContext, PolicyRegistry,
+        QueryAuthorization, QueryPolicyCallback, WhereAuthDirective, access_to_result,
+    };
+    pub use crate::cache::{
+        CACHE_DIRECTIVE_SDL, CACHE_KEY_DIRECTIVE_SDL, CLEAR_CACHE_DIRECTIVE_SDL,
+        CacheClearIdSource, CacheDirective, CacheKeyAndTags, CacheKeyAndTagsGenerator,
+        CacheKeyDirective, ClearCacheDirective, QueryCache, extract_parent_cache_key,
+        find_cache_key_field,
+    };
+    pub use crate::cache_control::{
+        CACHE_CONTROL_DIRECTIVE_SDL, CacheControl, CacheControlDirective, CacheControlScope,
     };
     pub use crate::config::LighthouseConfig;
     pub use crate::directives::{
@@ -163,6 +200,7 @@ pub mod prelude {
         WhereConditionsManipulator, WhereHasConditionsDirective, WhereHasConditionsManipulator,
     };
     pub use lighthouse_macros::{
-        directive, enum_type, include_schema, model, resolver, scalar, scope, scopes, validator,
+        directive, enum_type, include_schema, model, policy, resolver, scalar, scope, scopes,
+        validator,
     };
 }

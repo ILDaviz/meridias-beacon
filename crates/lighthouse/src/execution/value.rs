@@ -17,7 +17,7 @@ use crate::error::Result;
 ///
 /// Field lookups use **strict exact name matching** against Rust field names;
 /// mapping `camelCase` SDL fields to `snake_case` Rust fields requires `@rename`.
-pub trait GraphQLObject: Send + Sync + fmt::Debug {
+pub trait GraphQLObject: Any + Send + Sync + fmt::Debug {
     /// Returns the GraphQL / Rust type name for this object (e.g. `"Post"`).
     fn type_name(&self) -> &str;
 

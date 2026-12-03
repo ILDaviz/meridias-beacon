@@ -11,11 +11,12 @@ use http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
+use crate::auth::AuthenticatedUser;
 use crate::error::{LighthouseError, Result};
 use crate::provider::LighthouseRegistry;
 
 use super::schema::{FieldResolverFn, ResolveInfo};
-use super::value::ResolvedValue;
+use super::value::{GraphQLObject, ResolvedValue};
 
 /// Uploaded file payload extracted from a GraphQL Multipart Request (`operations` + `map`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +48,39 @@ pub struct ContextRequest {
     pub attributes: BTreeMap<String, JsonValue>,
 }
 
+impl ContextRequest {
+    /// Attaches an [`AuthenticatedUser`] to this request, syncing `user_id` and `auth_guard`.
+    #[must_use]
+    pub fn with_authenticated_user(mut self, user: AuthenticatedUser) -> Self {
+        self.user_id = Some(user.id.clone());
+        if !user.guard.is_empty() {
+            self.attributes
+                .insert("auth_guard".to_owned(), JsonValue::String(user.guard.clone()));
+        }
+        self.user = Some(Arc::new(user));
+        self
+    }
+
+    /// Attaches a typed [`GraphQLObject`] user to this request as an [`AuthenticatedUser`].
+    #[must_use]
+    pub fn with_user_object<U: GraphQLObject + 'static>(
+        self,
+        id: impl Into<String>,
+        guard: impl Into<String>,
+        user: U,
+    ) -> Self {
+        self.with_authenticated_user(AuthenticatedUser::from_object(id, guard, user))
+    }
+
+    /// Extracts an attached [`AuthenticatedUser`], if present.
+    #[must_use]
+    pub fn authenticated_user(&self) -> Option<&AuthenticatedUser> {
+        self.user
+            .as_deref()
+            .and_then(|any| any.downcast_ref::<AuthenticatedUser>())
+    }
+}
+
 /// Shared execution context passed across resolvers, field middleware, and directives.
 pub trait GraphQLContext: Send + Sync + fmt::Debug {
     /// Returns the authenticated user identifier, if any.
@@ -54,6 +88,20 @@ pub trait GraphQLContext: Send + Sync + fmt::Debug {
 
     /// Returns the type-erased authenticated user object, if any.
     fn user(&self) -> Option<&(dyn Any + Send + Sync)>;
+
+    /// Returns the structured [`AuthenticatedUser`] if attached to `user()`.
+    fn authenticated_user(&self) -> Option<&AuthenticatedUser> {
+        self.user()
+            .and_then(|any| any.downcast_ref::<AuthenticatedUser>())
+    }
+
+    /// Returns the explicit authentication guard name associated with this context, if any.
+    fn auth_guard(&self) -> Option<&str> {
+        self.authenticated_user()
+            .map(|u| u.guard.as_str())
+            .filter(|g| !g.is_empty())
+            .or_else(|| self.attribute("auth_guard").and_then(JsonValue::as_str))
+    }
 
     /// Returns HTTP request headers when executing in an HTTP context.
     fn request_headers(&self) -> Option<&HeaderMap> {
@@ -119,6 +167,37 @@ impl UserGraphQLContext {
         self
     }
 
+    /// Attaches a structured [`AuthenticatedUser`] to this context, syncing `user_id` and `auth_guard`.
+    #[must_use]
+    pub fn with_authenticated_user(mut self, user: AuthenticatedUser) -> Self {
+        self.user_id = Some(user.id.clone());
+        if !user.guard.is_empty() {
+            self.attributes
+                .insert("auth_guard".to_owned(), JsonValue::String(user.guard.clone()));
+        }
+        self.user = Some(Arc::new(user));
+        self
+    }
+
+    /// Attaches a typed [`GraphQLObject`] user wrapped as an [`AuthenticatedUser`].
+    #[must_use]
+    pub fn with_user_object<U: GraphQLObject + 'static>(
+        self,
+        id: impl Into<String>,
+        guard: impl Into<String>,
+        user: U,
+    ) -> Self {
+        self.with_authenticated_user(AuthenticatedUser::from_object(id, guard, user))
+    }
+
+    /// Sets the explicit guard name attribute (`"auth_guard"`).
+    #[must_use]
+    pub fn with_guard(mut self, guard: impl Into<String>) -> Self {
+        self.attributes
+            .insert("auth_guard".to_owned(), JsonValue::String(guard.into()));
+        self
+    }
+
     /// Inserts an attribute into the context.
     #[must_use]
     pub fn with_attribute(mut self, key: impl Into<String>, value: JsonValue) -> Self {
@@ -181,6 +260,37 @@ impl HttpGraphQLContext {
             uploads: req.uploads,
             attributes: req.attributes,
         }
+    }
+
+    /// Attaches a structured [`AuthenticatedUser`] to this HTTP context.
+    #[must_use]
+    pub fn with_authenticated_user(mut self, user: AuthenticatedUser) -> Self {
+        self.user_id = Some(user.id.clone());
+        if !user.guard.is_empty() {
+            self.attributes
+                .insert("auth_guard".to_owned(), JsonValue::String(user.guard.clone()));
+        }
+        self.user = Some(Arc::new(user));
+        self
+    }
+
+    /// Attaches a typed [`GraphQLObject`] user wrapped as an [`AuthenticatedUser`].
+    #[must_use]
+    pub fn with_user_object<U: GraphQLObject + 'static>(
+        self,
+        id: impl Into<String>,
+        guard: impl Into<String>,
+        user: U,
+    ) -> Self {
+        self.with_authenticated_user(AuthenticatedUser::from_object(id, guard, user))
+    }
+
+    /// Sets the explicit guard name attribute (`"auth_guard"`).
+    #[must_use]
+    pub fn with_guard(mut self, guard: impl Into<String>) -> Self {
+        self.attributes
+            .insert("auth_guard".to_owned(), JsonValue::String(guard.into()));
+        self
     }
 }
 
@@ -282,12 +392,19 @@ impl SerializesContext for ContextSerializer {
             }
         }
 
+        let mut attributes = context.attributes().clone();
+        if let Some(guard) = context.auth_guard() {
+            attributes
+                .entry("auth_guard".to_owned())
+                .or_insert_with(|| JsonValue::String(guard.to_owned()));
+        }
+
         let payload = SerializedContextPayload {
             user_id: context.user_id().map(str::to_owned),
             method: context.request_method().map(str::to_owned),
             uri: context.request_uri().map(str::to_owned),
             headers,
-            attributes: context.attributes().clone(),
+            attributes,
         };
         Ok(serde_json::to_string(&payload)?)
     }

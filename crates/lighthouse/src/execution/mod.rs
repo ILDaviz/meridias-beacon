@@ -1,6 +1,7 @@
 //! GraphQL execution engine, arguments, context, responses, introspection, and error handling.
 
 pub mod arguments;
+mod auth_cache;
 #[cfg(feature = "database")]
 mod batching;
 pub mod context;

@@ -230,10 +230,18 @@ impl ErrorPool {
             return;
         }
 
+        let mut handled = false;
         for handler in handlers {
             if let Some(item) = handler.handle(error, path.clone(), locations.clone(), debug) {
                 self.push_raw(item);
+                handled = true;
                 break;
+            }
+        }
+        if !handled {
+            let default_handler = ReportingErrorHandler::new();
+            if let Some(item) = default_handler.handle(error, path, locations, debug) {
+                self.push_raw(item);
             }
         }
     }
@@ -263,5 +271,11 @@ impl ErrorPool {
             .lock()
             .map(|guard| guard.is_empty())
             .unwrap_or(true)
+    }
+
+    /// Returns the number of errors currently stored in the pool.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.errors.lock().map_or(0, |guard| guard.len())
     }
 }

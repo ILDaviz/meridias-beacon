@@ -6,8 +6,8 @@
 
 | Area | Totale in `nuwave/lighthouse` | Stato |
 | :--- | :--- | :--- |
-| Fasi di sviluppo | 13 fasi (Fase 0 → Fase 12) + Milestone 0.5 (Vertical Slice ORM) | 10 / 14 |
-| Direttive SDL built-in | **119 direttive** | 84 / 119 |
+| Fasi di sviluppo | 13 fasi (Fase 0 → Fase 12) + Milestone 0.5 (Vertical Slice ORM) | 11 / 14 |
+| Direttive SDL built-in | **119 direttive** | 97 / 119 |
 | Eventi lifecycle | 12 eventi (`StartRequest` → `EndRequest`) | 12 / 12 |
 | Scalari built-in | 6 scalari (`Date`, `DateTime`, `DateTimeTz`, `DateTimeUtc`, `Upload`, `DateScalar` base) | 6 / 6 |
 | Comandi CLI (`lighthouse:*`) | 16 comandi eseguibili + generatori base & stubs | 0 / 16 |
@@ -324,29 +324,29 @@
 
 ## Fase 9 — Autenticazione, Autorizzazione (`#[policy]`), Caching & CacheControl
 
-- [ ] **Autenticazione & Autorizzazione**
-  - [ ] `@guard` (selezione guard di autenticazione `laravel::auth`, enforcement utente autenticato)
-  - [ ] `@auth` (risoluzione diretta utente autenticato dal context)
-  - [ ] `@whereAuth` (filtraggio automatico query per utente corrente su colonna/relazione)
-  - [ ] Bridge verso `#[policy]` e `laravel::auth::Access`
-  - [ ] `@can` (policy su argomenti/modello caricato)
-  - [ ] `@canFind` (carica record tramite findArgs e verifica policy)
-  - [ ] `@canModel` (verifica policy a livello di classe/tipo modello senza istanza, es. `create`, `viewAny`)
-  - [ ] `@canQuery` (verifica policy filtrando la query stessa, es. `query`)
-  - [ ] `@canResolved` (verifica policy *dopo* la risoluzione del campo sul valore ottenuto)
-  - [ ] `@canRoot` (verifica policy sul `$root` parent)
-  - [ ] `AuthenticationErrorHandler` & `AuthorizationErrorHandler`
-- [ ] **Query & Field Caching (`laravel::cache`)**
-  - [ ] `CacheKeyAndTags` trait & `CacheKeyAndTagsGenerator`
-  - [ ] `QueryCache`
-  - [ ] `@cache` (`maxAge`, `private`, custom tags)
-  - [ ] `@cacheKey` (designazione campo chiave per il caching del tipo parent)
-  - [ ] `@clearCache` (invalidazione puntuale/tag dopo una mutation)
-- [ ] **HTTP Cache-Control**
-  - [ ] `CacheControl` collector per richiesta
-  - [ ] `@cacheControl` (`maxAge`, `scope: PUBLIC | PRIVATE`, `inheritMaxAge`)
-  - [ ] Calcolo del `maxAge` minimo e dello scope più restrittivo lungo l'albero di esecuzione + emissione header HTTP `Cache-Control`
-- [ ] **Criterio di completamento Fase 9**: Test per ogni direttiva `@can*` con policy Rust `#[policy]`, invalidazione `@clearCache`, isolamento cache `private` per utente e verifica header HTTP `Cache-Control`.
+- [x] **Autenticazione & Autorizzazione**
+  - [x] `@guard` (selezione guard di autenticazione `laravel::auth`, enforcement utente autenticato)
+  - [x] `@auth` (risoluzione diretta utente autenticato dal context)
+  - [x] `@whereAuth` (filtraggio automatico query per utente corrente su colonna/relazione)
+  - [x] Bridge verso `#[policy]` e `laravel::auth::Access`
+  - [x] `@can` (policy su argomenti/modello caricato)
+  - [x] `@canFind` (carica record tramite findArgs e verifica policy)
+  - [x] `@canModel` (verifica policy a livello di classe/tipo modello senza istanza, es. `create`, `viewAny`)
+  - [x] `@canQuery` (verifica policy filtrando la query stessa, es. `query`)
+  - [x] `@canResolved` (verifica policy *dopo* la risoluzione del campo sul valore ottenuto)
+  - [x] `@canRoot` (verifica policy sul `$root` parent)
+  - [x] `AuthenticationErrorHandler` & `AuthorizationErrorHandler`
+- [x] **Query & Field Caching (`laravel::cache`)**
+  - [x] `CacheKeyAndTags` trait & `CacheKeyAndTagsGenerator`
+  - [x] `QueryCache`
+  - [x] `@cache` (`maxAge`, `private`, custom tags)
+  - [x] `@cacheKey` (designazione campo chiave per il caching del tipo parent)
+  - [x] `@clearCache` (invalidazione puntuale/tag dopo una mutation)
+- [x] **HTTP Cache-Control**
+  - [x] `CacheControl` collector per richiesta
+  - [x] `@cacheControl` (`maxAge`, `scope: PUBLIC | PRIVATE`, `inheritMaxAge`)
+  - [x] Calcolo del `maxAge` minimo e dello scope più restrittivo lungo l'albero di esecuzione + emissione header HTTP `Cache-Control`
+- [x] **Criterio di completamento Fase 9**: Test per ogni direttiva `@can*` con policy Rust `#[policy]`, invalidazione `@clearCache`, isolamento cache `private` per utente e verifica header HTTP `Cache-Control`.
 
 ---
 
@@ -554,21 +554,21 @@
 - [x] `@validator` (Fase 4)
 
 ### 9. Autenticazione & Autorizzazione (9)
-- [ ] `@guard` (Fase 9)
-- [ ] `@auth` (Fase 9)
-- [ ] `@whereAuth` (Fase 9)
-- [ ] `@can` (Fase 9)
-- [ ] `@canFind` (Fase 9)
-- [ ] `@canModel` (Fase 9)
-- [ ] `@canQuery` (Fase 9)
-- [ ] `@canResolved` (Fase 9)
-- [ ] `@canRoot` (Fase 9)
+- [x] `@guard` (Fase 9)
+- [x] `@auth` (Fase 9)
+- [x] `@whereAuth` (Fase 9)
+- [x] `@can` (Fase 9)
+- [x] `@canFind` (Fase 9)
+- [x] `@canModel` (Fase 9)
+- [x] `@canQuery` (Fase 9)
+- [x] `@canResolved` (Fase 9)
+- [x] `@canRoot` (Fase 9)
 
 ### 10. Caching, Subscriptions, Async & Defer (8)
-- [ ] `@cache` (Fase 9)
-- [ ] `@cacheKey` (Fase 9)
-- [ ] `@clearCache` (Fase 9)
-- [ ] `@cacheControl` (Fase 9)
+- [x] `@cache` (Fase 9)
+- [x] `@cacheKey` (Fase 9)
+- [x] `@clearCache` (Fase 9)
+- [x] `@cacheControl` (Fase 9)
 - [ ] `@subscription` (Fase 10)
 - [ ] `@broadcast` (Fase 10)
 - [ ] `@async` (Fase 10)

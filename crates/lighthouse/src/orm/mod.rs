@@ -48,9 +48,10 @@ pub use bind::{
     collect_pending_bindings, resolve_bindings,
 };
 pub use filters::{
-    BuilderInvocation, ModelFilter, QueryExtractContext, QuerySpec, ScopeInvocation, apply_filters,
-    extract_query_spec, extract_query_spec_with_context, filter_to_condition, json_to_db_value,
-    resolve_where_conditions_into_spec,
+    BuilderInvocation, ModelFilter, QueryExtractContext, QuerySpec, ScopeInvocation,
+    append_where_conditions_to_spec, apply_filters, extract_query_spec,
+    extract_query_spec_with_context, filter_to_condition, json_to_db_value,
+    normalize_auth_user_id, resolve_where_conditions_into_spec,
 };
 pub use models_loader::{
     AggregateModelsLoader, CountModelsLoader, LoadedRelation, ModelsLoader, PaginatedModelsLoader,

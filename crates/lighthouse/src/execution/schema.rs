@@ -15,6 +15,11 @@ use apollo_compiler::validation::{DiagnosticList, Valid};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::ast::{ASTBuilder, DocumentAST};
+use crate::auth::{
+    AuthGuard, AuthenticatedUser, AuthenticationErrorHandler, AuthorizationErrorHandler,
+    GraphQLPolicy, GuardRegistry, PolicyRegistry,
+};
+use crate::cache::{CacheKeyAndTags, CacheKeyAndTagsGenerator, QueryCache};
 use crate::config::{
     LighthouseConfig, NamespacesConfig, OrderByConfig, PaginationConfig, SecurityConfig,
     WhereConditionsConfig,
@@ -35,14 +40,15 @@ use crate::validation::{
     ValidationRulesProvider, Validator, ValidatorRegistry,
 };
 use crate::where_conditions::{
-    Operator, WhereConditionsHandler, WhereConditionsHandlerCallback, WhereConditionsManipulator,
-    WhereHasConditionsManipulator,
+    Operator, WhereConditionNode, WhereConditionsHandler, WhereConditionsHandlerCallback,
+    WhereConditionsManipulator, WhereHasConditionsManipulator,
 };
+use crate::auth::WhereAuthDirective;
 
 use super::ResolvedValue;
 use super::arguments::ArgumentSet;
 use super::context::{GraphQLContext, ResolverProvider, UserGraphQLContext};
-use super::error_handler::ErrorHandler;
+use super::error_handler::{ErrorHandler, ReportingErrorHandler};
 use super::introspection::IntrospectionFilter;
 
 #[cfg(feature = "database")]
@@ -53,6 +59,14 @@ pub type BoxFieldFuture<'a> = Pin<Box<dyn Future<Output = Result<ResolvedValue>>
 
 /// Argument map coerced from GraphQL query arguments and variables.
 pub type ArgumentMap = BTreeMap<String, JsonValue>;
+
+/// Pre-evaluated `@whereAuth` and `@canQuery` filters applied to ORM `QuerySpec`s.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct QueryAuthContext {
+    pub(crate) where_auth_user_id: Option<String>,
+    pub(crate) where_auth_directive: Option<WhereAuthDirective>,
+    pub(crate) can_query_conditions: Vec<WhereConditionNode>,
+}
 
 /// Context passed to a field resolver during GraphQL execution.
 #[derive(Debug, Clone)]
@@ -168,6 +182,12 @@ pub struct ExecutableSchema {
     directive_middlewares: BTreeMap<String, Vec<Arc<dyn FieldMiddleware>>>,
     error_handlers: Vec<Arc<dyn ErrorHandler>>,
     introspection_filter: IntrospectionFilter,
+    guards: GuardRegistry,
+    guards_overridden: bool,
+    policies: PolicyRegistry,
+    query_cache: QueryCache,
+    cache_key_generator: Arc<dyn CacheKeyAndTags>,
+    schema_fingerprint: String,
     #[cfg(feature = "database")]
     models: ModelRegistry,
 }
@@ -209,7 +229,12 @@ impl fmt::Debug for ExecutableSchema {
             .field(
                 "where_conditions_handlers",
                 &self.where_conditions_handlers.keys().collect::<Vec<_>>(),
-            );
+            )
+            .field("guards", &self.guards)
+            .field("policies", &self.policies)
+            .field("query_cache", &self.query_cache)
+            .field("cache_key_generator", &self.cache_key_generator)
+            .field("schema_fingerprint", &self.schema_fingerprint);
         #[cfg(feature = "database")]
         dbg.field("models_count", &self.models.len());
         dbg.finish()
@@ -242,6 +267,15 @@ impl ExecutableSchema {
         let validators = ValidatorRegistry::from_registry(registry);
         let async_validation_rules = registry.async_validation_rules.clone();
         let validation_engine = build_validation_engine(&validators, &async_validation_rules);
+
+        let mut guards = GuardRegistry::with_default_guards(registry.guards.clone());
+        for guard in registry.auth_guards.values() {
+            guards.register(Arc::clone(guard));
+        }
+        let guards_overridden =
+            !registry.guards.is_empty() && registry.guards != vec!["web".to_owned()];
+        let policies = PolicyRegistry::from_lighthouse_registry(registry);
+        let schema_fingerprint = compute_schema_fingerprint(&schema);
 
         Self {
             schema,
@@ -280,6 +314,12 @@ impl ExecutableSchema {
             directive_middlewares,
             error_handlers: registry.error_handlers.clone(),
             introspection_filter,
+            guards,
+            guards_overridden,
+            policies,
+            query_cache: registry.query_cache.clone(),
+            cache_key_generator: Arc::clone(&registry.cache_key_generator),
+            schema_fingerprint,
             #[cfg(feature = "database")]
             models: ModelRegistry::from_lighthouse_registry(registry),
         }
@@ -301,6 +341,7 @@ impl ExecutableSchema {
         let validators = ValidatorRegistry::from_inventory();
         let async_validation_rules = BTreeMap::new();
         let validation_engine = build_validation_engine(&validators, &async_validation_rules);
+        let schema_fingerprint = compute_schema_fingerprint(&schema);
 
         Ok(Self {
             schema,
@@ -337,8 +378,18 @@ impl ExecutableSchema {
             validation_rules: Vec::new(),
             field_middlewares: Vec::new(),
             directive_middlewares: BTreeMap::new(),
-            error_handlers: Vec::new(),
+            error_handlers: vec![
+                Arc::new(AuthenticationErrorHandler::new()),
+                Arc::new(AuthorizationErrorHandler::new()),
+                Arc::new(ReportingErrorHandler::new()),
+            ],
             introspection_filter: IntrospectionFilter::new().with_app_env("local"),
+            guards: GuardRegistry::new(),
+            guards_overridden: false,
+            policies: PolicyRegistry::from_inventory(),
+            query_cache: QueryCache::default(),
+            cache_key_generator: Arc::new(CacheKeyAndTagsGenerator::new()),
+            schema_fingerprint,
             #[cfg(feature = "database")]
             models: ModelRegistry::from_inventory(),
         })
@@ -800,6 +851,95 @@ impl ExecutableSchema {
         &self.error_handlers
     }
 
+    /// Returns the active [`GuardRegistry`].
+    #[must_use]
+    pub const fn guards(&self) -> &GuardRegistry {
+        &self.guards
+    }
+
+    /// Returns a mutable reference to the active [`GuardRegistry`].
+    pub fn guards_mut(&mut self) -> &mut GuardRegistry {
+        self.guards_overridden = true;
+        &mut self.guards
+    }
+
+    /// Registers an [`AuthGuard`] on this executable schema.
+    pub fn register_guard(&mut self, guard: Arc<dyn AuthGuard>) {
+        self.guards.register(guard);
+    }
+
+    /// Overrides the default guard names checked by `@guard` without `with: [...]`.
+    pub fn set_default_guards(&mut self, guards: Vec<String>) {
+        self.guards_overridden = true;
+        self.guards.set_default_guards(guards);
+    }
+
+    /// Authenticates `ctx` against `requested_guards`, falling back to `LighthouseConfig::guards`
+    /// when `requested_guards` is omitted and default guards were not explicitly overridden.
+    pub async fn authenticate_for_guards(
+        &self,
+        ctx: &dyn GraphQLContext,
+        requested_guards: Option<&[String]>,
+    ) -> Result<Option<AuthenticatedUser>> {
+        if let Some(list) = requested_guards
+            && !list.is_empty()
+        {
+            return self.guards.authenticate(ctx, Some(list)).await;
+        }
+        if !self.guards_overridden
+            && laravel::context::Context::current().is_some()
+            && let Some(cfg) = laravel::config().get::<LighthouseConfig>()
+            && !cfg.guards.is_empty()
+        {
+            return self.guards.authenticate(ctx, Some(&cfg.guards)).await;
+        }
+        self.guards.authenticate(ctx, None).await
+    }
+
+    /// Returns the active [`PolicyRegistry`].
+    #[must_use]
+    pub const fn policies(&self) -> &PolicyRegistry {
+        &self.policies
+    }
+
+    /// Returns a mutable reference to the active [`PolicyRegistry`].
+    pub fn policies_mut(&mut self) -> &mut PolicyRegistry {
+        &mut self.policies
+    }
+
+    /// Registers a [`GraphQLPolicy`] on this executable schema.
+    pub fn register_policy(&mut self, policy: Arc<dyn GraphQLPolicy>) {
+        self.policies.register_policy(policy);
+    }
+
+    /// Returns the shared [`QueryCache`].
+    #[must_use]
+    pub const fn query_cache(&self) -> &QueryCache {
+        &self.query_cache
+    }
+
+    /// Replaces the [`QueryCache`] on this executable schema.
+    pub fn set_query_cache(&mut self, query_cache: QueryCache) {
+        self.query_cache = query_cache;
+    }
+
+    /// Returns the active [`CacheKeyAndTags`] generator.
+    #[must_use]
+    pub fn cache_key_generator(&self) -> &Arc<dyn CacheKeyAndTags> {
+        &self.cache_key_generator
+    }
+
+    /// Replaces the [`CacheKeyAndTags`] generator on this executable schema.
+    pub fn set_cache_key_generator(&mut self, generator: Arc<dyn CacheKeyAndTags>) {
+        self.cache_key_generator = generator;
+    }
+
+    /// Returns the deterministic fingerprint of the compiled SDL schema.
+    #[must_use]
+    pub fn schema_fingerprint(&self) -> &str {
+        &self.schema_fingerprint
+    }
+
     /// Returns the shared [`MockResolverService`].
     #[must_use]
     pub fn mocks(&self) -> &MockResolverService {
@@ -1014,4 +1154,16 @@ pub fn directive_string_list_arg(directive: &Directive, arg_name: &str) -> Vec<S
         .iter()
         .filter_map(|item| item.as_str().map(str::to_owned))
         .collect()
+}
+
+fn compute_schema_fingerprint(schema: &Valid<Schema>) -> String {
+    const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let rendered = schema.to_string();
+    let mut hash = OFFSET_BASIS;
+    for &byte in rendered.as_bytes() {
+        hash ^= u128::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("{hash:032x}")
 }

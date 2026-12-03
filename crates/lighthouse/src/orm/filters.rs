@@ -462,6 +462,43 @@ pub fn resolve_where_conditions_into_spec(
     Ok(())
 }
 
+/// Appends additional dynamic [`WhereConditionNode`] filters (such as `@whereAuth(relation: ...)`
+/// or `@canQuery` predicates) to `spec`, compiling them immediately into `spec.compiled_conditions`.
+pub fn append_where_conditions_to_spec(
+    spec: &mut QuerySpec,
+    nodes: &[WhereConditionNode],
+    handler: &WhereConditionsHandler,
+    model: &dyn ErasedModel,
+    models: &ModelRegistry,
+) -> Result<()> {
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    resolve_where_conditions_into_spec(spec, handler, model, models)?;
+    for node in nodes {
+        if node.is_empty() {
+            continue;
+        }
+        spec.where_conditions.push(node.clone());
+        let compiled = handler.build_condition(node, model, models)?;
+        spec.compiled_conditions.0.push(compiled);
+    }
+    Ok(())
+}
+
+/// Converts a string [`AuthenticatedUser`](crate::auth::AuthenticatedUser) identifier
+/// into an integer [`JsonValue`] when canonical (e.g. `"42"` -> `42`) or preserves
+/// non-numeric strings (such as UUIDs) verbatim.
+#[must_use]
+pub fn normalize_auth_user_id(user_id: &str) -> JsonValue {
+    if let Ok(parsed) = user_id.parse::<i64>()
+        && parsed.to_string() == user_id
+    {
+        return JsonValue::from(parsed);
+    }
+    JsonValue::String(user_id.to_owned())
+}
+
 /// Extracts a complete [`QuerySpec`] from field-level directives and an [`ArgumentSet`].
 ///
 /// Supports:

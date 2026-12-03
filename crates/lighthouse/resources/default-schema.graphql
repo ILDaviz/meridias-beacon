@@ -756,3 +756,154 @@ directive @orderBy(
     "Allow ordering by columns or aggregates of related models."
     relations: [OrderByRelation!]
 ) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Require an authenticated user using one or more authentication guards."
+directive @guard(
+    "Guard names to check in order (defaults to `lighthouse.guards`)."
+    with: [String!]
+) on FIELD_DEFINITION | OBJECT
+
+"Return the currently authenticated user from the GraphQL context."
+directive @auth(
+    "Optional guard name to authenticate with."
+    guard: String
+) on FIELD_DEFINITION
+
+"Filter query results to records belonging to the currently authenticated user."
+directive @whereAuth(
+    "Optional relation name pointing to the authenticated user."
+    relation: String
+    "Optional column name holding the authenticated user's ID (defaults to `user_id`)."
+    column: String
+    "Optional guard name to authenticate with."
+    guard: String
+) on FIELD_DEFINITION
+
+"Authorize access to a field using a policy ability or gate."
+directive @can(
+    "Exact ability/method name on the policy or gate."
+    ability: String!
+    "Optional model/policy name override."
+    model: String
+    "Optional argument name holding the model primary key to look up."
+    find: String
+    "Pass the field's GraphQL arguments into the policy check."
+    injectArgs: Boolean = false
+    "Static extra arguments forwarded to the policy check."
+    args: Mixed
+    "Invoke the policy as a query filter (`@canQuery`-style)."
+    query: Boolean = false
+) repeatable on FIELD_DEFINITION
+
+"Load a model instance by ID argument and authorize it against a policy ability."
+directive @canFind(
+    "Exact ability/method name on the policy."
+    ability: String!
+    "Argument name holding the primary key (defaults to `id`)."
+    find: String
+    "Optional model/policy name override."
+    model: String
+    "Pass the field's GraphQL arguments into the policy check."
+    injectArgs: Boolean = false
+    "Static extra arguments forwarded to the policy check."
+    args: Mixed
+) repeatable on FIELD_DEFINITION
+
+"Authorize a class/model-level policy ability without loading an instance (e.g. `create`, `viewAny`)."
+directive @canModel(
+    "Exact ability/method name on the policy."
+    ability: String!
+    "Optional model/policy name override."
+    model: String
+    "Pass the field's GraphQL arguments into the policy check."
+    injectArgs: Boolean = false
+    "Static extra arguments forwarded to the policy check."
+    args: Mixed
+) repeatable on FIELD_DEFINITION
+
+"Authorize and scope a database query through a policy query filter."
+directive @canQuery(
+    "Exact ability/method name on the policy."
+    ability: String!
+    "Optional model/policy name override."
+    model: String
+    "Pass the field's GraphQL arguments into the policy check."
+    injectArgs: Boolean = false
+    "Static extra arguments forwarded to the policy check."
+    args: Mixed
+) repeatable on FIELD_DEFINITION
+
+"Authorize the resolved field value(s) after executing the resolver."
+directive @canResolved(
+    "Exact ability/method name on the policy."
+    ability: String!
+    "Optional model/policy name override."
+    model: String
+    "Pass the field's GraphQL arguments into the policy check."
+    injectArgs: Boolean = false
+    "Static extra arguments forwarded to the policy check."
+    args: Mixed
+) repeatable on FIELD_DEFINITION
+
+"Authorize against the parent `$root` object before resolving a child field."
+directive @canRoot(
+    "Exact ability/method name on the policy."
+    ability: String!
+    "Optional model/policy name override."
+    model: String
+    "Pass the field's GraphQL arguments into the policy check."
+    injectArgs: Boolean = false
+    "Static extra arguments forwarded to the policy check."
+    args: Mixed
+) repeatable on FIELD_DEFINITION
+
+"HTTP Cache-Control visibility scope for `@cacheControl`."
+enum CacheControlScope {
+    "Response may be cached by shared/public caches."
+    PUBLIC
+    "Response is private to a single authenticated user."
+    PRIVATE
+}
+
+"Identifies where `@clearCache` reads the target record ID for targeted cache invalidation."
+input CacheClearIdSource {
+    "Read the ID from a mutation input argument by name."
+    argument: String
+    "Read the ID from a field on the resolved mutation result."
+    field: String
+}
+
+"Cache the resolved value of this field in `QueryCache` / `laravel::cache`."
+directive @cache(
+    "Time-to-live in seconds (optional; indefinite if omitted)."
+    maxAge: Int
+    "Isolate cache entries per authenticated user."
+    private: Boolean = false
+    "Additional custom cache tags attached to this entry."
+    tags: [String!]
+) on FIELD_DEFINITION
+
+"Mark a field as the unique cache key identifier on its parent type."
+directive @cacheKey on FIELD_DEFINITION
+
+"Invalidate cached entries after a mutation resolves."
+directive @clearCache(
+    "GraphQL type name whose cached fields should be cleared."
+    type: String!
+    "Optional source for a specific record ID to clear."
+    idSource: CacheClearIdSource
+    "Optional specific field name on `type` to clear."
+    field: String
+    "Optional explicit cache tags to flush."
+    tags: [String!]
+) repeatable on FIELD_DEFINITION
+
+"Declare HTTP `Cache-Control` metadata on a field, object, interface, or union."
+directive @cacheControl(
+    "Maximum cache lifetime in seconds."
+    maxAge: Int
+    "Visibility scope (`PUBLIC` or `PRIVATE`)."
+    scope: CacheControlScope
+    "Inherit `maxAge` from the parent object/field when resolving."
+    inheritMaxAge: Boolean = false
+) on FIELD_DEFINITION | OBJECT | INTERFACE | UNION

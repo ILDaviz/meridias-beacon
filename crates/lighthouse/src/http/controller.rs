@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use crate::ast::ASTCache;
+use crate::auth::{AuthenticationErrorHandler, AuthorizationErrorHandler};
 use crate::config::{LighthouseConfig, SecurityConfig};
 use crate::error::{ClientSafe, LighthouseError, Result};
 use crate::events::{
@@ -143,7 +144,7 @@ impl GraphQLService {
 
         let explicit_handlers = &registry.error_handlers;
         let configured_handlers = if explicit_handlers.is_empty() {
-            resolve_configured_error_handlers(&config.error_handlers)
+            resolve_configured_error_handlers(&config.error_handlers, &config.guards)
         } else {
             explicit_handlers.clone()
         };
@@ -361,11 +362,22 @@ impl GraphQLService {
     }
 }
 
-fn resolve_configured_error_handlers(names: &[String]) -> Vec<Arc<dyn ErrorHandler>> {
+fn resolve_configured_error_handlers(
+    names: &[String],
+    guards: &[String],
+) -> Vec<Arc<dyn ErrorHandler>> {
     let mut handlers: Vec<Arc<dyn ErrorHandler>> = Vec::new();
     for name in names {
         match name.trim() {
             "RethrowingErrorHandler" => handlers.push(Arc::new(RethrowingErrorHandler::new())),
+            "AuthenticationErrorHandler" => {
+                handlers.push(Arc::new(AuthenticationErrorHandler::with_guards(
+                    guards.to_vec(),
+                )));
+            }
+            "AuthorizationErrorHandler" => {
+                handlers.push(Arc::new(AuthorizationErrorHandler::new()));
+            }
             "ValidationErrorHandler" => {
                 handlers.push(Arc::new(ValidationErrorHandler::new()));
             }
@@ -391,7 +403,7 @@ impl GraphQLController {
     pub async fn post(
         service: Inject<GraphQLService>,
         request: AxumRequest,
-    ) -> (StatusCode, laravel::http::Json<JsonValue>) {
+    ) -> (StatusCode, HeaderMap, laravel::http::Json<JsonValue>) {
         let bus = service.events().clone();
         with_event_bus(bus, async move { Self::handle_post_inner(&service, request).await }).await
     }
@@ -403,7 +415,7 @@ impl GraphQLController {
     pub async fn get(
         service: Inject<GraphQLService>,
         request: AxumRequest,
-    ) -> (StatusCode, laravel::http::Json<JsonValue>) {
+    ) -> (StatusCode, HeaderMap, laravel::http::Json<JsonValue>) {
         let bus = service.events().clone();
         with_event_bus(bus, async move { Self::handle_get_inner(&service, request).await }).await
     }
@@ -411,7 +423,7 @@ impl GraphQLController {
     async fn handle_post_inner(
         service: &GraphQLService,
         request: AxumRequest,
-    ) -> (StatusCode, laravel::http::Json<JsonValue>) {
+    ) -> (StatusCode, HeaderMap, laravel::http::Json<JsonValue>) {
         let (parts, body) = request.into_parts();
         let method = parts.method.to_string();
         let uri = parts
@@ -446,7 +458,7 @@ impl GraphQLController {
         service: &GraphQLService,
         body: Body,
         ctx_req: ContextRequest,
-    ) -> (StatusCode, laravel::http::Json<JsonValue>) {
+    ) -> (StatusCode, HeaderMap, laravel::http::Json<JsonValue>) {
         let bytes = match axum::body::to_bytes(body, MAX_JSON_BODY_BYTES).await {
             Ok(b) => b,
             Err(err) => {
@@ -468,7 +480,7 @@ impl GraphQLController {
         service: &GraphQLService,
         request: AxumRequest,
         ctx_req: &mut ContextRequest,
-    ) -> (StatusCode, laravel::http::Json<JsonValue>) {
+    ) -> (StatusCode, HeaderMap, laravel::http::Json<JsonValue>) {
         let mut multipart = match Multipart::from_request(request, &()).await {
             Ok(mp) => mp,
             Err(err) => {
@@ -614,7 +626,7 @@ impl GraphQLController {
     async fn handle_get_inner(
         service: &GraphQLService,
         request: AxumRequest,
-    ) -> (StatusCode, laravel::http::Json<JsonValue>) {
+    ) -> (StatusCode, HeaderMap, laravel::http::Json<JsonValue>) {
         let (parts, _body) = request.into_parts();
         let method = parts.method.to_string();
         let uri = parts
@@ -643,7 +655,7 @@ impl GraphQLController {
         parts: &http::request::Parts,
         method: String,
         uri: String,
-    ) -> (StatusCode, laravel::http::Json<JsonValue>) {
+    ) -> (StatusCode, HeaderMap, laravel::http::Json<JsonValue>) {
         let query_params: GraphQLGetQuery =
             match axum::extract::Query::<GraphQLGetQuery>::try_from_uri(&parts.uri) {
                 Ok(axum::extract::Query(params)) => params,
@@ -683,6 +695,7 @@ impl GraphQLController {
         if is_mutation_operation(service, &query, query_params.operation_name.as_deref()) {
             return (
                 StatusCode::METHOD_NOT_ALLOWED,
+                HeaderMap::new(),
                 laravel::http::Json(request_error_json(
                     "GET requests cannot execute mutations.",
                 )),
@@ -704,7 +717,7 @@ impl GraphQLController {
 pub async fn graphql_handler(
     service: Inject<GraphQLService>,
     request: AxumRequest,
-) -> (StatusCode, laravel::http::Json<JsonValue>) {
+) -> (StatusCode, HeaderMap, laravel::http::Json<JsonValue>) {
     GraphQLController::post(service, request).await
 }
 
@@ -712,12 +725,16 @@ async fn execute_payload(
     service: &GraphQLService,
     payload: GraphQLRequestPayload,
     ctx_req: ContextRequest,
-) -> (StatusCode, laravel::http::Json<JsonValue>) {
+) -> (StatusCode, HeaderMap, laravel::http::Json<JsonValue>) {
     let context = match service.build_context(Some(&ctx_req)).await {
         Ok(ctx) => ctx,
         Err(err) => {
             let resp = service.error_response(&err);
-            return (StatusCode::OK, laravel::http::Json(service.create_response(resp)));
+            return (
+                StatusCode::OK,
+                HeaderMap::new(),
+                laravel::http::Json(service.create_response(resp)),
+            );
         }
     };
 
@@ -730,11 +747,18 @@ async fn execute_payload(
             .await;
 
             let response = service.execute_with_context(single, context).await;
+            let mut headers = HeaderMap::new();
+            if let Some(cc_header) = response.cache_control_header()
+                && let Ok(val) = header::HeaderValue::from_str(cc_header)
+            {
+                headers.insert(header::CACHE_CONTROL, val);
+            }
 
             let _ = dispatch(EndOperationOrOperations { result_count: 1 }).await;
 
             (
                 StatusCode::OK,
+                headers,
                 laravel::http::Json(service.create_response(response)),
             )
         }
@@ -750,15 +774,47 @@ async fn execute_payload(
                 .execute_batch_with_context(&batch_reqs, context)
                 .await;
             let result_count = batch_res.responses.len();
+            let headers = batch_cache_control_headers(&batch_res);
 
             let _ = dispatch(EndOperationOrOperations { result_count }).await;
 
             (
                 StatusCode::OK,
+                headers,
                 laravel::http::Json(service.create_batch_response(batch_res)),
             )
         }
     }
+}
+
+fn batch_cache_control_headers(batch: &BatchResponse) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let collector = crate::cache_control::CacheControl::new();
+    let mut saw_any = false;
+    for resp in &batch.responses {
+        let Some(raw) = resp.cache_control_header() else {
+            continue;
+        };
+        saw_any = true;
+        for part in raw.split(',').map(str::trim) {
+            if part.eq_ignore_ascii_case("private") {
+                collector.set_private();
+            } else if part.eq_ignore_ascii_case("public") {
+                collector.set_public();
+            } else if part.eq_ignore_ascii_case("no-cache") {
+                collector.add_max_age(0);
+            } else if let Some(secs) = part.strip_prefix("max-age=").and_then(|s| s.parse::<u64>().ok()) {
+                collector.add_max_age(secs);
+            }
+        }
+    }
+    if saw_any
+        && let Some(cc_header) = collector.to_header_value()
+        && let Ok(val) = header::HeaderValue::from_str(&cc_header)
+    {
+        headers.insert(header::CACHE_CONTROL, val);
+    }
+    headers
 }
 
 async fn build_context_request(
@@ -804,6 +860,11 @@ async fn build_context_request(
         if user_id.is_none() {
             user_id = Some("authenticated".to_owned());
         }
+    }
+    if let Some(tok) = probe_req.bearer_token() {
+        attributes
+            .entry("auth.bearer_token".to_owned())
+            .or_insert_with(|| JsonValue::String(tok.to_owned()));
     }
 
     ContextRequest {
@@ -897,9 +958,12 @@ fn set_json_path(root: &mut JsonValue, segments: &[&str], value: JsonValue) -> b
     }
 }
 
-fn bad_request_json(message: impl Into<String>) -> (StatusCode, laravel::http::Json<JsonValue>) {
+fn bad_request_json(
+    message: impl Into<String>,
+) -> (StatusCode, HeaderMap, laravel::http::Json<JsonValue>) {
     (
         StatusCode::BAD_REQUEST,
+        HeaderMap::new(),
         laravel::http::Json(request_error_json(message)),
     )
 }

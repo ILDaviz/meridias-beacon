@@ -13,6 +13,11 @@ use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 use serde_json::Value;
 
+use crate::auth::{
+    AuthGuard, AuthenticatedUser, BoxAccessFuture, BoxGuardFuture, BoxQueryAuthFuture,
+    FnAuthGuard, GateCallback, GraphQLPolicy, QueryPolicyCallback,
+};
+use crate::cache::{CacheKeyAndTags, CacheKeyAndTagsGenerator, QueryCache};
 use crate::config::{
     LighthouseConfig, OrderByConfig, PaginationConfig, SecurityConfig, WhereConditionsConfig,
 };
@@ -328,6 +333,20 @@ pub struct LighthouseRegistry {
     pub where_operator: Option<Arc<dyn Operator>>,
     /// Registered named `@whereConditions(handler: "...")` callbacks.
     pub where_conditions_handlers: BTreeMap<String, WhereConditionsHandlerCallback>,
+    /// Default authentication guard names checked by `@guard` (synced from `LighthouseConfig::guards`).
+    pub guards: Vec<String>,
+    /// Explicitly registered custom [`AuthGuard`] implementations keyed by guard name.
+    pub auth_guards: BTreeMap<String, Arc<dyn AuthGuard>>,
+    /// Explicitly registered [`GraphQLPolicy`] instances keyed by policy or model name.
+    pub policy_instances: BTreeMap<String, Arc<dyn GraphQLPolicy>>,
+    /// Explicitly registered named gate ability callbacks.
+    pub gates: BTreeMap<String, GateCallback>,
+    /// Explicitly registered `@canQuery` query filter callbacks keyed by `(model, ability)`.
+    pub query_policies: BTreeMap<(String, String), QueryPolicyCallback>,
+    /// Shared [`QueryCache`] backing executable document caching and `@cache` / `@clearCache`.
+    pub query_cache: QueryCache,
+    /// Shared [`CacheKeyAndTags`] generator for `@cache` and `@clearCache`.
+    pub cache_key_generator: Arc<dyn CacheKeyAndTags>,
     /// Registered subscriptions keyed by exact name.
     pub subscriptions: BTreeMap<String, ComponentEntry>,
     /// Shared `@mock` resolver service.
@@ -381,6 +400,13 @@ impl Default for LighthouseRegistry {
             order_by: OrderByConfig::default(),
             where_operator: None,
             where_conditions_handlers: BTreeMap::new(),
+            guards: vec!["web".to_owned()],
+            auth_guards: BTreeMap::new(),
+            policy_instances: BTreeMap::new(),
+            gates: BTreeMap::new(),
+            query_policies: BTreeMap::new(),
+            query_cache: QueryCache::default(),
+            cache_key_generator: Arc::new(CacheKeyAndTagsGenerator::new()),
             subscriptions: BTreeMap::new(),
             mocks: MockResolverService::new(),
             events: LifecycleEventBus::new(),
@@ -437,6 +463,18 @@ impl fmt::Debug for LighthouseRegistry {
                 "where_conditions_handlers",
                 &self.where_conditions_handlers.keys().collect::<Vec<_>>(),
             )
+            .field("guards", &self.guards)
+            .field("auth_guards", &self.auth_guards.keys().collect::<Vec<_>>())
+            .field(
+                "policy_instances",
+                &self.policy_instances.keys().collect::<Vec<_>>(),
+            )
+            .field("gates", &self.gates.keys().collect::<Vec<_>>())
+            .field(
+                "query_policies",
+                &self.query_policies.keys().collect::<Vec<_>>(),
+            )
+            .field("query_cache", &self.query_cache)
             .field("subscriptions", &self.subscriptions.keys().collect::<Vec<_>>())
             .field("mocks", &self.mocks)
             .field("events", &self.events)
@@ -463,6 +501,13 @@ pub struct LighthouseServiceProvider {
     order_by_override: Option<OrderByConfig>,
     where_operator: Option<Arc<dyn Operator>>,
     where_conditions_handlers: BTreeMap<String, WhereConditionsHandlerCallback>,
+    guards_override: Option<Vec<String>>,
+    auth_guards: BTreeMap<String, Arc<dyn AuthGuard>>,
+    policy_instances: BTreeMap<String, Arc<dyn GraphQLPolicy>>,
+    gates: BTreeMap<String, GateCallback>,
+    query_policies: BTreeMap<(String, String), QueryPolicyCallback>,
+    query_cache_override: Option<QueryCache>,
+    cache_key_generator: Option<Arc<dyn CacheKeyAndTags>>,
     app_env_override: Option<String>,
     upload_local_root: Option<PathBuf>,
     auto_discovery: bool,
@@ -537,6 +582,13 @@ impl LighthouseServiceProvider {
             order_by_override: None,
             where_operator: None,
             where_conditions_handlers: BTreeMap::new(),
+            guards_override: None,
+            auth_guards: BTreeMap::new(),
+            policy_instances: BTreeMap::new(),
+            gates: BTreeMap::new(),
+            query_policies: BTreeMap::new(),
+            query_cache_override: None,
+            cache_key_generator: None,
             app_env_override: None,
             upload_local_root: None,
             auto_discovery: true,
@@ -1030,6 +1082,96 @@ impl LighthouseServiceProvider {
         self
     }
 
+    /// Overrides the default authentication guard names checked by `@guard`.
+    #[must_use]
+    pub fn guards(mut self, guards: Vec<String>) -> Self {
+        self.guards_override = Some(guards);
+        self
+    }
+
+    /// Registers a custom [`AuthGuard`] implementation under its guard name.
+    #[must_use]
+    pub fn register_guard(mut self, guard: Arc<dyn AuthGuard>) -> Self {
+        self.auth_guards.insert(guard.name().to_owned(), guard);
+        self
+    }
+
+    /// Registers a closure-based async authentication guard under `name`.
+    #[must_use]
+    pub fn register_guard_fn<F>(mut self, name: impl Into<String>, handler: F) -> Self
+    where
+        F: for<'a> Fn(&'a dyn crate::execution::GraphQLContext) -> BoxGuardFuture<'a>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let name = name.into();
+        self.auth_guards
+            .insert(name.clone(), Arc::new(FnAuthGuard::new(name, Arc::new(handler))));
+        self
+    }
+
+    /// Explicitly registers a [`GraphQLPolicy`] instance under `name` (policy or model name).
+    #[must_use]
+    pub fn register_policy_instance(
+        mut self,
+        name: impl Into<String>,
+        policy: Arc<dyn GraphQLPolicy>,
+    ) -> Self {
+        self.policy_instances.insert(name.into(), policy);
+        self
+    }
+
+    /// Registers a named authorization gate ability callback.
+    #[must_use]
+    pub fn register_gate<F>(mut self, ability: impl Into<String>, callback: F) -> Self
+    where
+        F: for<'a> Fn(
+                Option<&'a AuthenticatedUser>,
+                Option<&'a (dyn Any + Send + Sync)>,
+                &'a Value,
+            ) -> BoxAccessFuture<'a>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.gates.insert(ability.into(), Arc::new(callback));
+        self
+    }
+
+    /// Registers a `@canQuery` query filter callback for `(model, ability)`.
+    #[must_use]
+    pub fn register_query_policy<F>(
+        mut self,
+        model: impl Into<String>,
+        ability: impl Into<String>,
+        callback: F,
+    ) -> Self
+    where
+        F: for<'a> Fn(Option<&'a AuthenticatedUser>, &'a Value) -> BoxQueryAuthFuture<'a>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.query_policies
+            .insert((model.into(), ability.into()), Arc::new(callback));
+        self
+    }
+
+    /// Overrides the shared [`QueryCache`] instance used for document and `@cache` caching.
+    #[must_use]
+    pub fn with_query_cache(mut self, cache: QueryCache) -> Self {
+        self.query_cache_override = Some(cache);
+        self
+    }
+
+    /// Overrides the [`CacheKeyAndTags`] generator used by `@cache` and `@clearCache`.
+    #[must_use]
+    pub fn with_cache_key_generator(mut self, generator: Arc<dyn CacheKeyAndTags>) -> Self {
+        self.cache_key_generator = Some(generator);
+        self
+    }
+
     /// Explicitly registers (or overrides) a named async field resolver.
     #[must_use]
     pub fn register_resolver<F, Fut>(mut self, name: impl Into<String>, resolver: F) -> Self
@@ -1249,6 +1391,33 @@ impl LighthouseServiceProvider {
                 .where_conditions_handlers
                 .insert(name.clone(), Arc::clone(handler));
         }
+        if let Some(guards) = &self.guards_override {
+            registry.guards = guards.clone();
+        } else if let Some(cfg) = &self.config_override {
+            registry.guards = cfg.guards.clone();
+        }
+        for (name, guard) in &self.auth_guards {
+            registry.auth_guards.insert(name.clone(), Arc::clone(guard));
+        }
+        for (name, policy) in &self.policy_instances {
+            registry
+                .policy_instances
+                .insert(name.clone(), Arc::clone(policy));
+        }
+        for (ability, gate) in &self.gates {
+            registry.gates.insert(ability.clone(), Arc::clone(gate));
+        }
+        for (key, cb) in &self.query_policies {
+            registry.query_policies.insert(key.clone(), Arc::clone(cb));
+        }
+        if let Some(cache) = &self.query_cache_override {
+            registry.query_cache = cache.clone();
+        } else if let Some(cfg) = &self.config_override {
+            registry.query_cache = QueryCache::new(cfg.query_cache.clone());
+        }
+        if let Some(generator) = &self.cache_key_generator {
+            registry.cache_key_generator = Arc::clone(generator);
+        }
         for (name, scalar) in &self.scalar_instances {
             registry
                 .scalar_instances
@@ -1310,6 +1479,10 @@ impl ServiceProvider for LighthouseServiceProvider {
         if let Some(ob) = &self.order_by_override {
             config.section_mut::<LighthouseConfig>().order_by = ob.clone();
         }
+
+        if let Some(guards) = &self.guards_override {
+            config.section_mut::<LighthouseConfig>().guards = guards.clone();
+        }
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -1336,9 +1509,16 @@ impl ServiceProvider for LighthouseServiceProvider {
         if self.order_by_override.is_none() {
             registry.order_by = cfg.order_by.clone();
         }
+        if self.guards_override.is_none() {
+            registry.guards = cfg.guards.clone();
+        }
+        if self.query_cache_override.is_none() {
+            registry.query_cache = QueryCache::new(cfg.query_cache.clone());
+        }
         app.instance(registry.mocks.clone());
         app.instance(registry.events.clone());
         app.instance(registry.rate_limiters.clone());
+        app.instance(registry.query_cache.clone());
         crate::http::register_graphql_endpoint(app, &registry);
         app.instance(registry);
     }

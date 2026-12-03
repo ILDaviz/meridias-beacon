@@ -14,19 +14,20 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use crate::error::{LighthouseError, Result};
 use crate::orm::{
     AggregateFunction, AggregateModelsLoader, AnnotatedObject, BatchKey, BatchLoaderRegistry,
-    CountModelsLoader, ErasedModel, LoadedRelation, ModelRegistry, ModelsLoader,
+    CountModelsLoader, ErasedModel, LoadedRelation, ModelFilter, ModelRegistry, ModelsLoader,
     PaginatedModelsLoader, QueryExtractContext, QuerySpec, RelationKind, RelationSpec,
-    ScopeInvocation, SimpleModelsLoader, extract_query_spec_with_context,
+    ScopeInvocation, SimpleModelsLoader, extract_query_spec_with_context, normalize_auth_user_id,
     resolve_where_conditions_into_spec,
 };
 use crate::pagination::{PaginationArgs, PaginationType};
+use crate::where_conditions::{HasCondition, WhereConditionNode};
 
 use super::arguments::{ArgumentSet, ArgumentSetFactory};
 use super::context::GraphQLContext;
 use super::executor::{collect_fields, is_field_visible, prepare_field_arguments, resolve_runtime_type};
 use super::schema::{
-    ArgumentMap, ExecutableSchema, directive_string_arg, directive_string_list_arg,
-    directive_usize_arg,
+    ArgumentMap, ExecutableSchema, QueryAuthContext, directive_string_arg,
+    directive_string_list_arg, directive_usize_arg,
 };
 use super::value::{GraphQLObject, ResolvedValue};
 
@@ -140,6 +141,27 @@ pub(crate) fn build_query_spec(
     target_model: Option<&Arc<dyn ErasedModel>>,
     include_relation_scopes: bool,
 ) -> Result<QuerySpec> {
+    build_query_spec_with_auth(
+        schema,
+        parent_type,
+        field,
+        arg_set,
+        target_model,
+        include_relation_scopes,
+        None,
+    )
+}
+
+/// Variant of [`build_query_spec`] also injecting `@whereAuth` and `@canQuery` constraints.
+pub(crate) fn build_query_spec_with_auth(
+    schema: &ExecutableSchema,
+    parent_type: Option<&str>,
+    field: &Field,
+    arg_set: &ArgumentSet,
+    target_model: Option<&Arc<dyn ErasedModel>>,
+    include_relation_scopes: bool,
+    query_auth: Option<&QueryAuthContext>,
+) -> Result<QuerySpec> {
     let where_handler = schema.where_conditions_handler()?;
     let primary_key = target_model.map_or("id", |m| m.primary_key());
     let ctx = QueryExtractContext {
@@ -178,6 +200,40 @@ pub(crate) fn build_query_spec(
             }
         }
     }
+    if let Some(qa) = query_auth {
+        if let (Some(uid), Some(where_auth)) = (&qa.where_auth_user_id, &qa.where_auth_directive) {
+            let uid_val = normalize_auth_user_id(uid);
+            if let Some(rel_name) = &where_auth.relation {
+                let target_col = if let Some(col_override) = &where_auth.column {
+                    col_override.clone()
+                } else if let Some(model) = target_model
+                    && let Some(rel_spec) = model.relation_spec(rel_name)
+                    && let Some(related_meta) = schema.models().get(&rel_spec.target)
+                {
+                    related_meta.primary_key().to_owned()
+                } else {
+                    "id".to_owned()
+                };
+                let leaf = WhereConditionNode::leaf(target_col, "EQ", Some(uid_val));
+                spec.where_conditions
+                    .push(WhereConditionNode::has(HasCondition::new(rel_name).with_condition(leaf)));
+            } else {
+                let column = where_auth
+                    .column
+                    .clone()
+                    .unwrap_or_else(|| "user_id".to_owned());
+                spec.filters.push(ModelFilter::Eq {
+                    column,
+                    value: uid_val,
+                });
+            }
+        }
+        for cond in &qa.can_query_conditions {
+            if !cond.is_empty() {
+                spec.where_conditions.push(cond.clone());
+            }
+        }
+    }
     if let Some(model) = target_model {
         resolve_where_conditions_into_spec(&mut spec, &where_handler, model.as_ref(), schema.models())?;
     }
@@ -212,6 +268,7 @@ pub(crate) async fn resolve_paginate_directive(
     paginate_dir: &Directive,
     argument_set: &ArgumentSet,
     args: &ArgumentMap,
+    query_auth: Option<&QueryAuthContext>,
 ) -> Result<ResolvedValue> {
     let pag_type = match super::schema::directive_enum_or_string_arg(paginate_dir, "type") {
         Some(raw) => PaginationType::from_graphql_name(&raw)?,
@@ -250,13 +307,14 @@ pub(crate) async fn resolve_paginate_directive(
         ))
     })?;
 
-    let spec = build_query_spec(
+    let spec = build_query_spec_with_auth(
         schema,
         Some("Query"),
         field,
         argument_set,
         Some(model),
         true,
+        query_auth,
     )?;
     model
         .fetch_paginated_with_models(&spec, &pag_args, schema.models())
@@ -334,18 +392,20 @@ fn build_relation_loader(
     kind: RelationKind,
     argument_set: &ArgumentSet,
     args: &ArgumentMap,
+    query_auth: Option<&QueryAuthContext>,
 ) -> Result<(String, Arc<dyn ModelsLoader>, String)> {
     let relation_name =
         directive_string_arg(rel_dir, "relation").unwrap_or_else(|| field.name.as_str().to_owned());
     let spec = resolve_relation_spec(schema, parent_model_name, field, &relation_name, kind);
     let target_model = schema.models().get(&spec.target);
-    let query_spec = build_query_spec(
+    let query_spec = build_query_spec_with_auth(
         schema,
         Some(graphql_parent_type),
         field,
         argument_set,
         target_model,
         true,
+        query_auth,
     )?;
 
     let pag_type_opt = super::schema::directive_enum_or_string_arg(rel_dir, "type")
@@ -398,6 +458,9 @@ fn try_preloaded_relation(
         || field.definition.directives.has("where")
         || field.definition.directives.has("scope")
         || field.definition.directives.has("builder")
+        || field.definition.directives.has("whereAuth")
+        || field.definition.directives.has("canQuery")
+        || field.definition.directives.has("can")
     {
         return None;
     }
@@ -419,6 +482,7 @@ pub(crate) async fn resolve_relation_directive(
     argument_set: &ArgumentSet,
     args: &ArgumentMap,
     batch_registry: Option<&BatchLoaderRegistry>,
+    query_auth: Option<&QueryAuthContext>,
 ) -> Result<ResolvedValue> {
     let ResolvedValue::Object(parent_obj) = parent else {
         return Err(LighthouseError::Execution(format!(
@@ -444,6 +508,7 @@ pub(crate) async fn resolve_relation_directive(
         kind,
         argument_set,
         args,
+        query_auth,
     )?;
 
     if let Some(preloaded) =
@@ -488,6 +553,7 @@ pub(crate) async fn resolve_relation_count_directive(
     argument_set: &ArgumentSet,
     args: &ArgumentMap,
     batch_registry: Option<&BatchLoaderRegistry>,
+    query_auth: Option<&QueryAuthContext>,
 ) -> Result<ResolvedValue> {
     let ResolvedValue::Object(parent_obj) = parent else {
         return Err(LighthouseError::Execution(format!(
@@ -505,13 +571,14 @@ pub(crate) async fn resolve_relation_count_directive(
         .unwrap_or("id");
     let spec = resolve_named_relation_spec(schema.models(), &parent_model_name, relation_name)?;
     let target_model = schema.models().get(&spec.target);
-    let query_spec = build_query_spec(
+    let query_spec = build_query_spec_with_auth(
         schema,
         Some(graphql_parent_type),
         field,
         argument_set,
         target_model,
         true,
+        query_auth,
     )?;
 
     let loader: Arc<dyn ModelsLoader> =
@@ -556,6 +623,7 @@ pub(crate) async fn resolve_relation_aggregate_directive(
     argument_set: &ArgumentSet,
     args: &ArgumentMap,
     batch_registry: Option<&BatchLoaderRegistry>,
+    query_auth: Option<&QueryAuthContext>,
 ) -> Result<ResolvedValue> {
     let ResolvedValue::Object(parent_obj) = parent else {
         return Err(LighthouseError::Execution(format!(
@@ -573,13 +641,14 @@ pub(crate) async fn resolve_relation_aggregate_directive(
         .unwrap_or("id");
     let spec = resolve_named_relation_spec(schema.models(), &parent_model_name, relation_name)?;
     let target_model = schema.models().get(&spec.target);
-    let query_spec = build_query_spec(
+    let query_spec = build_query_spec_with_auth(
         schema,
         Some(graphql_parent_type),
         field,
         argument_set,
         target_model,
         true,
+        query_auth,
     )?;
 
     let loader: Arc<dyn ModelsLoader> = Arc::new(AggregateModelsLoader::new(
@@ -1000,6 +1069,26 @@ fn prime_object_cohort<'a>(
                     continue;
                 }
 
+                // Skip pre-priming when auth/policy/cache directives require per-field checks first.
+                let has_auth_or_cache_directive = sub_field.definition.directives.iter().any(|d| {
+                    matches!(
+                        d.name.as_str(),
+                        "guard"
+                            | "auth"
+                            | "whereAuth"
+                            | "can"
+                            | "canFind"
+                            | "canModel"
+                            | "canQuery"
+                            | "canResolved"
+                            | "canRoot"
+                            | "cache"
+                    )
+                });
+                if has_auth_or_cache_directive {
+                    continue;
+                }
+
                 // 3. Sub-field is one of the 11 relation directives (`@belongsTo` .. `@morphedByMany`)
                 if let Some((rel_dir, kind)) = find_relation_directive(&sub_field.definition.directives)
                 {
@@ -1032,6 +1121,7 @@ fn prime_object_cohort<'a>(
                         kind,
                         &arg_set,
                         &args,
+                        None,
                     )?;
 
                     // Partition cohort into parents that already have a valid preloaded value on
