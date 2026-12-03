@@ -263,6 +263,20 @@ fn validate_field_directive(
             validate_where_directive_args(dir, coord)
         }
         "bind" => validate_bind_directive_args(dir, coord),
+        "create" | "update" | "upsert" => validate_single_model_mutation_directive(schema, dir, field_ty, coord),
+        "createMany" | "updateMany" | "upsertMany" => {
+            validate_many_model_mutation_directive(schema, dir, field_ty, coord)
+        }
+        "delete" => {
+            validate_non_empty_optional_string(dir, "model", coord)?;
+            validate_non_empty_optional_string(dir, "relation", coord)?;
+            validate_object_return_type(schema, field_ty, "@delete", coord)
+        }
+        "restore" | "forceDelete" => {
+            validate_non_empty_optional_string(dir, "model", coord)?;
+            validate_object_return_type(schema, field_ty, &format!("@{}", dir.name), coord)
+        }
+        "softDeletes" => Ok(()),
         _ => Ok(()),
     }
 }
@@ -316,6 +330,29 @@ fn validate_arg_or_input_directive(
         "scope" => validate_non_empty_optional_string(dir, "name", coord),
         "builder" => validate_non_empty_required_string(dir, "method", coord),
         "bind" => validate_bind_directive_args(dir, coord),
+        "create" | "update" | "upsert" | "delete" => {
+            validate_non_empty_optional_string(dir, "model", coord)?;
+            validate_non_empty_optional_string(dir, "relation", coord)
+        }
+        "createMany" | "updateMany" | "upsertMany" => {
+            validate_non_empty_optional_string(dir, "model", coord)?;
+            validate_non_empty_optional_string(dir, "relation", coord)?;
+            if !ASTHelper::is_list(ty) {
+                return Err(LighthouseError::directive(format!(
+                    "@{} on `{coord}` requires a list input type",
+                    dir.name
+                )));
+            }
+            Ok(())
+        }
+        "trashed" => {
+            if ASTHelper::is_list(ty) || ASTHelper::unwrap_named_type(ty) != "Trashed" {
+                return Err(LighthouseError::directive(format!(
+                    "@trashed on `{coord}` requires the `Trashed` enum type"
+                )));
+            }
+            Ok(())
+        }
         "upload" => validate_non_empty_optional_string(dir, "disk", coord),
         "sanitize" => validate_sanitize_directive(dir, coord),
         "rules" => {
@@ -694,6 +731,40 @@ fn validate_sanitize_directive(dir: &Directive, coord: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+fn validate_single_model_mutation_directive(
+    schema: &Schema,
+    dir: &Directive,
+    field_ty: &apollo_compiler::ast::Type,
+    coord: &str,
+) -> Result<()> {
+    validate_non_empty_optional_string(dir, "model", coord)?;
+    validate_non_empty_optional_string(dir, "relation", coord)?;
+    if ASTHelper::is_list(field_ty) {
+        return Err(LighthouseError::directive(format!(
+            "@{} on `{coord}` cannot return a list type (use @{}Many for lists)",
+            dir.name, dir.name
+        )));
+    }
+    validate_object_return_type(schema, field_ty, &format!("@{}", dir.name), coord)
+}
+
+fn validate_many_model_mutation_directive(
+    schema: &Schema,
+    dir: &Directive,
+    field_ty: &apollo_compiler::ast::Type,
+    coord: &str,
+) -> Result<()> {
+    validate_non_empty_optional_string(dir, "model", coord)?;
+    validate_non_empty_optional_string(dir, "relation", coord)?;
+    if !ASTHelper::is_list(field_ty) {
+        return Err(LighthouseError::directive(format!(
+            "@{} on `{coord}` requires a list return type",
+            dir.name
+        )));
+    }
+    validate_object_return_type(schema, field_ty, &format!("@{}", dir.name), coord)
 }
 
 fn validate_object_return_type(

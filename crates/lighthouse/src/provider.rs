@@ -283,6 +283,8 @@ pub struct LighthouseRegistry {
     pub pagination: PaginationConfig,
     /// Whether relation batch loading (anti-N+1) is enabled.
     pub batchload_relations: bool,
+    /// Whether ORM mutations execute atomically inside a database transaction (`true` by default).
+    pub transactional_mutations: bool,
     /// Registered policies keyed by exact name.
     pub policies: BTreeMap<String, ComponentEntry>,
     /// Registered directives keyed by exact name.
@@ -346,6 +348,7 @@ impl Default for LighthouseRegistry {
             paginated_builders: BTreeMap::new(),
             pagination: PaginationConfig::default(),
             batchload_relations: true,
+            transactional_mutations: true,
             policies: BTreeMap::new(),
             directives: BTreeMap::new(),
             scalars: BTreeMap::new(),
@@ -431,6 +434,7 @@ pub struct LighthouseServiceProvider {
     security_override: Option<SecurityConfig>,
     pagination_override: Option<PaginationConfig>,
     batchload_relations_override: Option<bool>,
+    transactional_mutations_override: Option<bool>,
     app_env_override: Option<String>,
     upload_local_root: Option<PathBuf>,
     auto_discovery: bool,
@@ -500,6 +504,7 @@ impl LighthouseServiceProvider {
             security_override: None,
             pagination_override: None,
             batchload_relations_override: None,
+            transactional_mutations_override: None,
             app_env_override: None,
             upload_local_root: None,
             auto_discovery: true,
@@ -830,6 +835,13 @@ impl LighthouseServiceProvider {
         self
     }
 
+    /// Enables or disables automatic database transactions around ORM mutations (`true` by default).
+    #[must_use]
+    pub fn transactional_mutations(mut self, enabled: bool) -> Self {
+        self.transactional_mutations_override = Some(enabled);
+        self
+    }
+
     /// Explicitly registers (or overrides) a policy component.
     #[must_use]
     pub fn register_policy<P: RegisteredPolicy>(mut self) -> Self {
@@ -1106,6 +1118,11 @@ impl LighthouseServiceProvider {
         } else if let Some(cfg) = &self.config_override {
             registry.batchload_relations = cfg.batchload_relations;
         }
+        if let Some(tm) = self.transactional_mutations_override {
+            registry.transactional_mutations = tm;
+        } else if let Some(cfg) = &self.config_override {
+            registry.transactional_mutations = cfg.transactional_mutations;
+        }
         for entry in &self.policies {
             registry.policies.insert(entry.name.clone(), entry.clone());
         }
@@ -1193,6 +1210,10 @@ impl ServiceProvider for LighthouseServiceProvider {
         if let Some(batchload) = self.batchload_relations_override {
             config.section_mut::<LighthouseConfig>().batchload_relations = batchload;
         }
+
+        if let Some(transactional) = self.transactional_mutations_override {
+            config.section_mut::<LighthouseConfig>().transactional_mutations = transactional;
+        }
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -1209,6 +1230,9 @@ impl ServiceProvider for LighthouseServiceProvider {
         }
         if self.batchload_relations_override.is_none() {
             registry.batchload_relations = cfg.batchload_relations;
+        }
+        if self.transactional_mutations_override.is_none() {
+            registry.transactional_mutations = cfg.transactional_mutations;
         }
         app.instance(registry.mocks.clone());
         app.instance(registry.events.clone());

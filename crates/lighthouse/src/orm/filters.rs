@@ -7,6 +7,7 @@ use apollo_compiler::{Node, ast};
 use laravel::db::{Builder, Condition, Value as DbValue, col};
 use serde_json::Value as JsonValue;
 
+use crate::directives::TrashedMode;
 use crate::error::{LighthouseError, Result};
 use crate::execution::{Argument, ArgumentSet, directive_string_arg, directive_string_list_arg};
 
@@ -142,6 +143,8 @@ pub struct QuerySpec {
     pub excluded_global_scopes: Vec<String>,
     /// Whether global scopes are enabled (`false` when bare `@withoutGlobalScopes` is applied).
     pub include_all_global_scopes: bool,
+    /// Soft-delete visibility filter (`WITHOUT` by default; `WITH` or `ONLY` via `@trashed` / `@softDeletes`).
+    pub trashed: TrashedMode,
 }
 
 impl Default for QuerySpec {
@@ -151,7 +154,7 @@ impl Default for QuerySpec {
 }
 
 impl QuerySpec {
-    /// Creates an empty [`QuerySpec`] with all global scopes enabled.
+    /// Creates an empty [`QuerySpec`] with all global scopes enabled and `TrashedMode::Without`.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -161,7 +164,15 @@ impl QuerySpec {
             builders: Vec::new(),
             excluded_global_scopes: Vec::new(),
             include_all_global_scopes: true,
+            trashed: TrashedMode::Without,
         }
+    }
+
+    /// Sets the soft-delete visibility filter ([`TrashedMode`]).
+    #[must_use]
+    pub const fn with_trashed(mut self, trashed: TrashedMode) -> Self {
+        self.trashed = trashed;
+        self
     }
 
     /// Appends a [`ModelFilter`].
@@ -427,7 +438,8 @@ pub fn extract_query_spec(
         }
     }
 
-    extract_from_argument_set(&mut spec, arg_set, primary_key)?;
+    let has_soft_deletes = field_directives.iter().any(|d| d.name == "softDeletes");
+    extract_from_argument_set(&mut spec, arg_set, primary_key, has_soft_deletes)?;
     Ok(spec)
 }
 
@@ -435,9 +447,10 @@ fn extract_from_argument_set(
     spec: &mut QuerySpec,
     arg_set: &ArgumentSet,
     primary_key: &str,
+    has_soft_deletes: bool,
 ) -> Result<()> {
     for arg in arg_set.arguments.values() {
-        extract_from_argument(spec, arg, primary_key)?;
+        extract_from_argument(spec, arg, primary_key, has_soft_deletes)?;
     }
     Ok(())
 }
@@ -446,6 +459,7 @@ fn extract_from_argument(
     spec: &mut QuerySpec,
     arg: &Argument,
     primary_key: &str,
+    has_soft_deletes: bool,
 ) -> Result<()> {
     let default_col = arg
         .directive("rename")
@@ -453,6 +467,14 @@ fn extract_from_argument(
         .unwrap_or_else(|| arg.name.clone());
 
     let val = arg.to_json();
+
+    // Honor `trashed: Trashed` argument when `@softDeletes` is present on the field even if `@trashed` wasn't manually written.
+    if has_soft_deletes && arg.name == "trashed" && !arg.has_directive("trashed") && !val.is_null() {
+        let raw = json_to_string(&val).ok_or_else(|| {
+            LighthouseError::directive("`trashed` argument expects a Trashed enum value.")
+        })?;
+        spec.trashed = TrashedMode::from_graphql_name(&raw)?;
+    }
 
     for dir in &arg.directives {
         match dir.name.as_str() {
@@ -624,6 +646,18 @@ fn extract_from_argument(
                     value: bound_val,
                 });
             }
+            "trashed" => {
+                if val.is_null() {
+                    continue;
+                }
+                let raw = json_to_string(&val).ok_or_else(|| {
+                    LighthouseError::directive(format!(
+                        "@trashed on argument `{}` expects a Trashed enum value (ONLY, WITH, or WITHOUT).",
+                        arg.name
+                    ))
+                })?;
+                spec.trashed = TrashedMode::from_graphql_name(&raw)?;
+            }
             _ => {}
         }
     }
@@ -637,7 +671,7 @@ fn extract_from_argument(
         )
     });
     if !consumed_nested && let Some(nested) = &arg.nested {
-        extract_from_argument_set(spec, nested, primary_key)?;
+        extract_from_argument_set(spec, nested, primary_key, false)?;
     }
 
     Ok(())

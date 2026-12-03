@@ -3,6 +3,7 @@
 pub mod arguments;
 pub mod contracts;
 pub mod mock;
+pub mod soft_deletes;
 pub mod types;
 pub mod upload;
 
@@ -19,6 +20,10 @@ pub use contracts::{
     TransformArgsDirective, TypeMiddleware, TypeResolver, TypeValue,
 };
 pub use mock::{MockCall, MockDirective, MockResolverFn, MockResolverService};
+pub use soft_deletes::{
+    SOFT_DELETES_DIRECTIVE_SDL, SoftDeletesDirective, SoftDeletesManipulator,
+    TRASHED_DIRECTIVE_SDL, TrashedDirective, TrashedMode,
+};
 pub use types::{
     ClientDirective, ClientDirectiveLocation, DeprecatedDirective, DeprecatedKind, DeprecatedUsage,
     DetectDeprecatedUsage, EnumDirective, EventDirective, FieldDirective, HideDirective,

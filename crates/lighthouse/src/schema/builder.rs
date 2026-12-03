@@ -8,6 +8,7 @@ use apollo_compiler::Schema;
 use apollo_compiler::validation::Valid;
 
 use crate::ast::{ASTBuilder, ASTCache, CachedAST, DocumentAST};
+use crate::directives::soft_deletes::SoftDeletesManipulator;
 use crate::error::Result;
 use crate::execution::ExecutableSchema;
 use crate::pagination::PaginationManipulator;
@@ -165,6 +166,7 @@ impl SchemaBuilder {
         let mut document = DocumentAST::from_sdl(stitched_sdl)?;
 
         let mut ast_builder = ASTBuilder::new();
+        SoftDeletesManipulator::new().register_on_builder(&mut ast_builder);
         PaginationManipulator::from_config(&self.registry.pagination)
             .register_on_builder(&mut ast_builder);
         self.locator.populate_ast_builder(&mut ast_builder);

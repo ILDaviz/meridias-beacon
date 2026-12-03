@@ -172,6 +172,9 @@ impl GraphQLService {
                                 || config.security.disable_introspection,
                         };
                         compiled.set_security(effective_security);
+                        if !config.transactional_mutations && registry.transactional_mutations {
+                            compiled.set_transactional_mutations(false);
+                        }
                         if !configured_handlers.is_empty() {
                             compiled.set_error_handlers(configured_handlers);
                         }

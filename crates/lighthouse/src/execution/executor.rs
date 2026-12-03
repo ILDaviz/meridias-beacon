@@ -50,7 +50,8 @@ use super::value::{Resolved, ResolvedValue};
 use super::schema::{directive_bool_arg, directive_enum_or_string_arg};
 #[cfg(feature = "database")]
 use crate::orm::{
-    AggregateFunction, BatchLoaderRegistry, ErasedModel, ModelBinding, extract_query_spec,
+    AggregateFunction, BatchLoaderRegistry, ErasedModel, ExistenceAction, ModelBinding,
+    ModifyModelExistenceDirective, ResolveNested, TransactionalMutations, extract_query_spec,
     resolve_bindings,
 };
 
@@ -951,6 +952,139 @@ async fn resolve_terminal_field(
             ))));
         }
     }
+
+    // 4b. Fase 7 ORM mutation & soft-delete existence directives
+    #[cfg(feature = "database")]
+    {
+        if let Some(create_dir) = field.definition.directives.get("create") {
+            return Resolved::sync(
+                resolve_nested_single_mutation(
+                    schema,
+                    field,
+                    create_dir,
+                    &argument_set,
+                    SingleMutationKind::Create,
+                )
+                .await,
+            );
+        }
+        if let Some(create_many_dir) = field.definition.directives.get("createMany") {
+            return Resolved::sync(
+                resolve_nested_many_mutation(
+                    schema,
+                    field,
+                    create_many_dir,
+                    &argument_set,
+                    ManyMutationOp::Create,
+                )
+                .await,
+            );
+        }
+        if let Some(update_dir) = field.definition.directives.get("update") {
+            return Resolved::sync(
+                resolve_nested_single_mutation(
+                    schema,
+                    field,
+                    update_dir,
+                    &argument_set,
+                    SingleMutationKind::Update,
+                )
+                .await,
+            );
+        }
+        if let Some(update_many_dir) = field.definition.directives.get("updateMany") {
+            return Resolved::sync(
+                resolve_nested_many_mutation(
+                    schema,
+                    field,
+                    update_many_dir,
+                    &argument_set,
+                    ManyMutationOp::Update,
+                )
+                .await,
+            );
+        }
+        if let Some(upsert_dir) = field.definition.directives.get("upsert") {
+            return Resolved::sync(
+                resolve_nested_single_mutation(
+                    schema,
+                    field,
+                    upsert_dir,
+                    &argument_set,
+                    SingleMutationKind::Upsert,
+                )
+                .await,
+            );
+        }
+        if let Some(upsert_many_dir) = field.definition.directives.get("upsertMany") {
+            return Resolved::sync(
+                resolve_nested_many_mutation(
+                    schema,
+                    field,
+                    upsert_many_dir,
+                    &argument_set,
+                    ManyMutationOp::Upsert,
+                )
+                .await,
+            );
+        }
+        if let Some(delete_dir) = field.definition.directives.get("delete") {
+            return Resolved::sync(
+                resolve_existence_directive(
+                    schema,
+                    field,
+                    delete_dir,
+                    ExistenceAction::Delete,
+                    &args,
+                )
+                .await,
+            );
+        }
+        if let Some(restore_dir) = field.definition.directives.get("restore") {
+            return Resolved::sync(
+                resolve_existence_directive(
+                    schema,
+                    field,
+                    restore_dir,
+                    ExistenceAction::Restore,
+                    &args,
+                )
+                .await,
+            );
+        }
+        if let Some(force_delete_dir) = field.definition.directives.get("forceDelete") {
+            return Resolved::sync(
+                resolve_existence_directive(
+                    schema,
+                    field,
+                    force_delete_dir,
+                    ExistenceAction::ForceDelete,
+                    &args,
+                )
+                .await,
+            );
+        }
+    }
+    #[cfg(not(feature = "database"))]
+    if let Some(mut_dir) = field.definition.directives.iter().find(|d| {
+        matches!(
+            d.name.as_str(),
+            "create"
+                | "createMany"
+                | "update"
+                | "updateMany"
+                | "upsert"
+                | "upsertMany"
+                | "delete"
+                | "restore"
+                | "forceDelete"
+        )
+    }) {
+        return Resolved::sync(Err(LighthouseError::directive(format!(
+            "@{} on field `{}` requires the `database` feature on `lighthouse`",
+            mut_dir.name, field.name
+        ))));
+    }
     #[cfg(feature = "database")]
     if let Some((rel_dir, rel_kind)) =
         super::batching::find_relation_directive(&field.definition.directives)
@@ -1165,13 +1299,15 @@ pub(super) async fn prepare_field_arguments(
     )
     .await?;
 
-    // Sync ArgumentSet with transformed_map while keeping directive/type metadata where keys align.
+    // Sync ArgumentSet with transformed_map while keeping directive/type metadata where keys align,
+    // lifting child Argument metadata from `@spread` arguments so nested input directives survive.
+    let mut prev_pool = flatten_spread_arguments(&mut set);
     let mut synced = ArgumentSet {
         arguments: BTreeMap::new(),
         directives: set.directives.clone(),
     };
     for (k, v) in transformed_map {
-        if let Some(mut existing) = take_matching_argument(&mut set.arguments, &k) {
+        if let Some(mut existing) = take_matching_argument(&mut prev_pool, &k) {
             sync_argument_value(&mut existing, v);
             synced.arguments.insert(k, existing);
         } else {
@@ -1190,6 +1326,22 @@ pub(super) async fn prepare_field_arguments(
     }
 
     Ok(synced)
+}
+
+fn flatten_spread_arguments(set: &mut ArgumentSet) -> BTreeMap<String, Argument> {
+    let mut pool = BTreeMap::new();
+    for (k, mut arg) in std::mem::take(&mut set.arguments) {
+        if arg.directive("spread").is_some()
+            && let Some(mut nested) = arg.nested.take()
+        {
+            for (nk, narg) in flatten_spread_arguments(&mut nested) {
+                pool.insert(nk, narg);
+            }
+        } else {
+            pool.insert(k, arg);
+        }
+    }
+    pool
 }
 
 fn take_matching_argument(prev: &mut BTreeMap<String, Argument>, key: &str) -> Option<Argument> {
@@ -1232,7 +1384,7 @@ fn sync_argument_value(arg: &mut Argument, value: JsonValue) {
 }
 
 fn sync_argument_set_from_map(set: &mut ArgumentSet, map: &JsonMap<String, JsonValue>) {
-    let mut prev = std::mem::take(&mut set.arguments);
+    let mut prev = flatten_spread_arguments(set);
     for (k, v) in map {
         if let Some(mut existing) = take_matching_argument(&mut prev, k) {
             sync_argument_value(&mut existing, v.clone());
@@ -1516,6 +1668,140 @@ async fn resolve_aggregate_directive(
     let spec = extract_query_spec(&field.definition.directives, argument_set, model.primary_key())?;
     let value = model.fetch_aggregate(function, &column, &spec).await?;
     Ok(ResolvedValue::from_json(value))
+}
+
+#[cfg(feature = "database")]
+#[derive(Debug, Clone, Copy)]
+enum SingleMutationKind {
+    Create,
+    Update,
+    Upsert,
+}
+
+#[cfg(feature = "database")]
+#[derive(Debug, Clone, Copy)]
+enum ManyMutationOp {
+    Create,
+    Update,
+    Upsert,
+}
+
+#[cfg(feature = "database")]
+fn extract_single_mutation_payload(
+    model: &dyn ErasedModel,
+    argument_set: &ArgumentSet,
+) -> JsonMap<String, JsonValue> {
+    let normalized = ResolveNested::normalize_argument_set(argument_set);
+    if normalized.len() == 1
+        && let Some((key, JsonValue::Object(inner))) = normalized.iter().next()
+        && !model.columns().iter().any(|c| c.name == *key)
+        && model.relation_spec(key).is_none()
+    {
+        return inner.clone();
+    }
+    normalized
+}
+
+#[cfg(feature = "database")]
+fn extract_many_mutation_payloads(
+    directive_name: &str,
+    field: &Field,
+    argument_set: &ArgumentSet,
+) -> Result<Vec<JsonMap<String, JsonValue>>> {
+    let normalized = ResolveNested::normalize_argument_set(argument_set);
+    let array = ["input", "inputs", "data"]
+        .into_iter()
+        .find_map(|key| normalized.get(key).and_then(JsonValue::as_array))
+        .or_else(|| normalized.values().find_map(JsonValue::as_array))
+        .ok_or_else(|| {
+            LighthouseError::Execution(format!(
+                "@{directive_name} on field `{}` requires a list of input objects",
+                field.name
+            ))
+        })?;
+
+    let mut payloads = Vec::with_capacity(array.len());
+    for item in array {
+        match item {
+            JsonValue::Object(map) => payloads.push(map.clone()),
+            other => {
+                return Err(LighthouseError::Execution(format!(
+                    "@{directive_name} on field `{}` expects an array of input objects, got {other}",
+                    field.name
+                )));
+            }
+        }
+    }
+    Ok(payloads)
+}
+
+#[cfg(feature = "database")]
+async fn resolve_nested_single_mutation(
+    schema: &ExecutableSchema,
+    field: &Field,
+    directive: &apollo_compiler::ast::Directive,
+    argument_set: &ArgumentSet,
+    kind: SingleMutationKind,
+) -> Result<ResolvedValue> {
+    let model = resolve_model_for_directive(schema, field, directive, true)?;
+    let payload = extract_single_mutation_payload(model.as_ref(), argument_set);
+    let tx = TransactionalMutations::new(schema.effective_transactional_mutations());
+    let obj = match kind {
+        SingleMutationKind::Create => {
+            ResolveNested::create(schema.models(), model.as_ref(), &payload, &tx).await?
+        }
+        SingleMutationKind::Update => {
+            ResolveNested::update(schema.models(), model.as_ref(), &payload, &tx).await?
+        }
+        SingleMutationKind::Upsert => {
+            ResolveNested::upsert(schema.models(), model.as_ref(), &payload, None, &tx).await?
+        }
+    };
+    Ok(ResolvedValue::Object(obj))
+}
+
+#[cfg(feature = "database")]
+async fn resolve_nested_many_mutation(
+    schema: &ExecutableSchema,
+    field: &Field,
+    directive: &apollo_compiler::ast::Directive,
+    argument_set: &ArgumentSet,
+    op: ManyMutationOp,
+) -> Result<ResolvedValue> {
+    let model = resolve_model_for_directive(schema, field, directive, true)?;
+    let payloads = extract_many_mutation_payloads(directive.name.as_str(), field, argument_set)?;
+    let tx = TransactionalMutations::new(schema.effective_transactional_mutations());
+    let objs = match op {
+        ManyMutationOp::Create => {
+            ResolveNested::create_many(schema.models(), model.as_ref(), &payloads, &tx).await?
+        }
+        ManyMutationOp::Update => {
+            ResolveNested::update_many(schema.models(), model.as_ref(), &payloads, &tx).await?
+        }
+        ManyMutationOp::Upsert => {
+            ResolveNested::upsert_many(schema.models(), model.as_ref(), &payloads, None, &tx).await?
+        }
+    };
+    Ok(ResolvedValue::List(
+        objs.into_iter().map(ResolvedValue::Object).collect(),
+    ))
+}
+
+#[cfg(feature = "database")]
+async fn resolve_existence_directive(
+    schema: &ExecutableSchema,
+    field: &Field,
+    directive: &apollo_compiler::ast::Directive,
+    action: ExistenceAction,
+    args: &ArgumentMap,
+) -> Result<ResolvedValue> {
+    let model = resolve_model_for_directive(schema, field, directive, true)?;
+    let global_id = directive_bool_arg(directive, "globalId").unwrap_or(false);
+    let returns_list = matches!(field.ty(), AstType::List(_) | AstType::NonNullList(_));
+    let tx = TransactionalMutations::new(schema.effective_transactional_mutations());
+    ModifyModelExistenceDirective::new(action, global_id)
+        .execute_from_args(model.as_ref(), args, None, returns_list, &tx)
+        .await
 }
 
 #[cfg(not(feature = "database"))]

@@ -6,8 +6,8 @@
 
 | Area | Totale in `nuwave/lighthouse` | Stato |
 | :--- | :--- | :--- |
-| Fasi di sviluppo | 13 fasi (Fase 0 → Fase 12) + Milestone 0.5 (Vertical Slice ORM) | 8 / 14 |
-| Direttive SDL built-in | **119 direttive** | 70 / 119 |
+| Fasi di sviluppo | 13 fasi (Fase 0 → Fase 12) + Milestone 0.5 (Vertical Slice ORM) | 9 / 14 |
+| Direttive SDL built-in | **119 direttive** | 81 / 119 |
 | Eventi lifecycle | 12 eventi (`StartRequest` → `EndRequest`) | 12 / 12 |
 | Scalari built-in | 6 scalari (`Date`, `DateTime`, `DateTimeTz`, `DateTimeUtc`, `Upload`, `DateScalar` base) | 6 / 6 |
 | Comandi CLI (`lighthouse:*`) | 16 comandi eseguibili + generatori base & stubs | 0 / 16 |
@@ -282,28 +282,28 @@
 
 ## Fase 7 — Mutations ORM, Nested Mutations & Soft Deletes
 
-- [ ] **Direttive Mutation ORM**
-  - [ ] `@create` (`SaveModel`)
-  - [ ] `@createMany` (`ManyModelMutationDirective`)
-  - [ ] `@update` (`UpdateModel`)
-  - [ ] `@updateMany`
-  - [ ] `@upsert` (`UpsertModel`)
-  - [ ] `@upsertMany`
-  - [ ] `@delete` (`ModifyModelExistenceDirective`, supporto singolo ID o array di ID, `globalId`)
-  - [ ] `TransactionalMutations` (esecuzione atomica su transazione `laravel::db`, rollback automatico su errore in qualsiasi nested step)
-- [ ] **Nested Mutations (`Execution/Arguments`)**
-  - [ ] `ResolveNested` & `DelegatesPreSaveArguments`
-  - [ ] `NestedBelongsTo` (`create`, `update`, `upsert`, `connect`, `disconnect`, `delete`)
-  - [ ] `NestedOneToOne` (`create`, `update`, `upsert`, `delete`)
-  - [ ] `NestedOneToMany` (`create`, `update`, `upsert`, `delete`, `connect`, `disconnect`, `sync`)
-  - [ ] `NestedManyToMany` (`create`, `update`, `upsert`, `delete`, `connect`, `disconnect`, `sync`, `syncWithoutDetaching`, colonne pivot)
-  - [ ] `NestedMorphTo` (`connect`, `disconnect`)
-- [ ] **Soft Deletes**
-  - [ ] `@softDeletes` (aggiunge automaticamente argomento `trashed: Trashed` al campo)
-  - [ ] `@trashed` (filtro esplicito `WITH`, `WITHOUT`, `ONLY`)
-  - [ ] `@restore` (ripristino record soft-deleted)
-  - [ ] `@forceDelete` (eliminazione definitiva anche se soft-deleted)
-- [ ] **Criterio di completamento Fase 7**: Test transazionali (incluso rollback su fallimento nested), test per tutte le operazioni nested (`connect`/`sync`/`upsert`/pivot) e test ciclo completo soft-delete → restore → forceDelete.
+- [x] **Direttive Mutation ORM**
+  - [x] `@create` (`SaveModel`)
+  - [x] `@createMany` (`ManyModelMutationDirective`)
+  - [x] `@update` (`UpdateModel`)
+  - [x] `@updateMany`
+  - [x] `@upsert` (`UpsertModel`)
+  - [x] `@upsertMany`
+  - [x] `@delete` (`ModifyModelExistenceDirective`, supporto singolo ID o array di ID, `globalId`)
+  - [x] `TransactionalMutations` (esecuzione atomica su transazione `laravel::db`, rollback automatico su errore in qualsiasi nested step)
+- [x] **Nested Mutations (`Execution/Arguments`)**
+  - [x] `ResolveNested` & `DelegatesPreSaveArguments`
+  - [x] `NestedBelongsTo` (`create`, `update`, `upsert`, `connect`, `disconnect`, `delete`)
+  - [x] `NestedOneToOne` (`create`, `update`, `upsert`, `delete`)
+  - [x] `NestedOneToMany` (`create`, `update`, `upsert`, `delete`, `connect`, `disconnect`, `sync`)
+  - [x] `NestedManyToMany` (`create`, `update`, `upsert`, `delete`, `connect`, `disconnect`, `sync`, `syncWithoutDetaching`, colonne pivot)
+  - [x] `NestedMorphTo` (`connect`, `disconnect`)
+- [x] **Soft Deletes**
+  - [x] `@softDeletes` (aggiunge automaticamente argomento `trashed: Trashed` al campo)
+  - [x] `@trashed` (filtro esplicito `WITH`, `WITHOUT`, `ONLY`)
+  - [x] `@restore` (ripristino record soft-deleted)
+  - [x] `@forceDelete` (eliminazione definitiva anche se soft-deleted)
+- [x] **Criterio di completamento Fase 7**: Test transazionali (incluso rollback su fallimento nested), test per tutte le operazioni nested (`connect`/`sync`/`upsert`/pivot) e test ciclo completo soft-delete → restore → forceDelete.
 
 ---
 
@@ -505,17 +505,17 @@
 - [x] `@lazyLoad` (Fase 6)
 
 ### 5. Mutations & Soft Deletes (11)
-- [ ] `@create` (Fase 7)
-- [ ] `@createMany` (Fase 7)
-- [ ] `@update` (Fase 7)
-- [ ] `@updateMany` (Fase 7)
-- [ ] `@upsert` (Fase 7)
-- [ ] `@upsertMany` (Fase 7)
-- [ ] `@delete` (Fase 7)
-- [ ] `@softDeletes` (Fase 7)
-- [ ] `@trashed` (Fase 7)
-- [ ] `@restore` (Fase 7)
-- [ ] `@forceDelete` (Fase 7)
+- [x] `@create` (Fase 7)
+- [x] `@createMany` (Fase 7)
+- [x] `@update` (Fase 7)
+- [x] `@updateMany` (Fase 7)
+- [x] `@upsert` (Fase 7)
+- [x] `@upsertMany` (Fase 7)
+- [x] `@delete` (Fase 7)
+- [x] `@softDeletes` (Fase 7)
+- [x] `@trashed` (Fase 7)
+- [x] `@restore` (Fase 7)
+- [x] `@forceDelete` (Fase 7)
 
 ### 6. Tipi, Risoluzione, Visibilità & File (12)
 - [x] `@scalar` (Fase 3)

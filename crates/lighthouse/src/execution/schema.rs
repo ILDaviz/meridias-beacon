@@ -18,6 +18,7 @@ use crate::ast::{ASTBuilder, DocumentAST};
 use crate::config::{LighthouseConfig, NamespacesConfig, PaginationConfig, SecurityConfig};
 use crate::directives::contracts::{ComplexityResolverDirective, FieldMiddleware, TypeResolver};
 use crate::directives::mock::MockResolverService;
+use crate::directives::soft_deletes::SoftDeletesManipulator;
 use crate::directives::types::{ClientDirective, DetectDeprecatedUsage, ScalarDirective};
 use crate::error::{LighthouseError, Result};
 use crate::events::LifecycleEventBus;
@@ -136,6 +137,8 @@ pub struct ExecutableSchema {
     pagination: PaginationConfig,
     pagination_overridden: bool,
     batchload_relations: bool,
+    transactional_mutations: bool,
+    transactional_mutations_overridden: bool,
     mocks: MockResolverService,
     events: LifecycleEventBus,
     deprecated_usage: DetectDeprecatedUsage,
@@ -233,6 +236,8 @@ impl ExecutableSchema {
             pagination: registry.pagination.clone(),
             pagination_overridden: false,
             batchload_relations: registry.batchload_relations,
+            transactional_mutations: registry.transactional_mutations,
+            transactional_mutations_overridden: false,
             mocks: registry.mocks.clone(),
             events: registry.events.clone(),
             deprecated_usage: DetectDeprecatedUsage::new(),
@@ -283,6 +288,8 @@ impl ExecutableSchema {
             pagination: PaginationConfig::default(),
             pagination_overridden: false,
             batchload_relations: true,
+            transactional_mutations: true,
+            transactional_mutations_overridden: false,
             mocks: MockResolverService::new(),
             events: LifecycleEventBus::new(),
             deprecated_usage: DetectDeprecatedUsage::new(),
@@ -487,6 +494,32 @@ impl ExecutableSchema {
             return cfg.batchload_relations;
         }
         self.batchload_relations
+    }
+
+    /// Sets whether ORM mutation directives run inside a database transaction.
+    pub fn set_transactional_mutations(&mut self, enabled: bool) {
+        self.transactional_mutations = enabled;
+        self.transactional_mutations_overridden = true;
+    }
+
+    /// Returns whether transactional mutations are enabled on this schema.
+    #[must_use]
+    pub const fn transactional_mutations(&self) -> bool {
+        self.transactional_mutations
+    }
+
+    /// Returns whether ORM mutation directives should run inside a database transaction
+    /// (falling back to the active Laravel app's `LighthouseConfig::transactional_mutations`
+    /// when not explicitly overridden).
+    #[must_use]
+    pub fn effective_transactional_mutations(&self) -> bool {
+        if !self.transactional_mutations_overridden
+            && laravel::context::Context::current().is_some()
+            && let Some(cfg) = laravel::config().get::<LighthouseConfig>()
+        {
+            return cfg.transactional_mutations;
+        }
+        self.transactional_mutations
     }
 
     /// Returns the [`DetectDeprecatedUsage`] collector recording `@deprecated` usages.
@@ -781,6 +814,7 @@ fn register_sdl_enums(schema: &Schema, enums: &mut EnumRegistry) {
 pub fn parse_and_validate_sdl(user_sdl: &str) -> Result<Valid<Schema>> {
     let mut document = DocumentAST::from_sdl(user_sdl)?;
     let mut ast_builder = ASTBuilder::new();
+    SoftDeletesManipulator::new().register_on_builder(&mut ast_builder);
     PaginationManipulator::new().register_on_builder(&mut ast_builder);
     ast_builder.manipulate(&mut document)?;
     document.validate()

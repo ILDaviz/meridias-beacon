@@ -28,7 +28,7 @@ pub use ast::{ASTBuilder, ASTCache, ASTHelper, CachedAST, DocumentAST};
 pub use config::LighthouseConfig;
 pub use directives::{
     Directive, FieldMiddleware, FieldResolver, FieldValue, MockDirective, MockResolverService,
-    NextField,
+    NextField, SoftDeletesDirective, SoftDeletesManipulator, TrashedDirective, TrashedMode,
 };
 pub use error::{ClientSafe, LighthouseError, Result};
 pub use events::{LifecycleEvent, LifecycleEventBus};
@@ -39,10 +39,14 @@ pub use lighthouse_macros::{
 pub use orm::{
     AggregateFunction, AggregateModelsLoader, AnnotatedObject, BatchKey, BatchLoaderRegistry,
     BindDefinition, BindDirective, BuilderInvocation, ColumnDescriptor, CountModelsLoader,
-    ErasedModel, GraphQLModel, LoadedRelation, ModelAdapter, ModelBinding, ModelFilter,
-    ModelRegistry, ModelsLoader, PaginatedModelsLoader, PendingBinding, PivotObject, QueryCounter,
-    QuerySpec, RelationBatchLoader, RelationDescriptor, RelationKind, RelationSpec,
-    ScopeInvocation, SimpleModelsLoader,
+    DelegatesPreSaveArguments, ErasedModel, ExistenceAction, ForceDeleteDirective, GraphQLModel,
+    LoadedRelation, ManyModelMutationDirective, ManyMutationKind, ModelAdapter, ModelBinding,
+    ModelFilter, ModelRegistry, ModelsLoader, ModifyModelExistenceDirective, NestedBelongsTo,
+    NestedManyToMany, NestedMorphTo, NestedOneToMany, NestedOneToOne, PaginatedModelsLoader,
+    PendingBinding, PivotObject, QueryCounter, QuerySpec, RelationBatchLoader, RelationDescriptor,
+    RelationKind, RelationSpec, ResolveNested, RestoreDirective, SaveModel, ScopeInvocation,
+    SimpleModelsLoader, TransactionalMutations, UpdateModel, UpsertModel, decode_global_id,
+    encode_global_id,
 };
 pub use pagination::{
     ConnectionField, Cursor, PageInfo, PaginationArgs, PaginationManipulator, PaginationType,
@@ -84,7 +88,8 @@ pub mod prelude {
         ArgTransformerDirective, ArgTraversalDirective, ComplexityResolverDirective, Directive,
         FieldBuilderDirective, FieldMiddleware, FieldResolver, FieldValue, MockDirective,
         MockResolverService, NextField, NextType, PreSaveArgumentsAware, ProvidesResolver,
-        SaveAwareArgResolver, TransformArgsDirective, TypeMiddleware, TypeResolver, TypeValue,
+        SaveAwareArgResolver, SoftDeletesDirective, SoftDeletesManipulator, TransformArgsDirective,
+        TrashedDirective, TrashedMode, TypeMiddleware, TypeResolver, TypeValue,
     };
     pub use crate::error::{ClientSafe, LighthouseError, Result};
     pub use crate::events::{GraphQLEvent, LifecycleEvent, LifecycleEventBus};
@@ -92,10 +97,14 @@ pub mod prelude {
     pub use crate::orm::{
         AggregateFunction, AggregateModelsLoader, AnnotatedObject, BatchKey, BatchLoaderRegistry,
         BindDefinition, BindDirective, BuilderInvocation, ColumnDescriptor, CountModelsLoader,
-        ErasedModel, GraphQLModel, LoadedRelation, ModelAdapter, ModelBinding, ModelFilter,
-        ModelRegistry, ModelsLoader, PaginatedModelsLoader, PendingBinding, PivotObject,
-        QueryCounter, QuerySpec, RelationBatchLoader, RelationDescriptor, RelationKind,
-        RelationSpec, ScopeInvocation, SimpleModelsLoader,
+        DelegatesPreSaveArguments, ErasedModel, ExistenceAction, ForceDeleteDirective,
+        GraphQLModel, LoadedRelation, ManyModelMutationDirective, ManyMutationKind, ModelAdapter,
+        ModelBinding, ModelFilter, ModelRegistry, ModelsLoader, ModifyModelExistenceDirective,
+        NestedBelongsTo, NestedManyToMany, NestedMorphTo, NestedOneToMany, NestedOneToOne,
+        PaginatedModelsLoader, PendingBinding, PivotObject, QueryCounter, QuerySpec,
+        RelationBatchLoader, RelationDescriptor, RelationKind, RelationSpec, ResolveNested,
+        RestoreDirective, SaveModel, ScopeInvocation, SimpleModelsLoader, TransactionalMutations,
+        UpdateModel, UpsertModel, decode_global_id, encode_global_id,
     };
     pub use crate::pagination::{
         ConnectionField, Cursor, PageInfo, PaginationArgs, PaginationManipulator, PaginationType,

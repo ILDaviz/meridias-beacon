@@ -14,7 +14,10 @@ pub mod batch_loader;
 pub mod bind;
 pub mod filters;
 pub mod models_loader;
+pub mod mutations;
+pub mod nested;
 pub mod relations;
+pub mod soft_deletes;
 
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -24,10 +27,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use laravel::db::{Builder, Value as DbValue, col};
+use laravel::context::Context;
+use laravel::db::{Builder, Value as DbValue, Values as DbValues, col, table};
 use laravel::model::Model;
-use serde_json::Value as JsonValue;
+use serde_json::{Map as JsonMap, Value as JsonValue};
 
+use crate::directives::TrashedMode;
 use crate::error::{LighthouseError, Result};
 use crate::execution::{GraphQLObject, ResolvedValue};
 use crate::pagination::{
@@ -48,8 +53,24 @@ pub use models_loader::{
     AggregateModelsLoader, CountModelsLoader, LoadedRelation, ModelsLoader, PaginatedModelsLoader,
     SimpleModelsLoader,
 };
+pub use mutations::{
+    CREATE_DIRECTIVE_SDL, CREATE_MANY_DIRECTIVE_SDL, DELETE_DIRECTIVE_SDL, ExistenceAction,
+    ManyModelMutationDirective, ManyMutationKind, ModifyModelExistenceDirective, SaveModel,
+    TransactionalMutations, UPDATE_DIRECTIVE_SDL, UPDATE_MANY_DIRECTIVE_SDL, UPSERT_DIRECTIVE_SDL,
+    UPSERT_MANY_DIRECTIVE_SDL, UpdateModel, UpsertModel, decode_global_id, encode_global_id,
+    resolve_id_value,
+};
+pub use nested::{
+    DeferredBelongsToDelete, DelegatesPreSaveArguments, NestedBelongsTo, NestedManyToMany,
+    NestedMorphTo, NestedOneToMany, NestedOneToOne, ParentChildBinding, PartitionedNestedInput,
+    PivotContext, PostSaveRelationInput, PreSaveRelationInput, ResolveNested,
+};
 pub use relations::{
     AnnotatedObject, PivotObject, QueryCounter, RelationSpec, key_to_string, to_snake_case,
+};
+pub use soft_deletes::{
+    FORCE_DELETE_DIRECTIVE_SDL, ForceDeleteDirective, RESTORE_DIRECTIVE_SDL, RestoreDirective,
+    apply_trashed_filter, force_delete_model, restore_model, soft_delete_model,
 };
 
 /// Boxed future returned by custom `@paginate(builder: "...")` callbacks.
@@ -580,6 +601,48 @@ pub trait ErasedModel: Send + Sync + fmt::Debug {
         value: &JsonValue,
         scope: Option<&str>,
     ) -> Result<Option<Arc<dyn GraphQLObject>>>;
+
+    /// Finds a single model by primary key with explicit [`TrashedMode`] visibility.
+    async fn find_by_pk_with_trashed(
+        &self,
+        id: &JsonValue,
+        trashed: TrashedMode,
+    ) -> Result<Option<Arc<dyn GraphQLObject>>>;
+
+    /// Inserts a new row into this model's table (populating timestamps when `has_timestamps()`)
+    /// and returns the reloaded model instance.
+    async fn insert_record(
+        &self,
+        values: &JsonMap<String, JsonValue>,
+    ) -> Result<Arc<dyn GraphQLObject>>;
+
+    /// Updates an existing row identified by primary key `id` (refreshing `updated_at` when
+    /// `has_timestamps()`) and returns the reloaded model instance, or `None` if not found.
+    async fn update_record(
+        &self,
+        id: &JsonValue,
+        values: &JsonMap<String, JsonValue>,
+    ) -> Result<Option<Arc<dyn GraphQLObject>>>;
+
+    /// Inserts or updates a row matching `unique_by` (or primary key when omitted) and returns
+    /// the reloaded model instance.
+    async fn upsert_record(
+        &self,
+        values: &JsonMap<String, JsonValue>,
+        unique_by: Option<&[String]>,
+    ) -> Result<Arc<dyn GraphQLObject>>;
+
+    /// Deletes a row by primary key (soft-deleting via `deleted_at` when supported and `!force`,
+    /// otherwise issuing a SQL `DELETE`), returning the deleted model instance if found.
+    async fn delete_record(
+        &self,
+        id: &JsonValue,
+        force: bool,
+    ) -> Result<Option<Arc<dyn GraphQLObject>>>;
+
+    /// Restores a soft-deleted row by clearing its soft-delete column to `NULL` and returns
+    /// the reloaded model instance, or `None` if no matching row exists.
+    async fn restore_record(&self, id: &JsonValue) -> Result<Option<Arc<dyn GraphQLObject>>>;
 }
 
 /// Concrete [`ErasedModel`] adapter wrapping a [`GraphQLModel`] type `M`.
@@ -710,9 +773,7 @@ impl<M: GraphQLModel> ModelAdapter<M> {
             query = query.connection(conn);
         }
 
-        if let Some(deleted_col) = M::soft_delete_column() {
-            query = query.filter(col(deleted_col).is_null());
-        }
+        query = apply_trashed_filter(query, M::soft_delete_column(), spec.trashed);
 
         // Apply active global scopes in deterministic name order.
         for (name, scope_fn) in &self.global_scopes {
@@ -1114,6 +1175,313 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
         }
         self.fetch_first(&spec).await
     }
+
+    async fn find_by_pk_with_trashed(
+        &self,
+        id: &JsonValue,
+        trashed: TrashedMode,
+    ) -> Result<Option<Arc<dyn GraphQLObject>>> {
+        let spec = QuerySpec::new()
+            .with_trashed(trashed)
+            .without_all_global_scopes()
+            .with_filter(ModelFilter::WhereKey { value: id.clone() });
+        self.fetch_first(&spec).await
+    }
+
+    async fn insert_record(
+        &self,
+        values: &JsonMap<String, JsonValue>,
+    ) -> Result<Arc<dyn GraphQLObject>> {
+        let pk = M::primary_key();
+        let (row, _has_values) = build_write_values::<M>(values, true, true);
+        let tbl = table_for_model::<M>();
+
+        let explicit_pk = values.get(pk).filter(|v| !v.is_null()).cloned();
+        let target_id = if let Some(pk_val) = explicit_pk {
+            tbl.insert(row).await.map_err(|err| {
+                LighthouseError::Execution(format!(
+                    "Database insert failed on `{}`: {err}",
+                    M::table_name()
+                ))
+            })?;
+            pk_val
+        } else {
+            let inserted_id = tbl.insert_get_id(row, pk).await.map_err(|err| {
+                LighthouseError::Execution(format!(
+                    "Database insert failed on `{}`: {err}",
+                    M::table_name()
+                ))
+            })?;
+            JsonValue::from(inserted_id)
+        };
+
+        self.find_by_pk_with_trashed(&target_id, TrashedMode::With)
+            .await?
+            .ok_or_else(|| {
+                LighthouseError::Execution(format!(
+                    "Inserted row `{target_id}` on `{}` could not be reloaded.",
+                    M::table_name()
+                ))
+            })
+    }
+
+    async fn update_record(
+        &self,
+        id: &JsonValue,
+        values: &JsonMap<String, JsonValue>,
+    ) -> Result<Option<Arc<dyn GraphQLObject>>> {
+        let existing = self
+            .find_by_pk_with_trashed(id, TrashedMode::Without)
+            .await?;
+        let Some(existing_obj) = existing else {
+            return Ok(None);
+        };
+
+        let (row, has_values) = build_write_values::<M>(values, false, false);
+        if has_values {
+            let pk = M::primary_key();
+            table_for_model::<M>()
+                .filter(col(pk).eq(json_to_db_value(id)))
+                .update(row)
+                .await
+                .map_err(|err| {
+                    LighthouseError::Execution(format!(
+                        "Database update failed on `{}`: {err}",
+                        M::table_name()
+                    ))
+                })?;
+        }
+
+        let reloaded = self
+            .find_by_pk_with_trashed(id, TrashedMode::Without)
+            .await?;
+        Ok(reloaded.or(Some(existing_obj)))
+    }
+
+    async fn upsert_record(
+        &self,
+        values: &JsonMap<String, JsonValue>,
+        unique_by: Option<&[String]>,
+    ) -> Result<Arc<dyn GraphQLObject>> {
+        let pk = M::primary_key();
+
+        let existing = if let Some(cols) = unique_by
+            && !cols.is_empty()
+        {
+            let mut spec = QuerySpec::new()
+                .with_trashed(TrashedMode::Without)
+                .without_all_global_scopes();
+            let mut has_all_keys = true;
+            for col_name in cols {
+                if let Some(v) = values.get(col_name).filter(|v| !v.is_null()) {
+                    spec = spec.with_filter(ModelFilter::Eq {
+                        column: col_name.clone(),
+                        value: v.clone(),
+                    });
+                } else {
+                    has_all_keys = false;
+                    break;
+                }
+            }
+            if has_all_keys {
+                self.fetch_first(&spec).await?
+            } else {
+                None
+            }
+        } else if let Some(pk_val) = values.get(pk).filter(|v| !v.is_null()) {
+            self.find_by_pk_with_trashed(pk_val, TrashedMode::Without)
+                .await?
+        } else {
+            None
+        };
+
+        if let Some(found) = existing {
+            let existing_id = match found.resolve_field(pk)? {
+                Some(ResolvedValue::Scalar(v)) => v,
+                _ => values.get(pk).cloned().unwrap_or(JsonValue::Null),
+            };
+            if let Some(updated) = self.update_record(&existing_id, values).await? {
+                return Ok(updated);
+            }
+        }
+
+        self.insert_record(values).await
+    }
+
+    async fn delete_record(
+        &self,
+        id: &JsonValue,
+        force: bool,
+    ) -> Result<Option<Arc<dyn GraphQLObject>>> {
+        let pk = M::primary_key();
+
+        if !force
+            && let Some(deleted_col) = M::soft_delete_column()
+        {
+            let existing = self
+                .find_by_pk_with_trashed(id, TrashedMode::Without)
+                .await?;
+            if existing.is_none() {
+                return Ok(None);
+            }
+
+            let now_str = current_timestamp_string();
+            let mut row = DbValues::new().set(deleted_col, DbValue::Text(Some(now_str.clone().into())));
+            if M::has_timestamps() {
+                let updated_col = M::META
+                    .updated_at
+                    .as_ref()
+                    .map_or("updated_at", |s| s.name);
+                if has_model_column::<M>(updated_col) {
+                    row = row.set(updated_col, DbValue::Text(Some(now_str.into())));
+                }
+            }
+
+            table_for_model::<M>()
+                .filter(col(pk).eq(json_to_db_value(id)))
+                .update(row)
+                .await
+                .map_err(|err| {
+                    LighthouseError::Execution(format!(
+                        "Database soft-delete failed on `{}`: {err}",
+                        M::table_name()
+                    ))
+                })?;
+
+            return self.find_by_pk_with_trashed(id, TrashedMode::With).await;
+        }
+
+        let existing = self.find_by_pk_with_trashed(id, TrashedMode::With).await?;
+        let Some(deleted_obj) = existing else {
+            return Ok(None);
+        };
+
+        table_for_model::<M>()
+            .filter(col(pk).eq(json_to_db_value(id)))
+            .delete()
+            .await
+            .map_err(|err| {
+                LighthouseError::Execution(format!(
+                    "Database delete failed on `{}`: {err}",
+                    M::table_name()
+                ))
+            })?;
+
+        Ok(Some(deleted_obj))
+    }
+
+    async fn restore_record(&self, id: &JsonValue) -> Result<Option<Arc<dyn GraphQLObject>>> {
+        let Some(deleted_col) = M::soft_delete_column() else {
+            return Err(LighthouseError::directive(format!(
+                "Model `{}` does not support soft deletes (`@restore`).",
+                M::model_name()
+            )));
+        };
+
+        let existing = self.find_by_pk_with_trashed(id, TrashedMode::With).await?;
+        if existing.is_none() {
+            return Ok(None);
+        }
+
+        let mut row = DbValues::new().set(deleted_col, DbValue::Text(None));
+        if M::has_timestamps() {
+            let updated_col = M::META
+                .updated_at
+                .as_ref()
+                .map_or("updated_at", |s| s.name);
+            if has_model_column::<M>(updated_col) {
+                row = row.set(
+                    updated_col,
+                    DbValue::Text(Some(current_timestamp_string().into())),
+                );
+            }
+        }
+
+        let pk = M::primary_key();
+        table_for_model::<M>()
+            .filter(col(pk).eq(json_to_db_value(id)))
+            .update(row)
+            .await
+            .map_err(|err| {
+                LighthouseError::Execution(format!(
+                    "Database restore failed on `{}`: {err}",
+                    M::table_name()
+                ))
+            })?;
+
+        self.find_by_pk_with_trashed(id, TrashedMode::Without).await
+    }
+}
+
+fn table_for_model<M: GraphQLModel>() -> Builder {
+    let builder = table(M::table_name());
+    if let Some(conn) = M::connection_name() {
+        builder.connection(conn)
+    } else {
+        builder
+    }
+}
+
+fn has_model_column<M: GraphQLModel>(col_name: &str) -> bool {
+    M::META.columns.iter().any(|c| c.name == col_name)
+}
+
+fn current_timestamp_string() -> String {
+    if Context::current().is_some() {
+        laravel::now().timestamp().to_string()
+    } else {
+        laravel::time::Timestamp::now().to_string()
+    }
+}
+
+fn build_write_values<M: GraphQLModel>(
+    values: &JsonMap<String, JsonValue>,
+    include_pk: bool,
+    is_insert: bool,
+) -> (DbValues, bool) {
+    let pk = M::primary_key();
+    let mut row = DbValues::new();
+    let mut has_values = false;
+
+    for col_meta in M::META.columns {
+        if !include_pk && col_meta.name == pk {
+            continue;
+        }
+        let val = values
+            .get(col_meta.name)
+            .or_else(|| values.get(col_meta.field));
+        if let Some(v) = val {
+            if include_pk && col_meta.name == pk && v.is_null() {
+                continue;
+            }
+            row = row.set(col_meta.name, json_to_db_value(v));
+            has_values = true;
+        }
+    }
+
+    if M::has_timestamps() {
+        let now_str = current_timestamp_string();
+        if is_insert {
+            let created_col = M::META
+                .created_at
+                .as_ref()
+                .map_or("created_at", |s| s.name);
+            if has_model_column::<M>(created_col) && !values.contains_key(created_col) {
+                row = row.set(created_col, DbValue::Text(Some(now_str.clone().into())));
+                has_values = true;
+            }
+        }
+        let updated_col = M::META
+            .updated_at
+            .as_ref()
+            .map_or("updated_at", |s| s.name);
+        if has_model_column::<M>(updated_col) && !values.contains_key(updated_col) {
+            row = row.set(updated_col, DbValue::Text(Some(now_str.into())));
+            has_values = true;
+        }
+    }
+
+    (row, has_values)
 }
 
 fn numeric_aggregate_to_json(value: Option<f64>) -> JsonValue {

@@ -599,3 +599,83 @@ directive @lazyLoad(
     "List of relation names to batch-load on the resolved model(s)."
     relations: [String!]!
 ) on FIELD_DEFINITION
+
+"Create a new model instance (or nested related model) from the mutation arguments."
+directive @create(
+    "Specify the model name to create if it differs from the return type."
+    model: String
+    "Optional relation name when used for nested creation."
+    relation: String
+) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Create multiple new model instances from a list input argument."
+directive @createMany(
+    "Specify the model name to create if it differs from the return type."
+    model: String
+    "Optional relation name when used for nested creation."
+    relation: String
+) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Update an existing model instance identified by its primary key."
+directive @update(
+    "Specify the model name to update if it differs from the return type."
+    model: String
+    "Optional relation name when used for nested updates."
+    relation: String
+) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Update multiple existing model instances from a list input argument."
+directive @updateMany(
+    "Specify the model name to update if it differs from the return type."
+    model: String
+    "Optional relation name when used for nested updates."
+    relation: String
+) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Create or update a model instance depending on whether an existing record matches."
+directive @upsert(
+    "Specify the model name to upsert if it differs from the return type."
+    model: String
+    "Optional relation name when used for nested upserts."
+    relation: String
+) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Create or update multiple model instances from a list input argument."
+directive @upsertMany(
+    "Specify the model name to upsert if it differs from the return type."
+    model: String
+    "Optional relation name when used for nested upserts."
+    relation: String
+) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Delete one or more models by primary key (soft-deleting when the model supports soft deletes)."
+directive @delete(
+    "Specify the model name to delete if it differs from the return type."
+    model: String
+    "Optional relation name when used for nested deletion."
+    relation: String
+    "Decode Relay global IDs (`base64(\"Type:id\")`) before deleting."
+    globalId: Boolean = false
+) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Automatically add a `trashed: Trashed` argument to filter soft-deleted models on this field."
+directive @softDeletes on FIELD_DEFINITION
+
+"Filter query results by soft-delete state (`ONLY`, `WITH`, `WITHOUT`)."
+directive @trashed on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Restore one or more soft-deleted models by primary key."
+directive @restore(
+    "Specify the model name to restore if it differs from the return type."
+    model: String
+    "Decode Relay global IDs (`base64(\"Type:id\")`) before restoring."
+    globalId: Boolean = false
+) on FIELD_DEFINITION
+
+"Permanently delete one or more models by primary key, bypassing soft deletes."
+directive @forceDelete(
+    "Specify the model name to force-delete if it differs from the return type."
+    model: String
+    "Decode Relay global IDs (`base64(\"Type:id\")`) before force-deleting."
+    globalId: Boolean = false
+) on FIELD_DEFINITION
