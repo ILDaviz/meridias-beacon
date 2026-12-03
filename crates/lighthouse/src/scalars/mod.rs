@@ -2,6 +2,7 @@
 
 pub mod date;
 pub mod enum_type;
+pub mod mixed;
 pub mod upload;
 
 use std::any::Any;
@@ -22,6 +23,7 @@ pub use date::{
     parse_datetime_utc,
 };
 pub use enum_type::{EnumRegistration, EnumRegistry, EnumVariantMeta, GraphQLEnum, LaravelEnumType};
+pub use mixed::MixedScalar;
 pub use upload::{Upload, UploadedFile};
 
 /// Contract implemented by GraphQL scalar types (built-in and `#[lighthouse::scalar]`).
@@ -121,6 +123,7 @@ impl ScalarRegistry {
         registry.register(Arc::new(DateTimeTz));
         registry.register(Arc::new(DateTimeUtc));
         registry.register(Arc::new(Upload));
+        registry.register(Arc::new(MixedScalar));
         registry
     }
 

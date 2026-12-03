@@ -15,13 +15,17 @@ use apollo_compiler::validation::{DiagnosticList, Valid};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::ast::{ASTBuilder, DocumentAST};
-use crate::config::{LighthouseConfig, NamespacesConfig, PaginationConfig, SecurityConfig};
+use crate::config::{
+    LighthouseConfig, NamespacesConfig, OrderByConfig, PaginationConfig, SecurityConfig,
+    WhereConditionsConfig,
+};
 use crate::directives::contracts::{ComplexityResolverDirective, FieldMiddleware, TypeResolver};
 use crate::directives::mock::MockResolverService;
 use crate::directives::soft_deletes::SoftDeletesManipulator;
 use crate::directives::types::{ClientDirective, DetectDeprecatedUsage, ScalarDirective};
 use crate::error::{LighthouseError, Result};
 use crate::events::LifecycleEventBus;
+use crate::order_by::OrderByManipulator;
 use crate::pagination::PaginationManipulator;
 use crate::provider::{EventDispatcherFn, LighthouseRegistry};
 use crate::scalars::{EnumRegistry, GraphQLEnum, GraphQLScalar, LaravelEnumType, ScalarRegistry};
@@ -29,6 +33,10 @@ use crate::validation::{
     AsyncValidationRule, CacheableValidationRulesProvider, QueryValidationContext,
     QueryValidationRule, RateLimiterConfig, RateLimiterRegistry, ThrottleContext, ValidationEngine,
     ValidationRulesProvider, Validator, ValidatorRegistry,
+};
+use crate::where_conditions::{
+    Operator, WhereConditionsHandler, WhereConditionsHandlerCallback, WhereConditionsManipulator,
+    WhereHasConditionsManipulator,
 };
 
 use super::ResolvedValue;
@@ -139,6 +147,13 @@ pub struct ExecutableSchema {
     batchload_relations: bool,
     transactional_mutations: bool,
     transactional_mutations_overridden: bool,
+    metadata: BTreeMap<String, JsonValue>,
+    where_conditions_config: WhereConditionsConfig,
+    where_conditions_overridden: bool,
+    order_by_config: OrderByConfig,
+    order_by_overridden: bool,
+    where_operator: Option<Arc<dyn Operator>>,
+    where_conditions_handlers: BTreeMap<String, WhereConditionsHandlerCallback>,
     mocks: MockResolverService,
     events: LifecycleEventBus,
     deprecated_usage: DetectDeprecatedUsage,
@@ -188,7 +203,13 @@ impl fmt::Debug for ExecutableSchema {
             )
             .field("validation_rules_count", &self.validation_rules.len())
             .field("field_middlewares_count", &self.field_middlewares.len())
-            .field("error_handlers_count", &self.error_handlers.len());
+            .field("error_handlers_count", &self.error_handlers.len())
+            .field("where_conditions_config", &self.where_conditions_config)
+            .field("order_by_config", &self.order_by_config)
+            .field(
+                "where_conditions_handlers",
+                &self.where_conditions_handlers.keys().collect::<Vec<_>>(),
+            );
         #[cfg(feature = "database")]
         dbg.field("models_count", &self.models.len());
         dbg.finish()
@@ -238,6 +259,13 @@ impl ExecutableSchema {
             batchload_relations: registry.batchload_relations,
             transactional_mutations: registry.transactional_mutations,
             transactional_mutations_overridden: false,
+            metadata: BTreeMap::new(),
+            where_conditions_config: registry.where_conditions.clone(),
+            where_conditions_overridden: false,
+            order_by_config: registry.order_by.clone(),
+            order_by_overridden: false,
+            where_operator: registry.where_operator.clone(),
+            where_conditions_handlers: registry.where_conditions_handlers.clone(),
             mocks: registry.mocks.clone(),
             events: registry.events.clone(),
             deprecated_usage: DetectDeprecatedUsage::new(),
@@ -267,7 +295,7 @@ impl ExecutableSchema {
     /// Parses and validates an SDL string without a [`LighthouseRegistry`]
     /// (useful for unit tests; auto-discovers ORM models, scalars, enums, and validators via `inventory`).
     pub fn parse(sdl: &str) -> Result<Self> {
-        let schema = parse_and_validate_sdl(sdl)?;
+        let (schema, metadata) = parse_and_validate_document(sdl)?;
         let mut enums = EnumRegistry::from_inventory();
         register_sdl_enums(&schema, &mut enums);
         let validators = ValidatorRegistry::from_inventory();
@@ -290,6 +318,13 @@ impl ExecutableSchema {
             batchload_relations: true,
             transactional_mutations: true,
             transactional_mutations_overridden: false,
+            metadata,
+            where_conditions_config: WhereConditionsConfig::default(),
+            where_conditions_overridden: false,
+            order_by_config: OrderByConfig::default(),
+            order_by_overridden: false,
+            where_operator: None,
+            where_conditions_handlers: BTreeMap::new(),
             mocks: MockResolverService::new(),
             events: LifecycleEventBus::new(),
             deprecated_usage: DetectDeprecatedUsage::new(),
@@ -598,6 +633,88 @@ impl ExecutableSchema {
             .register_fixed(name, max_attempts, decay_seconds);
     }
 
+    /// Replaces the schema AST manipulation metadata map (populated by `SchemaBuilder`).
+    pub fn set_metadata(&mut self, metadata: BTreeMap<String, JsonValue>) {
+        self.metadata = metadata;
+    }
+
+    /// Returns metadata recorded during AST manipulation (`@whereConditions`, `@orderBy`, etc.).
+    #[must_use]
+    pub fn metadata(&self) -> &BTreeMap<String, JsonValue> {
+        &self.metadata
+    }
+
+    /// Overrides the [`WhereConditionsConfig`] used when evaluating `@whereConditions`.
+    pub fn set_where_conditions_config(&mut self, config: WhereConditionsConfig) {
+        self.where_conditions_config = config;
+        self.where_conditions_overridden = true;
+    }
+
+    /// Returns the effective [`WhereConditionsConfig`].
+    #[must_use]
+    pub fn effective_where_conditions_config(&self) -> Cow<'_, WhereConditionsConfig> {
+        if !self.where_conditions_overridden
+            && laravel::context::Context::current().is_some()
+            && let Some(cfg) = laravel::config().get::<LighthouseConfig>()
+        {
+            return Cow::Owned(cfg.where_conditions.clone());
+        }
+        Cow::Borrowed(&self.where_conditions_config)
+    }
+
+    /// Overrides the [`OrderByConfig`] used by `@orderBy`.
+    pub fn set_order_by_config(&mut self, config: OrderByConfig) {
+        self.order_by_config = config;
+        self.order_by_overridden = true;
+    }
+
+    /// Returns the effective [`OrderByConfig`].
+    #[must_use]
+    pub fn effective_order_by_config(&self) -> Cow<'_, OrderByConfig> {
+        if !self.order_by_overridden
+            && laravel::context::Context::current().is_some()
+            && let Some(cfg) = laravel::config().get::<LighthouseConfig>()
+        {
+            return Cow::Owned(cfg.order_by.clone());
+        }
+        Cow::Borrowed(&self.order_by_config)
+    }
+
+    /// Registers a custom [`Operator`] implementation for `@whereConditions` / `@whereHasConditions`.
+    pub fn register_where_operator(&mut self, operator: Arc<dyn Operator>) {
+        self.where_operator = Some(operator);
+    }
+
+    /// Registers a named custom `@whereConditions(handler: "...")` callback.
+    pub fn register_where_conditions_handler(
+        &mut self,
+        name: impl Into<String>,
+        handler: WhereConditionsHandlerCallback,
+    ) {
+        self.where_conditions_handlers.insert(name.into(), handler);
+    }
+
+    /// Returns a [`WhereConditionsHandler`] configured from this schema's settings and custom operator.
+    pub fn where_conditions_handler(&self) -> Result<WhereConditionsHandler> {
+        let cfg = self.effective_where_conditions_config();
+        WhereConditionsHandler::from_config(&cfg, self.where_operator.clone())
+    }
+
+    /// Returns a registered custom `@whereConditions(handler: "...")` callback by name.
+    #[must_use]
+    pub fn where_conditions_handler_callback(
+        &self,
+        name: &str,
+    ) -> Option<&WhereConditionsHandlerCallback> {
+        self.where_conditions_handlers.get(name)
+    }
+
+    /// Returns all registered custom `@whereConditions` handler callbacks.
+    #[must_use]
+    pub fn where_conditions_handlers(&self) -> &BTreeMap<String, WhereConditionsHandlerCallback> {
+        &self.where_conditions_handlers
+    }
+
     /// Returns the [`RateLimiterRegistry`].
     #[must_use]
     pub fn rate_limiters(&self) -> &RateLimiterRegistry {
@@ -811,13 +928,27 @@ fn register_sdl_enums(schema: &Schema, enums: &mut EnumRegistry) {
 /// Parses and validates SDL combined with `crate::DEFAULT_SCHEMA` (user-declared
 /// types and directives take precedence over defaults, and [`PaginationManipulator`]
 /// expands `@paginate` and paginated collection relations).
-pub fn parse_and_validate_sdl(user_sdl: &str) -> Result<Valid<Schema>> {
+fn parse_and_validate_document(
+    user_sdl: &str,
+) -> Result<(Valid<Schema>, BTreeMap<String, JsonValue>)> {
     let mut document = DocumentAST::from_sdl(user_sdl)?;
     let mut ast_builder = ASTBuilder::new();
     SoftDeletesManipulator::new().register_on_builder(&mut ast_builder);
     PaginationManipulator::new().register_on_builder(&mut ast_builder);
+    WhereConditionsManipulator::new().register_on_builder(&mut ast_builder);
+    WhereHasConditionsManipulator::new().register_on_builder(&mut ast_builder);
+    OrderByManipulator::new().register_on_builder(&mut ast_builder);
     ast_builder.manipulate(&mut document)?;
-    document.validate()
+    let metadata = std::mem::take(&mut document.metadata);
+    let valid = document.validate()?;
+    Ok((valid, metadata))
+}
+
+/// Parses and validates SDL combined with `crate::DEFAULT_SCHEMA` (user-declared
+/// types and directives take precedence over defaults, and Fase 6-8 manipulators
+/// expand `@softDeletes`, `@paginate`, `@whereConditions`, `@whereHasConditions`, and `@orderBy`).
+pub fn parse_and_validate_sdl(user_sdl: &str) -> Result<Valid<Schema>> {
+    parse_and_validate_document(user_sdl).map(|(valid, _)| valid)
 }
 
 fn diagnostics_to_schema_error(errors: &DiagnosticList) -> LighthouseError {

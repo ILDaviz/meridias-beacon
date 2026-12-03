@@ -8,6 +8,7 @@ pub mod error;
 pub mod events;
 pub mod execution;
 pub mod http;
+pub mod order_by;
 #[cfg(feature = "database")]
 pub mod orm;
 pub mod pagination;
@@ -16,6 +17,7 @@ pub mod scalars;
 pub mod schema;
 pub mod testing;
 pub mod validation;
+pub mod where_conditions;
 
 #[doc(hidden)]
 pub use inventory as __inventory;
@@ -34,6 +36,10 @@ pub use error::{ClientSafe, LighthouseError, Result};
 pub use events::{LifecycleEvent, LifecycleEventBus};
 pub use lighthouse_macros::{
     directive, enum_type, include_schema, model, resolver, scalar, scope, scopes, validator,
+};
+pub use order_by::{
+    OrderByAggregate, OrderByClause, OrderByDirectiveConfig, OrderByHandler, OrderByManipulator,
+    OrderByMetadata, OrderByRelationConfig, OrderByRelationMetadata, SortDirection,
 };
 #[cfg(feature = "database")]
 pub use orm::{
@@ -56,7 +62,7 @@ pub use pagination::{
 pub use provider::{LighthouseRegistry, LighthouseServiceProvider};
 pub use scalars::{
     Date, DateFormat, DateScalar, DateTime, DateTimeTz, DateTimeUtc, EnumRegistry, GraphQLEnum,
-    GraphQLScalar, LaravelEnumType, ScalarRegistry, Upload, UploadedFile,
+    GraphQLScalar, LaravelEnumType, MixedScalar, ScalarRegistry, Upload, UploadedFile,
 };
 pub use schema::{
     DirectiveLocator, RootType, SchemaBuilder, SchemaPrinter, SchemaSourceProvider,
@@ -72,6 +78,11 @@ pub use validation::{
     ThrottleDecision, ThrottleDirective, ValidateDirective, ValidationEngine,
     ValidationErrorHandler, ValidationRulesProvider, Validator, ValidatorDirective,
     ValidatorRegistry, WithReferenceRule,
+};
+pub use where_conditions::{
+    HasCondition, Operator, SQLOperator, WhereConditionNode, WhereConditionsDirective,
+    WhereConditionsDirectiveConfig, WhereConditionsHandler, WhereConditionsHandlerCallback,
+    WhereConditionsManipulator, WhereHasConditionsDirective, WhereHasConditionsManipulator,
 };
 
 /// Commonly used types and traits for `lighthouse` applications.
@@ -93,6 +104,11 @@ pub mod prelude {
     };
     pub use crate::error::{ClientSafe, LighthouseError, Result};
     pub use crate::events::{GraphQLEvent, LifecycleEvent, LifecycleEventBus};
+    pub use crate::order_by::{
+        OrderByAggregate, OrderByClause, OrderByDirectiveConfig, OrderByHandler,
+        OrderByManipulator, OrderByMetadata, OrderByRelationConfig, OrderByRelationMetadata,
+        SortDirection,
+    };
     #[cfg(feature = "database")]
     pub use crate::orm::{
         AggregateFunction, AggregateModelsLoader, AnnotatedObject, BatchKey, BatchLoaderRegistry,
@@ -117,7 +133,7 @@ pub mod prelude {
     };
     pub use crate::scalars::{
         Date, DateFormat, DateScalar, DateTime, DateTimeTz, DateTimeUtc, EnumRegistration,
-        EnumRegistry, EnumVariantMeta, GraphQLEnum, GraphQLScalar, LaravelEnumType,
+        EnumRegistry, EnumVariantMeta, GraphQLEnum, GraphQLScalar, LaravelEnumType, MixedScalar,
         ScalarRegistry, Upload, UploadedFile,
     };
     pub use crate::schema::{
@@ -141,7 +157,12 @@ pub mod prelude {
         ValidationEngine, ValidationErrorHandler, ValidationRulesProvider, Validator,
         ValidatorDirective, ValidatorRegistry, WithReferenceRule,
     };
+    pub use crate::where_conditions::{
+        HasCondition, Operator, SQLOperator, WhereConditionNode, WhereConditionsDirective,
+        WhereConditionsDirectiveConfig, WhereConditionsHandler, WhereConditionsHandlerCallback,
+        WhereConditionsManipulator, WhereHasConditionsDirective, WhereHasConditionsManipulator,
+    };
     pub use lighthouse_macros::{
-    directive, enum_type, include_schema, model, resolver, scalar, scope, scopes, validator,
-};
+        directive, enum_type, include_schema, model, resolver, scalar, scope, scopes, validator,
+    };
 }

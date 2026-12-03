@@ -12,12 +12,16 @@ use serde_json::Value as JsonValue;
 
 use crate::error::{LighthouseError, Result};
 use crate::execution::{GraphQLObject, ResolvedValue};
+use crate::order_by::OrderByHandler;
 use crate::pagination::{
     PaginationArgs, PaginationType, ZeroPerPageLengthAwarePaginator, ZeroPerPagePaginator,
     paginate_slice,
 };
+use crate::where_conditions::WhereConditionsHandler;
 
-use super::filters::{ModelFilter, QuerySpec, json_to_db_value};
+use super::filters::{
+    ModelFilter, QuerySpec, json_to_db_value, resolve_where_conditions_into_spec,
+};
 use super::relations::{
     DynamicRow, PivotObject, RelationSpec, extract_object_field_json, key_to_string,
 };
@@ -114,6 +118,18 @@ impl SimpleModelsLoader {
         // Strip SQL-level limit when batch-loading multiple parents so one parent doesn't starve siblings;
         // enforce `spec.limit` per parent in memory after grouping.
         let mut batch_spec = self.spec.clone();
+        if !batch_spec.where_conditions.is_empty()
+            && batch_spec.compiled_conditions.0.is_empty()
+            && self.relation.kind != RelationKind::MorphTo
+            && let Ok(target) = resolve_target_model(&self.relation, models)
+        {
+            resolve_where_conditions_into_spec(
+                &mut batch_spec,
+                &WhereConditionsHandler::new(),
+                target.as_ref(),
+                models,
+            )?;
+        }
         let per_parent_limit = if apply_per_parent_limit {
             batch_spec.limit.take().map(|l| l as usize)
         } else {
@@ -169,6 +185,31 @@ impl SimpleModelsLoader {
                     .await?
             }
         };
+
+        if !self.spec.order_by.is_empty()
+            && self.relation.kind != RelationKind::MorphTo
+            && (OrderByHandler::has_relation_clauses(&self.spec.order_by)
+                || matches!(
+                    self.relation.kind,
+                    RelationKind::BelongsToMany
+                        | RelationKind::MorphToMany
+                        | RelationKind::MorphedByMany
+                        | RelationKind::HasOneThrough
+                        | RelationKind::HasManyThrough
+                ))
+        {
+            for bucket in &mut grouped {
+                if bucket.len() > 1 {
+                    OrderByHandler::sort_objects_by_relations(
+                        bucket,
+                        &self.relation.target,
+                        &self.spec.order_by,
+                        models,
+                    )
+                    .await?;
+                }
+            }
+        }
 
         if let Some(limit) = per_parent_limit {
             for bucket in &mut grouped {

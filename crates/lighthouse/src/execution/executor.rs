@@ -51,8 +51,7 @@ use super::schema::{directive_bool_arg, directive_enum_or_string_arg};
 #[cfg(feature = "database")]
 use crate::orm::{
     AggregateFunction, BatchLoaderRegistry, ErasedModel, ExistenceAction, ModelBinding,
-    ModifyModelExistenceDirective, ResolveNested, TransactionalMutations, extract_query_spec,
-    resolve_bindings,
+    ModifyModelExistenceDirective, ResolveNested, TransactionalMutations, resolve_bindings,
 };
 
 /// Boxed future used for recursive selection-set execution.
@@ -889,13 +888,28 @@ async fn resolve_terminal_field(
 
     // 4. Fase 5 & 6 ORM query, pagination, and relation directives
     if let Some(all_dir) = field.definition.directives.get("all") {
-        return Resolved::sync(resolve_all_directive(schema, field, all_dir, &argument_set).await);
+        return Resolved::sync(
+            resolve_all_directive(schema, parent_type.as_str(), field, all_dir, &argument_set)
+                .await,
+        );
     }
     if let Some(find_dir) = field.definition.directives.get("find") {
-        return Resolved::sync(resolve_find_directive(schema, field, find_dir, &argument_set).await);
+        return Resolved::sync(
+            resolve_find_directive(schema, parent_type.as_str(), field, find_dir, &argument_set)
+                .await,
+        );
     }
     if let Some(first_dir) = field.definition.directives.get("first") {
-        return Resolved::sync(resolve_first_directive(schema, field, first_dir, &argument_set).await);
+        return Resolved::sync(
+            resolve_first_directive(
+                schema,
+                parent_type.as_str(),
+                field,
+                first_dir,
+                &argument_set,
+            )
+            .await,
+        );
     }
     if let Some(count_dir) = field.definition.directives.get("count") {
         return Resolved::sync(
@@ -1549,13 +1563,21 @@ fn resolve_model_for_directive<'a>(
 #[cfg(feature = "database")]
 async fn resolve_all_directive(
     schema: &ExecutableSchema,
+    parent_type: &str,
     field: &Field,
     all_dir: &apollo_compiler::ast::Directive,
     argument_set: &ArgumentSet,
 ) -> Result<ResolvedValue> {
     let model = resolve_model_for_directive(schema, field, all_dir, true)?;
-    let spec = extract_query_spec(&field.definition.directives, argument_set, model.primary_key())?;
-    let rows = model.query_all(&spec).await?;
+    let spec = super::batching::build_query_spec(
+        schema,
+        Some(parent_type),
+        field,
+        argument_set,
+        Some(model),
+        false,
+    )?;
+    let rows = model.query_all_with_models(&spec, schema.models()).await?;
     Ok(ResolvedValue::List(
         rows.into_iter().map(ResolvedValue::Object).collect(),
     ))
@@ -1564,13 +1586,21 @@ async fn resolve_all_directive(
 #[cfg(feature = "database")]
 async fn resolve_find_directive(
     schema: &ExecutableSchema,
+    parent_type: &str,
     field: &Field,
     find_dir: &apollo_compiler::ast::Directive,
     argument_set: &ArgumentSet,
 ) -> Result<ResolvedValue> {
     let model = resolve_model_for_directive(schema, field, find_dir, true)?;
     let fail = directive_bool_arg(find_dir, "fail").unwrap_or(false);
-    let spec = extract_query_spec(&field.definition.directives, argument_set, model.primary_key())?;
+    let spec = super::batching::build_query_spec(
+        schema,
+        Some(parent_type),
+        field,
+        argument_set,
+        Some(model),
+        false,
+    )?;
     let row = model.fetch_find(&spec, fail).await?;
     Ok(row.map_or(ResolvedValue::Null, ResolvedValue::Object))
 }
@@ -1578,13 +1608,21 @@ async fn resolve_find_directive(
 #[cfg(feature = "database")]
 async fn resolve_first_directive(
     schema: &ExecutableSchema,
+    parent_type: &str,
     field: &Field,
     first_dir: &apollo_compiler::ast::Directive,
     argument_set: &ArgumentSet,
 ) -> Result<ResolvedValue> {
     let model = resolve_model_for_directive(schema, field, first_dir, true)?;
-    let spec = extract_query_spec(&field.definition.directives, argument_set, model.primary_key())?;
-    let row = model.fetch_first(&spec).await?;
+    let spec = super::batching::build_query_spec(
+        schema,
+        Some(parent_type),
+        field,
+        argument_set,
+        Some(model),
+        false,
+    )?;
+    let row = model.fetch_first_with_models(&spec, schema.models()).await?;
     Ok(row.map_or(ResolvedValue::Null, ResolvedValue::Object))
 }
 
@@ -1616,7 +1654,14 @@ async fn resolve_count_directive(
         .await;
     }
     let model = resolve_model_for_directive(schema, field, count_dir, false)?;
-    let spec = extract_query_spec(&field.definition.directives, argument_set, model.primary_key())?;
+    let spec = super::batching::build_query_spec(
+        schema,
+        Some(parent_type),
+        field,
+        argument_set,
+        Some(model),
+        false,
+    )?;
     let count = model.fetch_count(&spec).await?;
     Ok(ResolvedValue::from_json(JsonValue::from(count)))
 }
@@ -1665,7 +1710,14 @@ async fn resolve_aggregate_directive(
         .await;
     }
     let model = resolve_model_for_directive(schema, field, agg_dir, false)?;
-    let spec = extract_query_spec(&field.definition.directives, argument_set, model.primary_key())?;
+    let spec = super::batching::build_query_spec(
+        schema,
+        Some(parent_type),
+        field,
+        argument_set,
+        Some(model),
+        false,
+    )?;
     let value = model.fetch_aggregate(function, &column, &spec).await?;
     Ok(ResolvedValue::from_json(value))
 }
@@ -1807,6 +1859,7 @@ async fn resolve_existence_directive(
 #[cfg(not(feature = "database"))]
 async fn resolve_all_directive(
     _schema: &ExecutableSchema,
+    _parent_type: &str,
     field: &Field,
     _all_dir: &apollo_compiler::ast::Directive,
     _argument_set: &ArgumentSet,
@@ -1820,6 +1873,7 @@ async fn resolve_all_directive(
 #[cfg(not(feature = "database"))]
 async fn resolve_find_directive(
     _schema: &ExecutableSchema,
+    _parent_type: &str,
     field: &Field,
     _find_dir: &apollo_compiler::ast::Directive,
     _argument_set: &ArgumentSet,
@@ -1833,6 +1887,7 @@ async fn resolve_find_directive(
 #[cfg(not(feature = "database"))]
 async fn resolve_first_directive(
     _schema: &ExecutableSchema,
+    _parent_type: &str,
     field: &Field,
     _first_dir: &apollo_compiler::ast::Directive,
     _argument_set: &ArgumentSet,

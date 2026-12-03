@@ -14,9 +14,10 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use crate::error::{LighthouseError, Result};
 use crate::orm::{
     AggregateFunction, AggregateModelsLoader, AnnotatedObject, BatchKey, BatchLoaderRegistry,
-    CountModelsLoader, LoadedRelation, ModelRegistry, ModelsLoader,
-    PaginatedModelsLoader, QuerySpec, RelationKind, RelationSpec, ScopeInvocation,
-    SimpleModelsLoader, extract_query_spec,
+    CountModelsLoader, ErasedModel, LoadedRelation, ModelRegistry, ModelsLoader,
+    PaginatedModelsLoader, QueryExtractContext, QuerySpec, RelationKind, RelationSpec,
+    ScopeInvocation, SimpleModelsLoader, extract_query_spec_with_context,
+    resolve_where_conditions_into_spec,
 };
 use crate::pagination::{PaginationArgs, PaginationType};
 
@@ -128,35 +129,57 @@ fn resolve_paginate_model_name(
     item_ty.to_owned()
 }
 
-/// Extracts [`QuerySpec`] including `scopes` attached directly to `@paginate` or relation directives.
-pub(crate) fn extract_query_spec_with_scopes(
-    field_directives: &[apollo_compiler::Node<Directive>],
+/// Extracts [`QuerySpec`] with full Fase 8 context (`@whereConditions`, `@whereHasConditions`,
+/// `@orderBy`, custom operators/handlers, enum metadata), optional relation/`@paginate` scopes,
+/// and pre-compiles `where_conditions` against `schema.models()`.
+pub(crate) fn build_query_spec(
+    schema: &ExecutableSchema,
+    parent_type: Option<&str>,
+    field: &Field,
     arg_set: &ArgumentSet,
-    primary_key: &str,
+    target_model: Option<&Arc<dyn ErasedModel>>,
+    include_relation_scopes: bool,
 ) -> Result<QuerySpec> {
-    let mut spec = extract_query_spec(field_directives, arg_set, primary_key)?;
-    for dir in field_directives {
-        if matches!(
-            dir.name.as_str(),
-            "paginate"
-                | "belongsTo"
-                | "hasOne"
-                | "hasMany"
-                | "belongsToMany"
-                | "hasOneThrough"
-                | "hasManyThrough"
-                | "morphOne"
-                | "morphMany"
-                | "morphToMany"
-                | "morphedByMany"
-        ) {
-            for scope_name in directive_string_list_arg(dir, "scopes") {
-                spec.scopes.push(ScopeInvocation {
-                    name: scope_name,
-                    argument: None,
-                });
+    let where_handler = schema.where_conditions_handler()?;
+    let primary_key = target_model.map_or("id", |m| m.primary_key());
+    let ctx = QueryExtractContext {
+        schema: Some(schema.schema()),
+        enums: Some(schema.enums()),
+        doc_metadata: Some(schema.metadata()),
+        where_handler: Some(&where_handler),
+        custom_handlers: Some(schema.where_conditions_handlers()),
+        parent_type,
+        field_name: Some(field.name.as_str()),
+    };
+    let mut spec =
+        extract_query_spec_with_context(&field.definition.directives, arg_set, primary_key, &ctx)?;
+    if include_relation_scopes {
+        for dir in &field.definition.directives {
+            if matches!(
+                dir.name.as_str(),
+                "paginate"
+                    | "belongsTo"
+                    | "hasOne"
+                    | "hasMany"
+                    | "belongsToMany"
+                    | "hasOneThrough"
+                    | "hasManyThrough"
+                    | "morphOne"
+                    | "morphMany"
+                    | "morphToMany"
+                    | "morphedByMany"
+            ) {
+                for scope_name in directive_string_list_arg(dir, "scopes") {
+                    spec.scopes.push(ScopeInvocation {
+                        name: scope_name,
+                        argument: None,
+                    });
+                }
             }
         }
+    }
+    if let Some(model) = target_model {
+        resolve_where_conditions_into_spec(&mut spec, &where_handler, model.as_ref(), schema.models())?;
     }
     Ok(spec)
 }
@@ -227,12 +250,17 @@ pub(crate) async fn resolve_paginate_directive(
         ))
     })?;
 
-    let spec = extract_query_spec_with_scopes(
-        &field.definition.directives,
+    let spec = build_query_spec(
+        schema,
+        Some("Query"),
+        field,
         argument_set,
-        model.primary_key(),
+        Some(model),
+        true,
     )?;
-    model.fetch_paginated(&spec, &pag_args).await
+    model
+        .fetch_paginated_with_models(&spec, &pag_args, schema.models())
+        .await
 }
 
 fn resolve_relation_spec(
@@ -296,8 +324,10 @@ fn build_batch_key(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_relation_loader(
     schema: &ExecutableSchema,
+    graphql_parent_type: &str,
     parent_model_name: &str,
     field: &Field,
     rel_dir: &Directive,
@@ -308,13 +338,15 @@ fn build_relation_loader(
     let relation_name =
         directive_string_arg(rel_dir, "relation").unwrap_or_else(|| field.name.as_str().to_owned());
     let spec = resolve_relation_spec(schema, parent_model_name, field, &relation_name, kind);
-    let target_pk = schema
-        .models()
-        .get(&spec.target)
-        .map(|m| m.primary_key())
-        .unwrap_or("id");
-    let query_spec =
-        extract_query_spec_with_scopes(&field.definition.directives, argument_set, target_pk)?;
+    let target_model = schema.models().get(&spec.target);
+    let query_spec = build_query_spec(
+        schema,
+        Some(graphql_parent_type),
+        field,
+        argument_set,
+        target_model,
+        true,
+    )?;
 
     let pag_type_opt = super::schema::directive_enum_or_string_arg(rel_dir, "type")
         .map(|raw| PaginationType::from_graphql_name(&raw))
@@ -405,6 +437,7 @@ pub(crate) async fn resolve_relation_directive(
 
     let (relation_name, loader, loader_tag) = build_relation_loader(
         schema,
+        graphql_parent_type,
         &parent_model_name,
         field,
         rel_dir,
@@ -471,13 +504,15 @@ pub(crate) async fn resolve_relation_count_directive(
         .map(|m| m.primary_key())
         .unwrap_or("id");
     let spec = resolve_named_relation_spec(schema.models(), &parent_model_name, relation_name)?;
-    let target_pk = schema
-        .models()
-        .get(&spec.target)
-        .map(|m| m.primary_key())
-        .unwrap_or("id");
-    let query_spec =
-        extract_query_spec_with_scopes(&field.definition.directives, argument_set, target_pk)?;
+    let target_model = schema.models().get(&spec.target);
+    let query_spec = build_query_spec(
+        schema,
+        Some(graphql_parent_type),
+        field,
+        argument_set,
+        target_model,
+        true,
+    )?;
 
     let loader: Arc<dyn ModelsLoader> =
         Arc::new(CountModelsLoader::new(&parent_model_name, spec, query_spec));
@@ -537,13 +572,15 @@ pub(crate) async fn resolve_relation_aggregate_directive(
         .map(|m| m.primary_key())
         .unwrap_or("id");
     let spec = resolve_named_relation_spec(schema.models(), &parent_model_name, relation_name)?;
-    let target_pk = schema
-        .models()
-        .get(&spec.target)
-        .map(|m| m.primary_key())
-        .unwrap_or("id");
-    let query_spec =
-        extract_query_spec_with_scopes(&field.definition.directives, argument_set, target_pk)?;
+    let target_model = schema.models().get(&spec.target);
+    let query_spec = build_query_spec(
+        schema,
+        Some(graphql_parent_type),
+        field,
+        argument_set,
+        target_model,
+        true,
+    )?;
 
     let loader: Arc<dyn ModelsLoader> = Arc::new(AggregateModelsLoader::new(
         &parent_model_name,
@@ -871,15 +908,14 @@ fn prime_object_cohort<'a>(
                         .unwrap_or("id");
                     let spec =
                         resolve_named_relation_spec(schema.models(), &parent_model_name, &rel_name)?;
-                    let target_pk = schema
-                        .models()
-                        .get(&spec.target)
-                        .map(|m| m.primary_key())
-                        .unwrap_or("id");
-                    let query_spec = extract_query_spec_with_scopes(
-                        &sub_field.definition.directives,
+                    let target_model = schema.models().get(&spec.target);
+                    let query_spec = build_query_spec(
+                        schema,
+                        Some(&graphql_ty),
+                        sub_field,
                         &arg_set,
-                        target_pk,
+                        target_model,
+                        true,
                     )?;
                     let loader: Arc<dyn ModelsLoader> =
                         Arc::new(CountModelsLoader::new(&parent_model_name, spec, query_spec));
@@ -935,15 +971,14 @@ fn prime_object_cohort<'a>(
                         .unwrap_or("id");
                     let spec =
                         resolve_named_relation_spec(schema.models(), &parent_model_name, &rel_name)?;
-                    let target_pk = schema
-                        .models()
-                        .get(&spec.target)
-                        .map(|m| m.primary_key())
-                        .unwrap_or("id");
-                    let query_spec = extract_query_spec_with_scopes(
-                        &sub_field.definition.directives,
+                    let target_model = schema.models().get(&spec.target);
+                    let query_spec = build_query_spec(
+                        schema,
+                        Some(&graphql_ty),
+                        sub_field,
                         &arg_set,
-                        target_pk,
+                        target_model,
+                        true,
                     )?;
                     let loader: Arc<dyn ModelsLoader> = Arc::new(AggregateModelsLoader::new(
                         &parent_model_name,
@@ -990,6 +1025,7 @@ fn prime_object_cohort<'a>(
 
                     let (rel_name, loader, loader_tag) = build_relation_loader(
                         schema,
+                        &graphql_ty,
                         &parent_model_name,
                         sub_field,
                         rel_dir,

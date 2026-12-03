@@ -8,6 +8,7 @@ use apollo_compiler::validation::Valid;
 use crate::ast::{ASTHelper, DocumentAST};
 use crate::directives::arguments::{SanitizeDirective, SanitizeMode};
 use crate::error::{LighthouseError, Result};
+use crate::order_by::OrderByManipulator;
 use crate::pagination::PaginationType;
 use crate::validation::{
     ComplexityDirective, RulesDirective, RulesForArrayDirective, ThrottleDirective,
@@ -95,7 +96,7 @@ fn validate_lighthouse_directives(
                         let arg_coord = format!("{coord}({}:)", arg.name);
                         for dir in &arg.directives {
                             check_directive_known(schema, locator, dir, &arg_coord)?;
-                            validate_arg_or_input_directive(dir, &arg.ty, &arg_coord)?;
+                            validate_arg_or_input_directive(schema, dir, &arg.ty, &arg_coord)?;
                         }
                     }
                 }
@@ -121,7 +122,7 @@ fn validate_lighthouse_directives(
                         let arg_coord = format!("{coord}({}:)", arg.name);
                         for dir in &arg.directives {
                             check_directive_known(schema, locator, dir, &arg_coord)?;
-                            validate_arg_or_input_directive(dir, &arg.ty, &arg_coord)?;
+                            validate_arg_or_input_directive(schema, dir, &arg.ty, &arg_coord)?;
                         }
                     }
                 }
@@ -139,7 +140,7 @@ fn validate_lighthouse_directives(
                     let coord = format!("{type_name}.{field_name}");
                     for dir in &field.directives {
                         check_directive_known(schema, locator, dir, &coord)?;
-                        validate_arg_or_input_directive(dir, &field.ty, &coord)?;
+                        validate_arg_or_input_directive(schema, dir, &field.ty, &coord)?;
                     }
                 }
             }
@@ -282,6 +283,7 @@ fn validate_field_directive(
 }
 
 fn validate_arg_or_input_directive(
+    schema: &Schema,
     dir: &Directive,
     ty: &apollo_compiler::ast::Type,
     coord: &str,
@@ -353,6 +355,9 @@ fn validate_arg_or_input_directive(
             }
             Ok(())
         }
+        "whereConditions" => validate_where_conditions_directive(schema, dir, coord, false),
+        "whereHasConditions" => validate_where_conditions_directive(schema, dir, coord, true),
+        "orderBy" => validate_order_by_directive(schema, dir, coord),
         "upload" => validate_non_empty_optional_string(dir, "disk", coord),
         "sanitize" => validate_sanitize_directive(dir, coord),
         "rules" => {
@@ -765,6 +770,108 @@ fn validate_many_model_mutation_directive(
         )));
     }
     validate_object_return_type(schema, field_ty, &format!("@{}", dir.name), coord)
+}
+
+fn validate_column_allowlist_and_enum(
+    schema: &Schema,
+    dir_label: &str,
+    columns: Option<&Vec<String>>,
+    columns_specified: bool,
+    columns_enum: Option<&str>,
+    coord: &str,
+) -> Result<()> {
+    if columns_specified && columns_enum.is_some() {
+        return Err(LighthouseError::directive(format!(
+            "{dir_label} on `{coord}` cannot specify both `columns` and `columnsEnum`"
+        )));
+    }
+    if let Some(cols) = columns
+        && (cols.is_empty() || cols.iter().any(|c| c.trim().is_empty()))
+    {
+        return Err(LighthouseError::directive(format!(
+            "{dir_label} `columns` on `{coord}` must contain at least one non-empty column name"
+        )));
+    }
+    if let Some(enum_name) = columns_enum {
+        if enum_name.trim().is_empty() {
+            return Err(LighthouseError::directive(format!(
+                "{dir_label} `columnsEnum` on `{coord}` cannot be empty"
+            )));
+        }
+        if !matches!(schema.types.get(enum_name), Some(ExtendedType::Enum(_))) {
+            return Err(LighthouseError::directive(format!(
+                "{dir_label} on `{coord}` references unknown enum `{enum_name}` in `columnsEnum`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_where_conditions_directive(
+    schema: &Schema,
+    dir: &Directive,
+    coord: &str,
+    allow_relation: bool,
+) -> Result<()> {
+    validate_non_empty_optional_string(dir, "handler", coord)?;
+    if allow_relation {
+        validate_non_empty_optional_string(dir, "relation", coord)?;
+    }
+
+    let columns_specified = dir
+        .specified_argument_by_name("columns")
+        .is_some_and(|v| !v.is_null());
+    let columns = if columns_specified {
+        validate_non_empty_string_list(dir, "columns", coord)?;
+        ASTHelper::directive_arg_string_list(dir, "columns")
+    } else {
+        None
+    };
+    let columns_enum = ASTHelper::directive_arg_string(dir, "columnsEnum");
+
+    validate_column_allowlist_and_enum(
+        schema,
+        &format!("@{}", dir.name),
+        columns.as_ref(),
+        columns_specified,
+        columns_enum.as_deref(),
+        coord,
+    )
+}
+
+fn validate_order_by_directive(schema: &Schema, dir: &Directive, coord: &str) -> Result<()> {
+    let config = OrderByManipulator::parse_directive_config(dir)?;
+    let columns_specified = dir
+        .specified_argument_by_name("columns")
+        .is_some_and(|v| !v.is_null());
+    if columns_specified {
+        validate_non_empty_string_list(dir, "columns", coord)?;
+    }
+    validate_column_allowlist_and_enum(
+        schema,
+        "@orderBy",
+        config.columns.as_ref(),
+        columns_specified,
+        config.columns_enum.as_deref(),
+        coord,
+    )?;
+
+    for rel in &config.relations {
+        if rel.relation.trim().is_empty() {
+            return Err(LighthouseError::directive(format!(
+                "@orderBy `relations` entry on `{coord}` requires a non-empty `relation` name"
+            )));
+        }
+        validate_column_allowlist_and_enum(
+            schema,
+            &format!("@orderBy(relation: \"{}\")", rel.relation),
+            rel.columns.as_ref(),
+            rel.columns.is_some(),
+            rel.columns_enum.as_deref(),
+            coord,
+        )?;
+    }
+    Ok(())
 }
 
 fn validate_object_return_type(

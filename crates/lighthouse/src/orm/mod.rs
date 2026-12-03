@@ -35,10 +35,12 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use crate::directives::TrashedMode;
 use crate::error::{LighthouseError, Result};
 use crate::execution::{GraphQLObject, ResolvedValue};
+use crate::order_by::OrderByHandler;
 use crate::pagination::{
     ConnectionField, PaginationArgs, PaginationType, PaginatorField, SimplePaginatorField,
-    ZeroPerPageLengthAwarePaginator, ZeroPerPagePaginator,
+    ZeroPerPageLengthAwarePaginator, ZeroPerPagePaginator, paginate_slice,
 };
+use crate::where_conditions::WhereConditionsHandler;
 
 pub use batch_loader::{BatchKey, BatchLoaderRegistry, RelationBatchLoader};
 pub use bind::{
@@ -46,8 +48,9 @@ pub use bind::{
     collect_pending_bindings, resolve_bindings,
 };
 pub use filters::{
-    BuilderInvocation, ModelFilter, QuerySpec, ScopeInvocation, apply_filters, extract_query_spec,
-    filter_to_condition, json_to_db_value,
+    BuilderInvocation, ModelFilter, QueryExtractContext, QuerySpec, ScopeInvocation, apply_filters,
+    extract_query_spec, extract_query_spec_with_context, filter_to_condition, json_to_db_value,
+    resolve_where_conditions_into_spec,
 };
 pub use models_loader::{
     AggregateModelsLoader, CountModelsLoader, LoadedRelation, ModelsLoader, PaginatedModelsLoader,
@@ -534,6 +537,14 @@ pub trait ErasedModel: Send + Sync + fmt::Debug {
     /// Executes an `@all`-style query using a full [`QuerySpec`].
     async fn query_all(&self, spec: &QuerySpec) -> Result<Vec<Arc<dyn GraphQLObject>>>;
 
+    /// Executes an `@all`-style query with an explicit [`ModelRegistry`] for `@whereConditions`
+    /// (`HAS`) and relation/aggregate `@orderBy`.
+    async fn query_all_with_models(
+        &self,
+        spec: &QuerySpec,
+        models: &ModelRegistry,
+    ) -> Result<Vec<Arc<dyn GraphQLObject>>>;
+
     /// Batch-fetches rows where `column IN (values)` together with `spec` constraints.
     async fn fetch_by_column_in(
         &self,
@@ -548,6 +559,15 @@ pub trait ErasedModel: Send + Sync + fmt::Debug {
         &self,
         spec: &QuerySpec,
         pagination: &PaginationArgs,
+    ) -> Result<ResolvedValue>;
+
+    /// Executes a paginated query with an explicit [`ModelRegistry`] for `@whereConditions`
+    /// (`HAS`) and relation/aggregate `@orderBy`.
+    async fn fetch_paginated_with_models(
+        &self,
+        spec: &QuerySpec,
+        pagination: &PaginationArgs,
+        models: &ModelRegistry,
     ) -> Result<ResolvedValue>;
 
     /// Legacy convenience wrapper for `@all` delegating to [`ErasedModel::query_all`].
@@ -571,6 +591,14 @@ pub trait ErasedModel: Send + Sync + fmt::Debug {
 
     /// Executes a `@first` query returning the first matching model or `None`.
     async fn fetch_first(&self, spec: &QuerySpec) -> Result<Option<Arc<dyn GraphQLObject>>>;
+
+    /// Executes a `@first` query with an explicit [`ModelRegistry`] for `@whereConditions`
+    /// (`HAS`) and relation/aggregate `@orderBy`.
+    async fn fetch_first_with_models(
+        &self,
+        spec: &QuerySpec,
+        models: &ModelRegistry,
+    ) -> Result<Option<Arc<dyn GraphQLObject>>>;
 
     /// Executes a `@find` query returning a unique matching model.
     ///
@@ -829,6 +857,27 @@ impl<M: GraphQLModel> ModelAdapter<M> {
         // Apply all filters (supporting `orWhere` clauses).
         query = apply_filters(query, &spec.filters, M::primary_key())?;
 
+        // Apply pre-compiled `@whereConditions` / `@whereHasConditions` or lazily compile fallback.
+        if !spec.compiled_conditions.0.is_empty() {
+            for cond in &spec.compiled_conditions.0 {
+                query = query.filter(cond.clone());
+            }
+        } else if !spec.where_conditions.is_empty() {
+            let fallback_models = ModelRegistry::from_inventory();
+            let handler = WhereConditionsHandler::new();
+            for node in &spec.where_conditions {
+                if !node.is_empty() {
+                    let cond = handler.build_condition(node, self, &fallback_models)?;
+                    query = query.filter(cond);
+                }
+            }
+        }
+
+        // Apply SQL `ORDER BY` directly when no relation/aggregate sort clauses are present.
+        if !spec.order_by.is_empty() && !OrderByHandler::has_relation_clauses(&spec.order_by) {
+            query = OrderByHandler::apply_column_orders(&spec.order_by, query);
+        }
+
         if let Some(limit) = spec.limit {
             query = query.limit(limit);
         }
@@ -907,6 +956,10 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
     }
 
     async fn query_all(&self, spec: &QuerySpec) -> Result<Vec<Arc<dyn GraphQLObject>>> {
+        if OrderByHandler::has_relation_clauses(&spec.order_by) {
+            let fallback_models = ModelRegistry::from_inventory();
+            return self.query_all_with_models(spec, &fallback_models).await;
+        }
         let query = self.build_query(spec)?;
         let rows: Vec<M> = query
             .get()
@@ -917,6 +970,56 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
             .into_iter()
             .map(|row| Arc::new(row) as Arc<dyn GraphQLObject>)
             .collect())
+    }
+
+    async fn query_all_with_models(
+        &self,
+        spec: &QuerySpec,
+        models: &ModelRegistry,
+    ) -> Result<Vec<Arc<dyn GraphQLObject>>> {
+        let mut resolved_spec = spec.clone();
+        if !resolved_spec.where_conditions.is_empty() && resolved_spec.compiled_conditions.0.is_empty()
+        {
+            resolve_where_conditions_into_spec(
+                &mut resolved_spec,
+                &WhereConditionsHandler::new(),
+                self,
+                models,
+            )?;
+        }
+
+        if !OrderByHandler::has_relation_clauses(&resolved_spec.order_by) {
+            let query = self.build_query(&resolved_spec)?;
+            let rows: Vec<M> = query.get().await.map_err(|err| {
+                LighthouseError::Execution(format!("Database query failed: {err}"))
+            })?;
+            return Ok(rows
+                .into_iter()
+                .map(|row| Arc::new(row) as Arc<dyn GraphQLObject>)
+                .collect());
+        }
+
+        let limit = resolved_spec.limit.take();
+        let query = self.build_query(&resolved_spec)?;
+        let rows: Vec<M> = query
+            .get()
+            .await
+            .map_err(|err| LighthouseError::Execution(format!("Database query failed: {err}")))?;
+        let mut objects: Vec<Arc<dyn GraphQLObject>> = rows
+            .into_iter()
+            .map(|row| Arc::new(row) as Arc<dyn GraphQLObject>)
+            .collect();
+        OrderByHandler::sort_objects_by_relations(
+            &mut objects,
+            M::model_name(),
+            &resolved_spec.order_by,
+            models,
+        )
+        .await?;
+        if let Some(lim) = limit {
+            objects.truncate(lim as usize);
+        }
+        Ok(objects)
     }
 
     async fn fetch_by_column_in(
@@ -941,6 +1044,12 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
         spec: &QuerySpec,
         pagination: &PaginationArgs,
     ) -> Result<ResolvedValue> {
+        if OrderByHandler::has_relation_clauses(&spec.order_by) {
+            let fallback_models = ModelRegistry::from_inventory();
+            return self
+                .fetch_paginated_with_models(spec, pagination, &fallback_models)
+                .await;
+        }
         let mut base_spec = spec.clone();
         base_spec.limit = None;
 
@@ -1047,7 +1156,57 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
         }
     }
 
+    async fn fetch_paginated_with_models(
+        &self,
+        spec: &QuerySpec,
+        pagination: &PaginationArgs,
+        models: &ModelRegistry,
+    ) -> Result<ResolvedValue> {
+        let mut resolved_spec = spec.clone();
+        if !resolved_spec.where_conditions.is_empty() && resolved_spec.compiled_conditions.0.is_empty()
+        {
+            resolve_where_conditions_into_spec(
+                &mut resolved_spec,
+                &WhereConditionsHandler::new(),
+                self,
+                models,
+            )?;
+        }
+
+        if !OrderByHandler::has_relation_clauses(&resolved_spec.order_by) {
+            return self.fetch_paginated(&resolved_spec, pagination).await;
+        }
+
+        let mut base_spec = resolved_spec;
+        base_spec.limit = None;
+        if pagination.is_zero_per_page() {
+            return match pagination.pagination_type {
+                PaginationType::Simple => {
+                    Ok(ZeroPerPagePaginator::new(pagination.page).to_resolved_value())
+                }
+                PaginationType::Paginator => {
+                    let total = self.fetch_count(&base_spec).await? as usize;
+                    Ok(ZeroPerPageLengthAwarePaginator::new(total, pagination.page)
+                        .to_paginator_value())
+                }
+                PaginationType::Connection => {
+                    let total = self.fetch_count(&base_spec).await? as usize;
+                    Ok(ZeroPerPageLengthAwarePaginator::new(total, pagination.page)
+                        .to_connection_value())
+                }
+            };
+        }
+
+        let objects = self.query_all_with_models(&base_spec, models).await?;
+        let items: Vec<ResolvedValue> = objects.into_iter().map(ResolvedValue::Object).collect();
+        paginate_slice(items, pagination)
+    }
+
     async fn fetch_first(&self, spec: &QuerySpec) -> Result<Option<Arc<dyn GraphQLObject>>> {
+        if OrderByHandler::has_relation_clauses(&spec.order_by) {
+            let fallback_models = ModelRegistry::from_inventory();
+            return self.fetch_first_with_models(spec, &fallback_models).await;
+        }
         let query = self.build_query(spec)?;
         let row: Option<M> = query
             .first()
@@ -1055,6 +1214,35 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
             .map_err(|err| LighthouseError::Execution(format!("Database query failed: {err}")))?;
 
         Ok(row.map(|r| Arc::new(r) as Arc<dyn GraphQLObject>))
+    }
+
+    async fn fetch_first_with_models(
+        &self,
+        spec: &QuerySpec,
+        models: &ModelRegistry,
+    ) -> Result<Option<Arc<dyn GraphQLObject>>> {
+        let mut resolved_spec = spec.clone();
+        if !resolved_spec.where_conditions.is_empty() && resolved_spec.compiled_conditions.0.is_empty()
+        {
+            resolve_where_conditions_into_spec(
+                &mut resolved_spec,
+                &WhereConditionsHandler::new(),
+                self,
+                models,
+            )?;
+        }
+
+        if !OrderByHandler::has_relation_clauses(&resolved_spec.order_by) {
+            return self.fetch_first(&resolved_spec).await;
+        }
+
+        let mut first_spec = resolved_spec;
+        first_spec.limit = Some(1);
+        Ok(self
+            .query_all_with_models(&first_spec, models)
+            .await?
+            .into_iter()
+            .next())
     }
 
     async fn fetch_find(

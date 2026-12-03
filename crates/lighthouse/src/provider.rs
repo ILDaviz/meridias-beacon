@@ -13,7 +13,9 @@ use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 use serde_json::Value;
 
-use crate::config::{LighthouseConfig, PaginationConfig, SecurityConfig};
+use crate::config::{
+    LighthouseConfig, OrderByConfig, PaginationConfig, SecurityConfig, WhereConditionsConfig,
+};
 use crate::directives::{
     ComplexityResolverDirective, FieldMiddleware, MockResolverService, TypeResolver,
 };
@@ -24,6 +26,9 @@ use crate::scalars::{EnumRegistration, GraphQLEnum, GraphQLScalar};
 use crate::validation::{
     AsyncValidationRule, QueryValidationRule, RateLimiterConfig, RateLimiterRegistry,
     RegisteredValidator, ThrottleContext, Validator,
+};
+use crate::where_conditions::{
+    Operator, WhereConditionNode, WhereConditionsDirectiveConfig, WhereConditionsHandlerCallback,
 };
 
 /// Boxed future returned by registered `@event` dispatchers.
@@ -315,6 +320,14 @@ pub struct LighthouseRegistry {
     pub validation_rules: Vec<Arc<dyn QueryValidationRule>>,
     /// Active query security settings (`max_query_depth`, `max_query_complexity`, `disable_introspection`).
     pub security: SecurityConfig,
+    /// Dynamic `@whereConditions` settings (`allow_custom_operators`).
+    pub where_conditions: WhereConditionsConfig,
+    /// Dynamic `@orderBy` settings (`most_recent_column`).
+    pub order_by: OrderByConfig,
+    /// Optional custom [`Operator`] registered for `@whereConditions`.
+    pub where_operator: Option<Arc<dyn Operator>>,
+    /// Registered named `@whereConditions(handler: "...")` callbacks.
+    pub where_conditions_handlers: BTreeMap<String, WhereConditionsHandlerCallback>,
     /// Registered subscriptions keyed by exact name.
     pub subscriptions: BTreeMap<String, ComponentEntry>,
     /// Shared `@mock` resolver service.
@@ -364,6 +377,10 @@ impl Default for LighthouseRegistry {
             async_validation_rules: BTreeMap::new(),
             validation_rules: Vec::new(),
             security: SecurityConfig::default(),
+            where_conditions: WhereConditionsConfig::default(),
+            order_by: OrderByConfig::default(),
+            where_operator: None,
+            where_conditions_handlers: BTreeMap::new(),
             subscriptions: BTreeMap::new(),
             mocks: MockResolverService::new(),
             events: LifecycleEventBus::new(),
@@ -413,6 +430,13 @@ impl fmt::Debug for LighthouseRegistry {
             )
             .field("validation_rules_count", &self.validation_rules.len())
             .field("security", &self.security)
+            .field("where_conditions", &self.where_conditions)
+            .field("order_by", &self.order_by)
+            .field("has_where_operator", &self.where_operator.is_some())
+            .field(
+                "where_conditions_handlers",
+                &self.where_conditions_handlers.keys().collect::<Vec<_>>(),
+            )
             .field("subscriptions", &self.subscriptions.keys().collect::<Vec<_>>())
             .field("mocks", &self.mocks)
             .field("events", &self.events)
@@ -435,6 +459,10 @@ pub struct LighthouseServiceProvider {
     pagination_override: Option<PaginationConfig>,
     batchload_relations_override: Option<bool>,
     transactional_mutations_override: Option<bool>,
+    where_conditions_override: Option<WhereConditionsConfig>,
+    order_by_override: Option<OrderByConfig>,
+    where_operator: Option<Arc<dyn Operator>>,
+    where_conditions_handlers: BTreeMap<String, WhereConditionsHandlerCallback>,
     app_env_override: Option<String>,
     upload_local_root: Option<PathBuf>,
     auto_discovery: bool,
@@ -505,6 +533,10 @@ impl LighthouseServiceProvider {
             pagination_override: None,
             batchload_relations_override: None,
             transactional_mutations_override: None,
+            where_conditions_override: None,
+            order_by_override: None,
+            where_operator: None,
+            where_conditions_handlers: BTreeMap::new(),
             app_env_override: None,
             upload_local_root: None,
             auto_discovery: true,
@@ -958,6 +990,46 @@ impl LighthouseServiceProvider {
         self
     }
 
+    /// Overrides dynamic `@whereConditions` settings (such as `allow_custom_operators`).
+    #[must_use]
+    pub fn where_conditions(mut self, config: WhereConditionsConfig) -> Self {
+        self.where_conditions_override = Some(config);
+        self
+    }
+
+    /// Overrides dynamic `@orderBy` settings (such as `most_recent_column`).
+    #[must_use]
+    pub fn order_by(mut self, config: OrderByConfig) -> Self {
+        self.order_by_override = Some(config);
+        self
+    }
+
+    /// Registers a custom [`Operator`] implementation for `@whereConditions`.
+    #[must_use]
+    pub fn register_where_operator(mut self, operator: Arc<dyn Operator>) -> Self {
+        self.where_operator = Some(operator);
+        self
+    }
+
+    /// Registers a named custom `@whereConditions(handler: "...")` /
+    /// `@whereHasConditions(handler: "...")` callback.
+    #[must_use]
+    pub fn register_where_conditions_handler<F>(
+        mut self,
+        name: impl Into<String>,
+        handler: F,
+    ) -> Self
+    where
+        F: Fn(WhereConditionNode, &WhereConditionsDirectiveConfig) -> Result<WhereConditionNode>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.where_conditions_handlers
+            .insert(name.into(), Arc::new(handler));
+        self
+    }
+
     /// Explicitly registers (or overrides) a named async field resolver.
     #[must_use]
     pub fn register_resolver<F, Fut>(mut self, name: impl Into<String>, resolver: F) -> Self
@@ -1161,6 +1233,22 @@ impl LighthouseServiceProvider {
         } else if let Some(cfg) = &self.config_override {
             registry.security = cfg.security.clone();
         }
+        if let Some(wc) = &self.where_conditions_override {
+            registry.where_conditions = wc.clone();
+        } else if let Some(cfg) = &self.config_override {
+            registry.where_conditions = cfg.where_conditions.clone();
+        }
+        if let Some(ob) = &self.order_by_override {
+            registry.order_by = ob.clone();
+        } else if let Some(cfg) = &self.config_override {
+            registry.order_by = cfg.order_by.clone();
+        }
+        registry.where_operator = self.where_operator.clone();
+        for (name, handler) in &self.where_conditions_handlers {
+            registry
+                .where_conditions_handlers
+                .insert(name.clone(), Arc::clone(handler));
+        }
         for (name, scalar) in &self.scalar_instances {
             registry
                 .scalar_instances
@@ -1214,6 +1302,14 @@ impl ServiceProvider for LighthouseServiceProvider {
         if let Some(transactional) = self.transactional_mutations_override {
             config.section_mut::<LighthouseConfig>().transactional_mutations = transactional;
         }
+
+        if let Some(wc) = &self.where_conditions_override {
+            config.section_mut::<LighthouseConfig>().where_conditions = wc.clone();
+        }
+
+        if let Some(ob) = &self.order_by_override {
+            config.section_mut::<LighthouseConfig>().order_by = ob.clone();
+        }
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -1233,6 +1329,12 @@ impl ServiceProvider for LighthouseServiceProvider {
         }
         if self.transactional_mutations_override.is_none() {
             registry.transactional_mutations = cfg.transactional_mutations;
+        }
+        if self.where_conditions_override.is_none() {
+            registry.where_conditions = cfg.where_conditions.clone();
+        }
+        if self.order_by_override.is_none() {
+            registry.order_by = cfg.order_by.clone();
         }
         app.instance(registry.mocks.clone());
         app.instance(registry.events.clone());

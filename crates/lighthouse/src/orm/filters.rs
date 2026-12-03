@@ -3,13 +3,25 @@
 //! `@whereBetween`, `@whereNotBetween`, `@whereNull`, `@whereNotNull`,
 //! and `@whereJsonContains`.
 
-use apollo_compiler::{Node, ast};
+use std::collections::BTreeMap;
+
+use apollo_compiler::{Node, Schema, ast};
 use laravel::db::{Builder, Condition, Value as DbValue, col};
 use serde_json::Value as JsonValue;
 
 use crate::directives::TrashedMode;
 use crate::error::{LighthouseError, Result};
-use crate::execution::{Argument, ArgumentSet, directive_string_arg, directive_string_list_arg};
+use crate::execution::{
+    Argument, ArgumentSet, ArgumentType, directive_string_arg, directive_string_list_arg,
+};
+use crate::order_by::{OrderByClause, OrderByHandler};
+use crate::scalars::EnumRegistry;
+use crate::where_conditions::{
+    WhereConditionNode, WhereConditionsDirectiveConfig, WhereConditionsHandler,
+    WhereConditionsHandlerCallback,
+};
+
+use super::{ErasedModel, ModelRegistry};
 
 /// Dynamic filter applied to a `laravel::db::Builder<M>` query, covering all
 /// 12 Fase 5 filter directives.
@@ -127,8 +139,18 @@ pub struct BuilderInvocation {
     pub value: Option<JsonValue>,
 }
 
+/// Pre-compiled SQL conditions attached to a [`QuerySpec`].
+#[derive(Debug, Clone, Default)]
+pub struct CompiledConditions(pub Vec<Condition>);
+
+impl PartialEq for CompiledConditions {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+    }
+}
+
 /// Unified query specification extracted from field and argument directives for
-/// `@all`, `@find`, `@first`, `@count`, and `@aggregate`.
+/// `@all`, `@find`, `@first`, `@count`, `@aggregate`, `@paginate`, and relations.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuerySpec {
     /// Ordered filter conditions to apply to the query.
@@ -145,6 +167,13 @@ pub struct QuerySpec {
     pub include_all_global_scopes: bool,
     /// Soft-delete visibility filter (`WITHOUT` by default; `WITH` or `ONLY` via `@trashed` / `@softDeletes`).
     pub trashed: TrashedMode,
+    /// Dynamic boolean filter trees from `@whereConditions` and `@whereHasConditions`.
+    pub where_conditions: Vec<WhereConditionNode>,
+    /// Dynamic sort clauses from `@orderBy`.
+    pub order_by: Vec<OrderByClause>,
+    /// Pre-compiled SQL conditions built by [`WhereConditionsHandler`].
+    #[doc(hidden)]
+    pub compiled_conditions: CompiledConditions,
 }
 
 impl Default for QuerySpec {
@@ -165,6 +194,9 @@ impl QuerySpec {
             excluded_global_scopes: Vec::new(),
             include_all_global_scopes: true,
             trashed: TrashedMode::Without,
+            where_conditions: Vec::new(),
+            order_by: Vec::new(),
+            compiled_conditions: CompiledConditions::default(),
         }
     }
 
@@ -179,6 +211,20 @@ impl QuerySpec {
     #[must_use]
     pub fn with_filter(mut self, filter: ModelFilter) -> Self {
         self.filters.push(filter);
+        self
+    }
+
+    /// Appends a parsed [`WhereConditionNode`].
+    #[must_use]
+    pub fn with_where_condition(mut self, condition: WhereConditionNode) -> Self {
+        self.where_conditions.push(condition);
+        self
+    }
+
+    /// Appends an [`OrderByClause`].
+    #[must_use]
+    pub fn with_order_by(mut self, clause: OrderByClause) -> Self {
+        self.order_by.push(clause);
         self
     }
 
@@ -362,18 +408,89 @@ pub fn apply_filters<M>(
     Ok(query)
 }
 
+/// Optional schema/enum/handler context passed to [`extract_query_spec_with_context`]
+/// for full Fase 8 `@whereConditions`, `@whereHasConditions`, and `@orderBy` extraction.
+#[derive(Default, Clone)]
+pub struct QueryExtractContext<'a> {
+    /// Validated `apollo-compiler` schema for enum `@enum(value: ...)` lookups.
+    pub schema: Option<&'a Schema>,
+    /// Runtime [`EnumRegistry`] mapping custom enum values.
+    pub enums: Option<&'a EnumRegistry>,
+    /// Schema AST manipulation metadata (`order_by.*`, `whereConditions:*`).
+    pub doc_metadata: Option<&'a BTreeMap<String, JsonValue>>,
+    /// Configured [`WhereConditionsHandler`] (with custom operator / config).
+    pub where_handler: Option<&'a WhereConditionsHandler>,
+    /// Named custom `@whereConditions(handler: "...")` callbacks.
+    pub custom_handlers: Option<&'a BTreeMap<String, WhereConditionsHandlerCallback>>,
+    /// GraphQL parent type coordinate for metadata lookup (e.g. `"Query"`, `"User"`).
+    pub parent_type: Option<&'a str>,
+    /// GraphQL field coordinate for metadata lookup.
+    pub field_name: Option<&'a str>,
+}
+
+impl std::fmt::Debug for QueryExtractContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryExtractContext")
+            .field("has_schema", &self.schema.is_some())
+            .field("has_enums", &self.enums.is_some())
+            .field("has_doc_metadata", &self.doc_metadata.is_some())
+            .field("parent_type", &self.parent_type)
+            .field("field_name", &self.field_name)
+            .finish()
+    }
+}
+
+/// Compiles any pending [`QuerySpec::where_conditions`] into SQL [`Condition`]s using the
+/// provided `handler`, target `model`, and `models` registry.
+pub fn resolve_where_conditions_into_spec(
+    spec: &mut QuerySpec,
+    handler: &WhereConditionsHandler,
+    model: &dyn ErasedModel,
+    models: &ModelRegistry,
+) -> Result<()> {
+    if spec.where_conditions.is_empty() || !spec.compiled_conditions.0.is_empty() {
+        return Ok(());
+    }
+    let mut compiled = Vec::with_capacity(spec.where_conditions.len());
+    for node in &spec.where_conditions {
+        if node.is_empty() {
+            continue;
+        }
+        compiled.push(handler.build_condition(node, model, models)?);
+    }
+    spec.compiled_conditions = CompiledConditions(compiled);
+    Ok(())
+}
+
 /// Extracts a complete [`QuerySpec`] from field-level directives and an [`ArgumentSet`].
 ///
 /// Supports:
 /// - Field directives: `@all`/`@find`/`@first`/`@count`/`@aggregate` (`scopes`),
-///   `@scope`, `@builder`, `@withoutGlobalScopes`, and field-level `@where`.
+///   `@scope`, `@builder`, `@withoutGlobalScopes`, `@softDeletes`, and field-level `@where`.
 /// - Argument/input-field directives: all 12 filter directives (`@eq`, `@neq`, `@in`, `@notIn`,
 ///   `@like`, `@where`, `@whereKey`, `@whereBetween`, `@whereNotBetween`, `@whereNull`,
-///   `@whereNotNull`, `@whereJsonContains`), `@limit`, `@scope`, and `@builder`.
+///   `@whereNotNull`, `@whereJsonContains`), `@limit`, `@scope`, `@builder`, `@trashed`,
+///   `@whereConditions`, `@whereHasConditions`, and `@orderBy`.
 pub fn extract_query_spec(
     field_directives: &[Node<ast::Directive>],
     arg_set: &ArgumentSet,
     primary_key: &str,
+) -> Result<QuerySpec> {
+    extract_query_spec_with_context(
+        field_directives,
+        arg_set,
+        primary_key,
+        &QueryExtractContext::default(),
+    )
+}
+
+/// Extracts a complete [`QuerySpec`] with schema, enum, metadata, and handler context
+/// for full Fase 8 `@whereConditions`, `@whereHasConditions`, and `@orderBy` support.
+pub fn extract_query_spec_with_context(
+    field_directives: &[Node<ast::Directive>],
+    arg_set: &ArgumentSet,
+    primary_key: &str,
+    ctx: &QueryExtractContext<'_>,
 ) -> Result<QuerySpec> {
     let mut spec = QuerySpec::new();
 
@@ -439,7 +556,7 @@ pub fn extract_query_spec(
     }
 
     let has_soft_deletes = field_directives.iter().any(|d| d.name == "softDeletes");
-    extract_from_argument_set(&mut spec, arg_set, primary_key, has_soft_deletes)?;
+    extract_from_argument_set(&mut spec, arg_set, primary_key, has_soft_deletes, ctx)?;
     Ok(spec)
 }
 
@@ -448,9 +565,10 @@ fn extract_from_argument_set(
     arg_set: &ArgumentSet,
     primary_key: &str,
     has_soft_deletes: bool,
+    ctx: &QueryExtractContext<'_>,
 ) -> Result<()> {
     for arg in arg_set.arguments.values() {
-        extract_from_argument(spec, arg, primary_key, has_soft_deletes)?;
+        extract_from_argument(spec, arg, primary_key, has_soft_deletes, ctx)?;
     }
     Ok(())
 }
@@ -460,6 +578,7 @@ fn extract_from_argument(
     arg: &Argument,
     primary_key: &str,
     has_soft_deletes: bool,
+    ctx: &QueryExtractContext<'_>,
 ) -> Result<()> {
     let default_col = arg
         .directive("rename")
@@ -658,6 +777,81 @@ fn extract_from_argument(
                 })?;
                 spec.trashed = TrashedMode::from_graphql_name(&raw)?;
             }
+            "whereConditions" => {
+                if val.is_null() {
+                    continue;
+                }
+                let config = WhereConditionsDirectiveConfig::from_directive(dir, ctx.schema)?;
+                let default_handler = WhereConditionsHandler::new();
+                let handler = ctx.where_handler.unwrap_or(&default_handler);
+                let mut node = handler.parse_value_with_enums(&val, &config, ctx.enums)?;
+                if let Some(handler_name) = &config.handler {
+                    let cb = ctx
+                        .custom_handlers
+                        .and_then(|map| map.get(handler_name.as_str()))
+                        .ok_or_else(|| {
+                            LighthouseError::directive(format!(
+                                "Custom @whereConditions handler `{handler_name}` on `{}` is not registered.",
+                                arg.name
+                            ))
+                        })?;
+                    node = cb(node, &config)?;
+                }
+                if !node.is_empty() {
+                    spec.where_conditions.push(node);
+                }
+            }
+            "whereHasConditions" => {
+                if val.is_null() {
+                    continue;
+                }
+                let config = WhereConditionsDirectiveConfig::from_directive(dir, ctx.schema)?;
+                let default_handler = WhereConditionsHandler::new();
+                let handler = ctx.where_handler.unwrap_or(&default_handler);
+                let default_rel = config.relation.clone().unwrap_or_else(|| arg.name.clone());
+                let has = handler.parse_has_value(&val, &default_rel, &config, ctx.enums)?;
+                let mut node = WhereConditionNode::has(has);
+                if let Some(handler_name) = &config.handler {
+                    let cb = ctx
+                        .custom_handlers
+                        .and_then(|map| map.get(handler_name.as_str()))
+                        .ok_or_else(|| {
+                            LighthouseError::directive(format!(
+                                "Custom @whereHasConditions handler `{handler_name}` on `{}` is not registered.",
+                                arg.name
+                            ))
+                        })?;
+                    node = cb(node, &config)?;
+                }
+                if !node.is_empty() {
+                    spec.where_conditions.push(node);
+                }
+            }
+            "orderBy" => {
+                if val.is_null() {
+                    continue;
+                }
+                let metadata = ctx.doc_metadata.and_then(|doc_meta| {
+                    ctx.parent_type
+                        .zip(ctx.field_name)
+                        .and_then(|(p, f)| {
+                            OrderByHandler::metadata_for_argument(doc_meta, p, f, &arg.name)
+                        })
+                        .or_else(|| {
+                            OrderByHandler::metadata_for_clause_type(
+                                doc_meta,
+                                unwrap_arg_type_name(&arg.type_info),
+                            )
+                        })
+                });
+                let clauses = OrderByHandler::parse_argument_with_schema(
+                    arg,
+                    ctx.enums,
+                    ctx.schema,
+                    metadata.as_ref(),
+                )?;
+                spec.order_by.extend(clauses);
+            }
             _ => {}
         }
     }
@@ -667,14 +861,28 @@ fn extract_from_argument(
     let consumed_nested = arg.directives.iter().any(|d| {
         matches!(
             d.name.as_str(),
-            "whereBetween" | "whereNotBetween" | "whereJsonContains" | "eq" | "neq"
+            "whereBetween"
+                | "whereNotBetween"
+                | "whereJsonContains"
+                | "eq"
+                | "neq"
+                | "whereConditions"
+                | "whereHasConditions"
+                | "orderBy"
         )
     });
     if !consumed_nested && let Some(nested) = &arg.nested {
-        extract_from_argument_set(spec, nested, primary_key, false)?;
+        extract_from_argument_set(spec, nested, primary_key, false, ctx)?;
     }
 
     Ok(())
+}
+
+fn unwrap_arg_type_name(ty: &ArgumentType) -> &str {
+    match ty {
+        ArgumentType::Named(n) => &n.name,
+        ArgumentType::List(l) => unwrap_arg_type_name(&l.element_type),
+    }
 }
 
 fn eq_condition(column: &str, value: &JsonValue) -> Condition {

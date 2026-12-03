@@ -6,8 +6,8 @@
 
 | Area | Totale in `nuwave/lighthouse` | Stato |
 | :--- | :--- | :--- |
-| Fasi di sviluppo | 13 fasi (Fase 0 → Fase 12) + Milestone 0.5 (Vertical Slice ORM) | 9 / 14 |
-| Direttive SDL built-in | **119 direttive** | 81 / 119 |
+| Fasi di sviluppo | 13 fasi (Fase 0 → Fase 12) + Milestone 0.5 (Vertical Slice ORM) | 10 / 14 |
+| Direttive SDL built-in | **119 direttive** | 84 / 119 |
 | Eventi lifecycle | 12 eventi (`StartRequest` → `EndRequest`) | 12 / 12 |
 | Scalari built-in | 6 scalari (`Date`, `DateTime`, `DateTimeTz`, `DateTimeUtc`, `Upload`, `DateScalar` base) | 6 / 6 |
 | Comandi CLI (`lighthouse:*`) | 16 comandi eseguibili + generatori base & stubs | 0 / 16 |
@@ -309,16 +309,16 @@
 
 ## Fase 8 — Query Dinamiche: `@whereConditions` & `@orderBy`
 
-- [ ] **WhereConditions**
-  - [ ] `@whereConditions` (generazione dinamica input type `WhereConditions` nell'AST con `column`, `operator`, `value`, `AND`, `OR`, `HAS`)
-  - [ ] `@whereHasConditions` (filtraggio ricorsivo su relazioni `EXISTS` / `HAS` con `condition`, `operator`, `amount`)
-  - [ ] `WhereConditionsHandler`
-  - [ ] `Operator` trait + `SQLOperator` default (`EQ`, `NEQ`, `GT`, `GTE`, `LT`, `LTE`, `LIKE`, `NOT_LIKE`, `IN`, `NOT_IN`, `BETWEEN`, `NOT_BETWEEN`, `IS_NULL`, `IS_NOT_NULL`)
-  - [ ] Supporto `columns` allowlist e `columnsEnum` tipizzato nello schema
-- [ ] **OrderBy**
-  - [ ] `@orderBy` (generazione `OrderByClause` / `SortOrder` `ASC`/`DESC`)
-  - [ ] Supporto `columns`, `columnsEnum`, ordinamento per colonne di relazioni (`relations`), e ordinamento per aggregati (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`)
-- [ ] **Criterio di completamento Fase 8**: Test su alberi booleani complessi (`AND`/`OR`/`HAS` annidati), enum ristrette per sicurezza e ordinamento per relazioni/aggregati.
+- [x] **WhereConditions**
+  - [x] `@whereConditions` (generazione dinamica input type `WhereConditions` nell'AST con `column`, `operator`, `value`, `AND`, `OR`, `HAS`)
+  - [x] `@whereHasConditions` (filtraggio ricorsivo su relazioni `EXISTS` / `HAS` con `condition`, `operator`, `amount`)
+  - [x] `WhereConditionsHandler`
+  - [x] `Operator` trait + `SQLOperator` default (`EQ`, `NEQ`, `GT`, `GTE`, `LT`, `LTE`, `LIKE`, `NOT_LIKE`, `IN`, `NOT_IN`, `BETWEEN`, `NOT_BETWEEN`, `IS_NULL`, `IS_NOT_NULL`)
+  - [x] Supporto `columns` allowlist e `columnsEnum` tipizzato nello schema
+- [x] **OrderBy**
+  - [x] `@orderBy` (generazione `OrderByClause` / `SortOrder` `ASC`/`DESC`)
+  - [x] Supporto `columns`, `columnsEnum`, ordinamento per colonne di relazioni (`relations`), e ordinamento per aggregati (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`)
+- [x] **Criterio di completamento Fase 8**: Test su alberi booleani complessi (`AND`/`OR`/`HAS` annidati), enum ristrette per sicurezza e ordinamento per relazioni/aggregati.
 
 ---
 
@@ -480,11 +480,11 @@
 - [x] `@whereNull` (Fase 5)
 - [x] `@whereNotNull` (Fase 5)
 - [x] `@whereJsonContains` (Fase 5)
-- [ ] `@whereConditions` (Fase 8)
-- [ ] `@whereHasConditions` (Fase 8)
+- [x] `@whereConditions` (Fase 8)
+- [x] `@whereHasConditions` (Fase 8)
 
 ### 3. Ordinamento & Paginazione (2)
-- [ ] `@orderBy` (Fase 8)
+- [x] `@orderBy` (Fase 8)
 - [x] `@paginate` (Fase 6)
 
 ### 4. Relazioni & Eager Loading (15)

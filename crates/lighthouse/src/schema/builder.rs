@@ -11,8 +11,10 @@ use crate::ast::{ASTBuilder, ASTCache, CachedAST, DocumentAST};
 use crate::directives::soft_deletes::SoftDeletesManipulator;
 use crate::error::Result;
 use crate::execution::ExecutableSchema;
+use crate::order_by::OrderByManipulator;
 use crate::pagination::PaginationManipulator;
 use crate::provider::LighthouseRegistry;
+use crate::where_conditions::{WhereConditionsManipulator, WhereHasConditionsManipulator};
 
 use super::directive_locator::DirectiveLocator;
 use super::source::SchemaSourceProvider;
@@ -132,19 +134,17 @@ impl SchemaBuilder {
     /// Builds a ready-to-execute [`ExecutableSchema`] asynchronously.
     pub async fn build(&self) -> Result<ExecutableSchema> {
         let built = self.build_document().await?;
-        Ok(ExecutableSchema::from_valid_schema(
-            built.valid_schema,
-            &self.registry,
-        ))
+        let mut schema = ExecutableSchema::from_valid_schema(built.valid_schema, &self.registry);
+        schema.set_metadata(built.document.metadata);
+        Ok(schema)
     }
 
     /// Builds a ready-to-execute [`ExecutableSchema`] synchronously.
     pub fn build_sync(&self) -> Result<ExecutableSchema> {
         let built = self.build_document_sync()?;
-        Ok(ExecutableSchema::from_valid_schema(
-            built.valid_schema,
-            &self.registry,
-        ))
+        let mut schema = ExecutableSchema::from_valid_schema(built.valid_schema, &self.registry);
+        schema.set_metadata(built.document.metadata);
+        Ok(schema)
     }
 
     fn finish_from_cached(&self, cached: CachedAST) -> Result<BuiltSchema> {
@@ -169,6 +169,19 @@ impl SchemaBuilder {
         SoftDeletesManipulator::new().register_on_builder(&mut ast_builder);
         PaginationManipulator::from_config(&self.registry.pagination)
             .register_on_builder(&mut ast_builder);
+        match &self.registry.where_operator {
+            Some(op) => {
+                WhereConditionsManipulator::with_operator(Arc::clone(op))
+                    .register_on_builder(&mut ast_builder);
+                WhereHasConditionsManipulator::with_operator(Arc::clone(op))
+                    .register_on_builder(&mut ast_builder);
+            }
+            None => {
+                WhereConditionsManipulator::new().register_on_builder(&mut ast_builder);
+                WhereHasConditionsManipulator::new().register_on_builder(&mut ast_builder);
+            }
+        }
+        OrderByManipulator::new().register_on_builder(&mut ast_builder);
         self.locator.populate_ast_builder(&mut ast_builder);
         ast_builder.manipulate(&mut document)?;
 
@@ -190,6 +203,19 @@ impl SchemaBuilder {
         crate::DEFAULT_SCHEMA.hash(&mut hasher);
         self.registry.pagination.default_count.hash(&mut hasher);
         self.registry.pagination.max_count.hash(&mut hasher);
+        self.registry
+            .where_conditions
+            .allow_custom_operators
+            .hash(&mut hasher);
+        self.registry
+            .where_operator
+            .as_ref()
+            .map(|op| op.enum_name())
+            .hash(&mut hasher);
+        self.registry
+            .order_by
+            .most_recent_column
+            .hash(&mut hasher);
         stitched_sdl.hash(&mut hasher);
         for name in self.locator.names() {
             name.hash(&mut hasher);

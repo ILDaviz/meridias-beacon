@@ -17,6 +17,41 @@ scalar DateTimeUtc
 "Can be used as an argument to upload files using https://github.com/jaydenseric/graphql-multipart-request-spec."
 scalar Upload
 
+"Loose type that allows any value. Be careful when passing in large `Int` or `Float` literals, as they may not be parsed correctly on the server side."
+scalar Mixed
+
+"The available SQL operators that are used to filter query results."
+enum SQLOperator {
+    "Equal operator (`=`)"
+    EQ
+    "Not equal operator (`!=`)"
+    NEQ
+    "Greater than operator (`>`)"
+    GT
+    "Greater than or equal operator (`>=`)"
+    GTE
+    "Less than operator (`<`)"
+    LT
+    "Less than or equal operator (`<=`)"
+    LTE
+    "Simple pattern matching (`LIKE`)"
+    LIKE
+    "Negation of simple pattern matching (`NOT LIKE`)"
+    NOT_LIKE
+    "Whether a value is within a set of values (`IN`)"
+    IN
+    "Whether a value is not within a set of values (`NOT IN`)"
+    NOT_IN
+    "Whether a value is within a range of values (`BETWEEN`)"
+    BETWEEN
+    "Whether a value is not within a range of values (`NOT BETWEEN`)"
+    NOT_BETWEEN
+    "Whether a value is null (`IS NULL`)"
+    IS_NULL
+    "Whether a value is not null (`IS NOT NULL`)"
+    IS_NOT_NULL
+}
+
 "Directions for ordering a list of records."
 enum SortOrder {
     "Sort records in ascending order."
@@ -679,3 +714,45 @@ directive @forceDelete(
     "Decode Relay global IDs (`base64(\"Type:id\")`) before force-deleting."
     globalId: Boolean = false
 ) on FIELD_DEFINITION
+
+"Allow clients to filter a query using dynamic boolean condition trees (`AND`, `OR`, `HAS`)."
+directive @whereConditions(
+    "Restrict the list of columns that may be filtered."
+    columns: [String!]
+    "Reference an enum type whose members list the allowed columns."
+    columnsEnum: String
+    "Optional custom `WhereConditionsHandler` name."
+    handler: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Allow clients to filter a query by related models using dynamic condition trees (`EXISTS` / `HAS`)."
+directive @whereHasConditions(
+    "Specify the relation name if it differs from the argument name."
+    relation: String
+    "Restrict the list of columns that may be filtered on the related model."
+    columns: [String!]
+    "Reference an enum type whose members list the allowed columns on the related model."
+    columnsEnum: String
+    "Optional custom `WhereConditionsHandler` name."
+    handler: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Configuration for ordering by a related model's columns or aggregates in `@orderBy`."
+input OrderByRelation {
+    "Exact relation name on the model."
+    relation: String!
+    "Restrict the list of columns on the related model."
+    columns: [String!]
+    "Reference an enum type whose members list the allowed columns on the related model."
+    columnsEnum: String
+}
+
+"Allow clients to specify dynamic ordering (`ASC` / `DESC`) by columns, related columns, or relation aggregates."
+directive @orderBy(
+    "Restrict the list of columns that may be ordered by."
+    columns: [String!]
+    "Reference an enum type whose members list the allowed columns."
+    columnsEnum: String
+    "Allow ordering by columns or aggregates of related models."
+    relations: [OrderByRelation!]
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
