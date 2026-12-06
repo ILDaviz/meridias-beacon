@@ -23,6 +23,10 @@ pub struct IntrospectionFilter {
     pub hidden_types: HashSet<String>,
     /// Exact `"ParentType.fieldName"` coordinates to hide from `__Type.fields`.
     pub hidden_fields: HashSet<String>,
+    /// Exact `(parent_type, field_name, arg_name)` arguments to hide from `__Field.args`.
+    pub hidden_arguments: HashSet<(String, String, String)>,
+    /// Exact `(input_type, field_name)` input fields to hide from `__Type.inputFields`.
+    pub hidden_input_fields: HashSet<(String, String)>,
     /// Active application environment used to evaluate `@hide(env: ...)` and `@show(env: ...)`.
     pub app_env: Option<String>,
 }
@@ -55,10 +59,31 @@ impl IntrospectionFilter {
     /// Returns `true` if any types or fields are hidden (either explicitly or via `@hide`/`@show`).
     #[must_use]
     pub fn is_active(&self, schema: &Schema) -> bool {
-        if !self.hidden_types.is_empty() || !self.hidden_fields.is_empty() {
+        if !self.hidden_types.is_empty()
+            || !self.hidden_fields.is_empty()
+            || !self.hidden_arguments.is_empty()
+            || !self.hidden_input_fields.is_empty()
+        {
             return true;
         }
         has_visibility_directives(schema)
+    }
+
+    /// Merges `@feature` visibility exclusions into this [`IntrospectionFilter`].
+    #[cfg(feature = "feature-flags")]
+    pub fn apply_feature_visibility(&mut self, visibility: &crate::feature_flags::FeatureVisibility) {
+        for ty in &visibility.hidden_types {
+            self.hidden_types.insert(ty.clone());
+        }
+        for (ty, field) in &visibility.hidden_fields {
+            self.hidden_fields.insert(format!("{ty}.{field}"));
+        }
+        for coord in &visibility.hidden_arguments {
+            self.hidden_arguments.insert(coord.clone());
+        }
+        for coord in &visibility.hidden_input_fields {
+            self.hidden_input_fields.insert(coord.clone());
+        }
     }
 
     /// Produces a filtered [`Valid<Schema>`] with hidden types, fields, input fields,
@@ -97,6 +122,17 @@ impl IntrospectionFilter {
                                 && is_ast_element_visible(&field.directives, env)
                                 && !removed_types.contains(field.ty.inner_named_type().as_str())
                         });
+                        for (field_name, field) in &mut obj.fields {
+                            let field_str = field_name.as_str().to_owned();
+                            let f = field.make_mut();
+                            f.arguments.retain(|arg| {
+                                !self.hidden_arguments.contains(&(
+                                    ty_str.clone(),
+                                    field_str.clone(),
+                                    arg.name.as_str().to_owned(),
+                                )) && !removed_types.contains(arg.ty.inner_named_type().as_str())
+                            });
+                        }
                     }
                     ExtendedType::Interface(node) => {
                         let iface = node.make_mut();
@@ -106,6 +142,17 @@ impl IntrospectionFilter {
                                 && is_ast_element_visible(&field.directives, env)
                                 && !removed_types.contains(field.ty.inner_named_type().as_str())
                         });
+                        for (field_name, field) in &mut iface.fields {
+                            let field_str = field_name.as_str().to_owned();
+                            let f = field.make_mut();
+                            f.arguments.retain(|arg| {
+                                !self.hidden_arguments.contains(&(
+                                    ty_str.clone(),
+                                    field_str.clone(),
+                                    arg.name.as_str().to_owned(),
+                                )) && !removed_types.contains(arg.ty.inner_named_type().as_str())
+                            });
+                        }
                     }
                     ExtendedType::Enum(node) => {
                         let enum_ty = node.make_mut();
@@ -115,8 +162,11 @@ impl IntrospectionFilter {
                     }
                     ExtendedType::InputObject(node) => {
                         let input = node.make_mut();
-                        input.fields.retain(|_, field| {
-                            is_ast_element_visible(&field.directives, env)
+                        input.fields.retain(|field_name, field| {
+                            !self
+                                .hidden_input_fields
+                                .contains(&(ty_str.clone(), field_name.as_str().to_owned()))
+                                && is_ast_element_visible(&field.directives, env)
                                 && !removed_types.contains(field.ty.inner_named_type().as_str())
                         });
                     }

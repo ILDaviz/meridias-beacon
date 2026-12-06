@@ -45,6 +45,8 @@ impl SchemaValidator {
         let valid = document.validate()?;
         validate_root_query(&valid)?;
         validate_lighthouse_directives(&valid, locator)?;
+        #[cfg(feature = "federation")]
+        crate::federation::FederationSchemaValidator::new().validate(&valid)?;
         Ok(valid)
     }
 }
@@ -83,6 +85,11 @@ fn validate_lighthouse_directives(
                         validate_non_empty_present_string_list(&dir.node, "with", type_name.as_str())?;
                     } else if dir.name == "cacheControl" {
                         validate_cache_control_directive(&dir.node, type_name.as_str())?;
+                    } else if dir.name == "node" {
+                        validate_non_empty_optional_string(&dir.node, "resolver", type_name.as_str())?;
+                        validate_non_empty_optional_string(&dir.node, "model", type_name.as_str())?;
+                    } else if dir.name == "feature" {
+                        validate_non_empty_required_string(&dir.node, "name", type_name.as_str())?;
                     }
                 }
 
@@ -116,6 +123,8 @@ fn validate_lighthouse_directives(
                         )?;
                     } else if dir.name == "cacheControl" {
                         validate_cache_control_directive(&dir.node, type_name.as_str())?;
+                    } else if dir.name == "feature" {
+                        validate_non_empty_required_string(&dir.node, "name", type_name.as_str())?;
                     }
                 }
                 for (field_name, field) in &iface.fields {
@@ -140,6 +149,8 @@ fn validate_lighthouse_directives(
                         validate_sanitize_directive(&dir.node, type_name.as_str())?;
                     } else if dir.name == "validator" {
                         validate_validator_directive(&dir.node, type_name.as_str())?;
+                    } else if dir.name == "feature" {
+                        validate_non_empty_required_string(&dir.node, "name", type_name.as_str())?;
                     }
                 }
                 for (field_name, field) in &input.fields {
@@ -159,6 +170,8 @@ fn validate_lighthouse_directives(
                             "class",
                             type_name.as_str(),
                         )?;
+                    } else if dir.name == "feature" {
+                        validate_non_empty_required_string(&dir.node, "name", type_name.as_str())?;
                     }
                 }
             }
@@ -173,12 +186,17 @@ fn validate_lighthouse_directives(
                         )?;
                     } else if dir.name == "cacheControl" {
                         validate_cache_control_directive(&dir.node, type_name.as_str())?;
+                    } else if dir.name == "feature" {
+                        validate_non_empty_required_string(&dir.node, "name", type_name.as_str())?;
                     }
                 }
             }
             ExtendedType::Enum(e) => {
                 for dir in &e.directives.0 {
                     check_directive_known(schema, locator, &dir.node, type_name.as_str())?;
+                    if dir.name == "feature" {
+                        validate_non_empty_required_string(&dir.node, "name", type_name.as_str())?;
+                    }
                 }
                 for (val_name, val) in &e.values {
                     let coord = format!("{type_name}.{val_name}");
@@ -368,6 +386,10 @@ fn validate_field_directive(
             }
             validate_non_empty_optional_string(dir, "queue", coord)
         }
+        "globalId" => validate_global_id_decode_arg(dir, coord),
+        "scoutBuilder" => validate_non_empty_required_string(dir, "method", coord),
+        "feature" => validate_non_empty_required_string(dir, "name", coord),
+        "tracing" => Ok(()),
         _ => Ok(()),
     }
 }
@@ -475,8 +497,24 @@ fn validate_arg_or_input_directive(
             }
             Ok(())
         }
+        "globalId" => validate_global_id_decode_arg(dir, coord),
+        "search" => validate_non_empty_optional_string(dir, "within", coord),
+        "scoutBuilder" => validate_non_empty_required_string(dir, "method", coord),
+        "feature" => validate_non_empty_required_string(dir, "name", coord),
         _ => Ok(()),
     }
+}
+
+fn validate_global_id_decode_arg(dir: &Directive, coord: &str) -> Result<()> {
+    if let Some(raw) = ASTHelper::directive_arg_string(dir, "decode") {
+        let upper = raw.trim().to_ascii_uppercase();
+        if !matches!(upper.as_str(), "ID" | "TYPE" | "ARRAY") {
+            return Err(LighthouseError::directive(format!(
+                "Invalid @globalId(decode: \"{raw}\") on `{coord}`: expected `\"ID\"`, `\"TYPE\"`, or `\"ARRAY\"`"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_count_directive(

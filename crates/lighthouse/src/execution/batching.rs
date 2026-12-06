@@ -269,6 +269,7 @@ pub(crate) async fn resolve_paginate_directive(
     argument_set: &ArgumentSet,
     args: &ArgumentMap,
     query_auth: Option<&QueryAuthContext>,
+    context: &dyn GraphQLContext,
 ) -> Result<ResolvedValue> {
     let pag_type = match super::schema::directive_enum_or_string_arg(paginate_dir, "type") {
         Some(raw) => PaginationType::from_graphql_name(&raw)?,
@@ -300,6 +301,23 @@ pub(crate) async fn resolve_paginate_directive(
     }
 
     let model_name = resolve_paginate_model_name(schema, field, paginate_dir);
+
+    #[cfg(feature = "search")]
+    if let Some(paged) = super::phase11::try_resolve_search_paginated(
+        schema,
+        &model_name,
+        field,
+        argument_set,
+        &pag_args,
+        context,
+    )
+    .await?
+    {
+        return Ok(paged);
+    }
+    #[cfg(not(feature = "search"))]
+    let _ = context;
+
     let model = schema.models().get(&model_name).ok_or_else(|| {
         LighthouseError::definition(format!(
             "Model `{model_name}` referenced by @paginate on field `{}` is not registered",

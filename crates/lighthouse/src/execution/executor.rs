@@ -27,6 +27,8 @@ use crate::directives::types::{
     InterfaceDirective, MethodDirective, NamespaceDirective, NamespacedDirective, UnionDirective,
     extract_client_directives,
 };
+#[cfg(feature = "tracing")]
+use crate::error::ClientSafe;
 use crate::error::{LighthouseError, Result};
 use crate::events::{
     BuildExtensionsResponse, EndExecution, ManipulateResult, StartExecution, dispatch,
@@ -167,6 +169,9 @@ pub(super) async fn execute_inner_with_options(
     debug: bool,
     broadcast_root: Option<&JsonValue>,
 ) -> GraphQLExecutionResult {
+    let trace = super::phase11::OperationTraceHandle::start(schema, context.as_ref());
+
+    let parse_start = trace.elapsed_ns();
     let doc = match schema.query_cache().get_or_parse_document(
         schema.schema(),
         schema.schema_fingerprint(),
@@ -195,6 +200,7 @@ pub(super) async fn execute_inner_with_options(
             return GraphQLExecutionResult::Single(GraphQLResponse::from_errors(errors));
         }
     };
+    trace.record_parsing(parse_start, trace.elapsed_ns().saturating_sub(parse_start));
 
     let operation = match doc.operations.get(request.operation_name.as_deref()) {
         Ok(op) => op,
@@ -287,16 +293,19 @@ pub(super) async fn execute_inner_with_options(
     })
     .await;
 
+    let val_start = trace.elapsed_ns();
     let query_ctx = QueryValidationContext::new(schema.schema(), &doc)
         .with_operation_name(request.operation_name.as_deref())
         .with_variables(&coerced_vars_json)
         .with_complexity_resolvers(schema.complexity_resolvers());
     if let Err(err) = schema.validation_rules_provider().validate(&query_ctx) {
+        trace.record_validation(val_start, trace.elapsed_ns().saturating_sub(val_start));
         let pool = ErrorPool::new();
         pool.record(&err, Vec::new(), Vec::new(), schema.error_handlers(), debug);
         let _ = dispatch(EndExecution { has_errors: true }).await;
         return GraphQLExecutionResult::Single(GraphQLResponse::from_errors(pool.take_all()));
     }
+    trace.record_validation(val_start, trace.elapsed_ns().saturating_sub(val_start));
 
     #[cfg(feature = "subscriptions")]
     if matches!(operation.operation_type, OperationType::Subscription) && broadcast_root.is_none() {
@@ -317,12 +326,34 @@ pub(super) async fn execute_inner_with_options(
         return GraphQLExecutionResult::Single(response);
     }
 
+    #[cfg(feature = "feature-flags")]
+    let intro_filter_storage = match super::phase11::effective_introspection_filter(
+        schema,
+        &doc,
+        operation,
+        &context,
+    )
+    .await
+    {
+        Ok(f) => f,
+        Err(err) => {
+            let pool = ErrorPool::new();
+            pool.record(&err, Vec::new(), Vec::new(), schema.error_handlers(), debug);
+            let _ = dispatch(EndExecution { has_errors: true }).await;
+            return GraphQLExecutionResult::Single(GraphQLResponse::from_errors(pool.take_all()));
+        }
+    };
+    #[cfg(feature = "feature-flags")]
+    let intro_filter = &intro_filter_storage;
+    #[cfg(not(feature = "feature-flags"))]
+    let intro_filter = schema.introspection_filter();
+
     let intro = execute_introspection(
         schema.schema(),
         &doc,
         operation,
         &coerced_vars,
-        schema.introspection_filter(),
+        intro_filter,
     );
     if intro.is_request_error {
         let _ = dispatch(EndExecution { has_errors: true }).await;
@@ -347,7 +378,7 @@ pub(super) async fn execute_inner_with_options(
     #[cfg(feature = "defer")]
     let mut deferred_tasks = Vec::new();
 
-    let data = execute_selection_set(
+    let exec_fut = execute_selection_set(
         schema,
         &doc,
         &operation.selection_set,
@@ -364,9 +395,21 @@ pub(super) async fn execute_inner_with_options(
         #[cfg(feature = "defer")]
         Some(&mut deferred_tasks),
         broadcast_root,
+        Some(&trace),
         debug,
-    )
-    .await;
+    );
+
+    #[cfg(feature = "tracing")]
+    let data = {
+        let op_span = crate::tracing::operation_span(
+            op_type_str,
+            operation.name.as_ref().map(|n| n.as_str()),
+            Some(schema.schema_fingerprint()),
+        );
+        ::tracing::Instrument::instrument(exec_fut, op_span).await
+    };
+    #[cfg(not(feature = "tracing"))]
+    let data = exec_fut.await;
 
     let errors = error_pool.take_all();
     let has_errors = !errors.is_empty();
@@ -388,6 +431,18 @@ pub(super) async fn execute_inner_with_options(
         cache_control_header,
     };
     extensions_resp.apply_to(&mut response);
+
+    #[cfg(feature = "tracing")]
+    if let Err(err) = trace.finish_into_extensions(
+        context.request_headers(),
+        &mut response.extensions,
+        op_type_str,
+        operation.name.as_ref().map(|n| n.as_str()),
+    ) {
+        let pool = ErrorPool::new();
+        pool.record(&err, Vec::new(), Vec::new(), schema.error_handlers(), debug);
+        response.errors.extend(pool.take_all());
+    }
 
     let _ = dispatch(ManipulateResult { has_errors }).await;
     let _ = dispatch(EndExecution { has_errors }).await;
@@ -423,6 +478,7 @@ fn execute_selection_set<'a>(
     #[cfg(feature = "database")] batch_registry: Option<&'a BatchLoaderRegistry>,
     #[cfg(feature = "defer")] mut deferred_tasks: Option<&'a mut Vec<crate::defer::DeferredTask>>,
     broadcast_root: Option<&'a JsonValue>,
+    trace: Option<&'a super::phase11::OperationTraceHandle>,
     debug: bool,
 ) -> BoxExecFuture<'a, JsonValue> {
     Box::pin(async move {
@@ -530,6 +586,7 @@ fn execute_selection_set<'a>(
                 #[cfg(feature = "defer")]
                 deferred_tasks.as_deref_mut(),
                 broadcast_root,
+                trace,
                 debug,
                 &mut map,
             )
@@ -558,6 +615,7 @@ pub(super) async fn execute_single_field_into_map(
     #[cfg(feature = "database")] batch_registry: Option<&BatchLoaderRegistry>,
     #[cfg(feature = "defer")] deferred_tasks: Option<&mut Vec<crate::defer::DeferredTask>>,
     broadcast_root: Option<&JsonValue>,
+    trace: Option<&super::phase11::OperationTraceHandle>,
     debug: bool,
     map: &mut JsonMap<String, JsonValue>,
 ) {
@@ -587,6 +645,14 @@ pub(super) async fn execute_single_field_into_map(
             field.name,
             schema.app_env()
         ));
+        error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+        map.insert(response_key, JsonValue::Null);
+        return;
+    }
+
+    if let Err(err) =
+        super::phase11::enforce_field_feature_flags(schema, runtime_type, field, context).await
+    {
         error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
         map.insert(response_key, JsonValue::Null);
         return;
@@ -686,7 +752,7 @@ pub(super) async fn execute_single_field_into_map(
         }
     }
 
-    let resolved = match execute_resolved_field_pipeline(
+    let resolve_fut = execute_resolved_field_pipeline(
         schema,
         parent_selection_ty,
         runtime_type,
@@ -702,9 +768,38 @@ pub(super) async fn execute_single_field_into_map(
         #[cfg(feature = "database")]
         batch_registry,
         broadcast_root,
-    )
-    .await
-    {
+    );
+
+    #[cfg(feature = "tracing")]
+    let resolved_res = {
+        let mut _span_guard = trace.and_then(|t| t.start_field_span(schema, runtime_type, field, &field_path));
+        let otel_field_span = crate::tracing::field_span(
+            runtime_type,
+            field.name.as_str(),
+            &field.ty().to_string(),
+        );
+        let out = ::tracing::Instrument::instrument(resolve_fut, otel_field_span.clone()).await;
+        if let Err(ref err) = out {
+            crate::tracing::record_span_error(
+                &otel_field_span,
+                err.get_category(),
+                &err.to_string(),
+            );
+            if let Some(g) = _span_guard.take() {
+                g.finish_with_error(err.to_string());
+            }
+        } else if let Some(g) = _span_guard.take() {
+            g.finish();
+        }
+        out
+    };
+    #[cfg(not(feature = "tracing"))]
+    let resolved_res = {
+        let _ = trace;
+        resolve_fut.await
+    };
+
+    let resolved = match resolved_res {
         Ok(val) => val,
         Err(err) => {
             error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
@@ -771,6 +866,7 @@ pub(super) async fn execute_single_field_into_map(
     let completed = complete_value(
         schema,
         doc,
+        runtime_type,
         field,
         &resolved,
         variables,
@@ -784,6 +880,7 @@ pub(super) async fn execute_single_field_into_map(
         #[cfg(feature = "defer")]
         deferred_tasks,
         broadcast_root,
+        trace,
         debug,
     )
     .await;
@@ -910,6 +1007,7 @@ pub(super) async fn execute_resolved_field_pipeline(
 fn complete_value<'a>(
     schema: &'a ExecutableSchema,
     doc: &'a Valid<ExecutableDocument>,
+    parent_type: &'a str,
     field: &'a Field,
     value: &'a ResolvedValue,
     variables: &'a JsonMap<String, JsonValue>,
@@ -921,6 +1019,7 @@ fn complete_value<'a>(
     #[cfg(feature = "database")] batch_registry: Option<&'a BatchLoaderRegistry>,
     #[cfg(feature = "defer")] mut deferred_tasks: Option<&'a mut Vec<crate::defer::DeferredTask>>,
     broadcast_root: Option<&'a JsonValue>,
+    trace: Option<&'a super::phase11::OperationTraceHandle>,
     debug: bool,
 ) -> BoxExecFuture<'a, JsonValue> {
     Box::pin(async move {
@@ -934,6 +1033,7 @@ fn complete_value<'a>(
                     let completed = complete_value(
                         schema,
                         doc,
+                        parent_type,
                         field,
                         item,
                         variables,
@@ -947,6 +1047,7 @@ fn complete_value<'a>(
                         #[cfg(feature = "defer")]
                         deferred_tasks.as_deref_mut(),
                         broadcast_root,
+                        trace,
                         debug,
                     )
                     .await;
@@ -975,17 +1076,29 @@ fn complete_value<'a>(
                     #[cfg(feature = "defer")]
                     deferred_tasks,
                     broadcast_root,
+                    trace,
                     debug,
                 )
                 .await
             }
-            leaf => serialize_leaf_value(schema, field, leaf, path, doc, error_pool, debug),
+            leaf => serialize_leaf_value(
+                schema,
+                parent_type,
+                field,
+                leaf,
+                path,
+                doc,
+                error_pool,
+                debug,
+            ),
         }
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serialize_leaf_value(
     schema: &ExecutableSchema,
+    parent_type: &str,
     field: &Field,
     value: &ResolvedValue,
     path: Vec<JsonValue>,
@@ -994,11 +1107,11 @@ fn serialize_leaf_value(
     debug: bool,
 ) -> JsonValue {
     let inner_type_name = field.ty().inner_named_type().as_str();
-    match schema.schema().types.get(inner_type_name) {
+    let raw_json = match schema.schema().types.get(inner_type_name) {
         Some(ExtendedType::Scalar(_)) => {
             if let Some(scalar_impl) = schema.scalar_for(inner_type_name) {
                 match scalar_impl.serialize(value) {
-                    Ok(json) => return json,
+                    Ok(json) => json,
                     Err(err) => {
                         error_pool.record(
                             &err,
@@ -1010,19 +1123,35 @@ fn serialize_leaf_value(
                         return JsonValue::Null;
                     }
                 }
+            } else {
+                value.into_scalar_json()
             }
-            value.into_scalar_json()
         }
         Some(ExtendedType::Enum(_)) => {
             let json = value.into_scalar_json();
             if let Some(enum_impl) = schema.enums().get(inner_type_name)
                 && let Some(member) = enum_impl.to_graphql_name(&json)
             {
-                return JsonValue::String(member.to_owned());
+                JsonValue::String(member.to_owned())
+            } else {
+                json
             }
-            json
         }
         _ => value.into_scalar_json(),
+    };
+
+    match super::phase11::encode_global_id_field_value(schema, parent_type, field, raw_json) {
+        Ok(val) => val,
+        Err(err) => {
+            error_pool.record(
+                &err,
+                path,
+                field_location(doc, field),
+                schema.error_handlers(),
+                debug,
+            );
+            JsonValue::Null
+        }
     }
 }
 
@@ -1376,6 +1505,11 @@ async fn resolve_terminal_field(
     }
 
     // 4. Fase 5 & 6 ORM query, pagination, and relation directives
+    #[cfg(not(feature = "search"))]
+    if let Err(err) = super::phase11::check_search_disabled(field, &argument_set) {
+        return Resolved::sync(Err(err));
+    }
+
     if let Some(all_dir) = field.definition.directives.get("all") {
         return Resolved::sync(
             resolve_all_directive(
@@ -1385,6 +1519,7 @@ async fn resolve_terminal_field(
                 all_dir,
                 &argument_set,
                 &query_auth,
+                context.as_ref(),
             )
             .await,
         );
@@ -1460,6 +1595,7 @@ async fn resolve_terminal_field(
                     &argument_set,
                     &args,
                     Some(&query_auth),
+                    context.as_ref(),
                 )
                 .await,
             );
@@ -1655,6 +1791,53 @@ async fn resolve_terminal_field(
         return Resolved::sync(resolver(parent.clone(), info).await);
     }
 
+    // 5b. Fase 11 automatic resolvers: Federation `_service` / `_entities`, Relay `Query.node`, and standalone `@search`
+    match super::phase11::try_resolve_federation_field(
+        schema,
+        parent_type.as_str(),
+        field,
+        &args,
+        context,
+    )
+    .await
+    {
+        Ok(Some(val)) => return Resolved::sync(Ok(val)),
+        Ok(None) => {}
+        Err(err) => return Resolved::sync(Err(err)),
+    }
+
+    match super::phase11::try_resolve_node_field(
+        schema,
+        parent_type.as_str(),
+        field,
+        &args,
+        context,
+    )
+    .await
+    {
+        Ok(Some(val)) => return Resolved::sync(Ok(val)),
+        Ok(None) => {}
+        Err(err) => return Resolved::sync(Err(err)),
+    }
+
+    #[cfg(feature = "search")]
+    {
+        let search_model = super::phase11::infer_search_model_name(schema, field);
+        match super::phase11::try_resolve_search_list(
+            schema,
+            &search_model,
+            field,
+            &argument_set,
+            context.as_ref(),
+        )
+        .await
+        {
+            Ok(Some(val)) => return Resolved::sync(Ok(val)),
+            Ok(None) => {}
+            Err(err) => return Resolved::sync(Err(err)),
+        }
+    }
+
     // 6. Default property resolution on parent with strict exact name matching
     //    (unless overridden explicitly with `@rename(attribute: "...")`).
     let rust_attr = field
@@ -1847,6 +2030,7 @@ pub(super) async fn prepare_field_arguments(
         }
     }
 
+    super::phase11::decode_global_id_arguments(schema, field, &mut synced)?;
     Ok(synced)
 }
 
@@ -2076,7 +2260,27 @@ async fn resolve_all_directive(
     all_dir: &apollo_compiler::ast::Directive,
     argument_set: &ArgumentSet,
     query_auth: &QueryAuthContext,
+    context: &dyn GraphQLContext,
 ) -> Result<ResolvedValue> {
+    #[cfg(feature = "search")]
+    {
+        let search_model = directive_string_arg(all_dir, "model")
+            .unwrap_or_else(|| super::phase11::infer_search_model_name(schema, field));
+        if let Some(val) = super::phase11::try_resolve_search_list(
+            schema,
+            &search_model,
+            field,
+            argument_set,
+            context,
+        )
+        .await?
+        {
+            return Ok(val);
+        }
+    }
+    #[cfg(not(feature = "search"))]
+    let _ = context;
+
     let model = resolve_model_for_directive(schema, field, all_dir, true)?;
     let spec = super::batching::build_query_spec_with_auth(
         schema,
@@ -2384,6 +2588,7 @@ async fn resolve_all_directive(
     _all_dir: &apollo_compiler::ast::Directive,
     _argument_set: &ArgumentSet,
     _query_auth: &QueryAuthContext,
+    _context: &dyn GraphQLContext,
 ) -> Result<ResolvedValue> {
     Err(LighthouseError::directive(format!(
         "@all on field `{}` requires the `database` feature on `lighthouse`",

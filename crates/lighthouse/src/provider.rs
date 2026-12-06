@@ -21,13 +21,23 @@ use crate::auth::{
 };
 use crate::cache::{CacheKeyAndTags, CacheKeyAndTagsGenerator, QueryCache};
 use crate::config::{
-    LighthouseConfig, OrderByConfig, PaginationConfig, SecurityConfig, SubscriptionsConfig,
-    WhereConditionsConfig,
+    FederationConfig, LighthouseConfig, OrderByConfig, PaginationConfig, SecurityConfig,
+    SubscriptionsConfig, TracingConfig, WhereConditionsConfig,
 };
+#[cfg(feature = "feature-flags")]
+use crate::feature_flags::FeatureFlagRegistry;
+#[cfg(feature = "federation")]
+use crate::federation::{BatchedEntityResolver, EntityResolver, EntityResolverProvider};
+#[cfg(feature = "global-id")]
+use crate::global_id::{Base64GlobalId, GlobalId, NodeRegistry, NodeResolverFn};
+#[cfg(feature = "search")]
+use crate::search::{ScoutEnhancer, SearchEngineAdapter, SearchQuery, SearchRegistry};
 #[cfg(feature = "subscriptions")]
 use crate::subscriptions::{
     GraphQLSubscription, RegisteredSubscription, SubscriptionBroadcaster, SubscriptionStorage,
 };
+#[cfg(feature = "tracing")]
+use crate::tracing::TracingDriver;
 use crate::directives::{
     ComplexityResolverDirective, FieldMiddleware, MockResolverService, TypeResolver,
 };
@@ -370,6 +380,28 @@ pub struct LighthouseRegistry {
     /// Shared [`AsyncMutationQueue`] backing `@async` mutations.
     #[cfg(feature = "async-mutations")]
     pub async_mutation_queue: AsyncMutationQueue,
+    /// Apollo Federation settings (synced from `LighthouseConfig::federation`).
+    pub federation_config: FederationConfig,
+    /// Query tracing settings (synced from `LighthouseConfig::tracing`).
+    pub tracing_config: TracingConfig,
+    /// Shared Relay [`GlobalId`] codec (defaults to [`Base64GlobalId`]).
+    #[cfg(feature = "global-id")]
+    pub global_id: Arc<dyn GlobalId>,
+    /// Shared Relay [`NodeRegistry`] backing `Query.node(id: ID!)` and `@node`.
+    #[cfg(feature = "global-id")]
+    pub node_registry: NodeRegistry,
+    /// Shared Apollo Federation [`EntityResolverProvider`] backing `Query._entities`.
+    #[cfg(feature = "federation")]
+    pub entity_resolvers: EntityResolverProvider,
+    /// Shared [`SearchRegistry`] backing `@search` and `@scoutBuilder`.
+    #[cfg(feature = "search")]
+    pub search_registry: SearchRegistry,
+    /// Shared [`FeatureFlagRegistry`] backing `@feature`.
+    #[cfg(feature = "feature-flags")]
+    pub feature_flags: FeatureFlagRegistry,
+    /// Optional explicit [`TracingDriver`] overriding [`TracingConfig::driver`].
+    #[cfg(feature = "tracing")]
+    pub tracing_driver: Option<Arc<dyn TracingDriver>>,
     /// Shared `@mock` resolver service.
     pub mocks: MockResolverService,
     /// Shared lifecycle event bus/recorder.
@@ -438,6 +470,20 @@ impl Default for LighthouseRegistry {
             subscription_storage: None,
             #[cfg(feature = "async-mutations")]
             async_mutation_queue: AsyncMutationQueue::new(),
+            federation_config: FederationConfig::default(),
+            tracing_config: TracingConfig::default(),
+            #[cfg(feature = "global-id")]
+            global_id: Arc::new(Base64GlobalId::new()),
+            #[cfg(feature = "global-id")]
+            node_registry: NodeRegistry::new(),
+            #[cfg(feature = "federation")]
+            entity_resolvers: EntityResolverProvider::new(),
+            #[cfg(feature = "search")]
+            search_registry: SearchRegistry::new(),
+            #[cfg(feature = "feature-flags")]
+            feature_flags: FeatureFlagRegistry::new(),
+            #[cfg(feature = "tracing")]
+            tracing_driver: None,
             mocks: MockResolverService::new(),
             events: LifecycleEventBus::new(),
             field_middlewares: Vec::new(),
@@ -507,6 +553,8 @@ impl fmt::Debug for LighthouseRegistry {
             .field("query_cache", &self.query_cache)
             .field("subscriptions", &self.subscriptions.keys().collect::<Vec<_>>())
             .field("subscriptions_config", &self.subscriptions_config)
+            .field("federation_config", &self.federation_config)
+            .field("tracing_config", &self.tracing_config)
             .field("mocks", &self.mocks)
             .field("events", &self.events)
             .field("field_middlewares_count", &self.field_middlewares.len())
@@ -549,6 +597,20 @@ pub struct LighthouseServiceProvider {
     subscription_storage: Option<Arc<dyn SubscriptionStorage>>,
     #[cfg(feature = "async-mutations")]
     async_mutation_queue: Option<AsyncMutationQueue>,
+    federation_override: Option<FederationConfig>,
+    tracing_override: Option<TracingConfig>,
+    #[cfg(feature = "global-id")]
+    global_id: Option<Arc<dyn GlobalId>>,
+    #[cfg(feature = "global-id")]
+    node_registry: NodeRegistry,
+    #[cfg(feature = "federation")]
+    entity_resolvers: EntityResolverProvider,
+    #[cfg(feature = "search")]
+    search_registry: SearchRegistry,
+    #[cfg(feature = "feature-flags")]
+    feature_flags: FeatureFlagRegistry,
+    #[cfg(feature = "tracing")]
+    tracing_driver: Option<Arc<dyn TracingDriver>>,
     app_env_override: Option<String>,
     upload_local_root: Option<PathBuf>,
     auto_discovery: bool,
@@ -640,6 +702,20 @@ impl LighthouseServiceProvider {
             subscription_storage: None,
             #[cfg(feature = "async-mutations")]
             async_mutation_queue: None,
+            federation_override: None,
+            tracing_override: None,
+            #[cfg(feature = "global-id")]
+            global_id: None,
+            #[cfg(feature = "global-id")]
+            node_registry: NodeRegistry::new(),
+            #[cfg(feature = "federation")]
+            entity_resolvers: EntityResolverProvider::new(),
+            #[cfg(feature = "search")]
+            search_registry: SearchRegistry::new(),
+            #[cfg(feature = "feature-flags")]
+            feature_flags: FeatureFlagRegistry::new(),
+            #[cfg(feature = "tracing")]
+            tracing_driver: None,
             app_env_override: None,
             upload_local_root: None,
             auto_discovery: true,
@@ -1282,6 +1358,211 @@ impl LighthouseServiceProvider {
         self
     }
 
+    /// Overrides Apollo Federation settings (`entities_resolver_namespace`).
+    #[must_use]
+    pub fn federation(mut self, config: FederationConfig) -> Self {
+        self.federation_override = Some(config);
+        self
+    }
+
+    /// Overrides GraphQL execution tracing settings (`driver`, `enabled`).
+    #[must_use]
+    pub fn tracing(mut self, config: TracingConfig) -> Self {
+        self.tracing_override = Some(config);
+        self
+    }
+
+    /// Overrides the Relay [`GlobalId`] encoder/decoder (defaults to [`Base64GlobalId`]).
+    #[cfg(feature = "global-id")]
+    #[must_use]
+    pub fn with_global_id(mut self, codec: impl GlobalId + 'static) -> Self {
+        self.global_id = Some(Arc::new(codec));
+        self
+    }
+
+    /// Registers an async Relay `@node` resolver under a GraphQL type name or custom resolver key.
+    #[cfg(feature = "global-id")]
+    #[must_use]
+    pub fn register_node_resolver<F, Fut>(
+        mut self,
+        key: impl Into<String>,
+        resolver: F,
+    ) -> Self
+    where
+        F: Fn(String, Arc<dyn crate::execution::GraphQLContext>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Option<ResolvedValue>>> + Send + 'static,
+    {
+        self.node_registry.register_resolver(key, resolver);
+        self
+    }
+
+    /// Registers a pre-boxed Relay [`NodeResolverFn`] under `key`.
+    #[cfg(feature = "global-id")]
+    #[must_use]
+    pub fn register_node_resolver_fn(
+        mut self,
+        key: impl Into<String>,
+        resolver: NodeResolverFn,
+    ) -> Self {
+        self.node_registry.register_resolver_fn(key, resolver);
+        self
+    }
+
+    /// Registers a single-entity Apollo Federation [`EntityResolver`] for `type_name`.
+    #[cfg(feature = "federation")]
+    #[must_use]
+    pub fn register_entity_resolver(
+        mut self,
+        type_name: impl Into<String>,
+        resolver: impl EntityResolver + 'static,
+    ) -> Self {
+        self.entity_resolvers
+            .register_single(type_name, Arc::new(resolver));
+        self
+    }
+
+    /// Registers a closure-based single-entity Apollo Federation resolver for `type_name`.
+    #[cfg(feature = "federation")]
+    #[must_use]
+    pub fn register_entity_resolver_fn<F, Fut>(
+        mut self,
+        type_name: impl Into<String>,
+        resolver: F,
+    ) -> Self
+    where
+        F: Fn(
+                serde_json::Map<String, Value>,
+                Arc<dyn crate::execution::GraphQLContext>,
+            ) -> Fut
+            + Send
+            + Sync
+            + 'static,
+        Fut: Future<Output = Result<ResolvedValue>> + Send + 'static,
+    {
+        self.entity_resolvers.register_single_fn(type_name, resolver);
+        self
+    }
+
+    /// Registers a batched Apollo Federation [`BatchedEntityResolver`] for `type_name`.
+    #[cfg(feature = "federation")]
+    #[must_use]
+    pub fn register_batched_entity_resolver(
+        mut self,
+        type_name: impl Into<String>,
+        resolver: impl BatchedEntityResolver + 'static,
+    ) -> Self {
+        self.entity_resolvers
+            .register_batched(type_name, Arc::new(resolver));
+        self
+    }
+
+    /// Registers a closure-based batched Apollo Federation entity resolver for `type_name`.
+    #[cfg(feature = "federation")]
+    #[must_use]
+    pub fn register_batched_entity_resolver_fn<F, Fut>(
+        mut self,
+        type_name: impl Into<String>,
+        resolver: F,
+    ) -> Self
+    where
+        F: Fn(
+                Vec<serde_json::Map<String, Value>>,
+                Arc<dyn crate::execution::GraphQLContext>,
+            ) -> Fut
+            + Send
+            + Sync
+            + 'static,
+        Fut: Future<Output = Result<Vec<ResolvedValue>>> + Send + 'static,
+    {
+        self.entity_resolvers
+            .register_batched_fn(type_name, resolver);
+        self
+    }
+
+    /// Registers a [`SearchEngineAdapter`] for a specific model or index name.
+    #[cfg(feature = "search")]
+    #[must_use]
+    pub fn register_search_engine(
+        mut self,
+        index_or_model: impl Into<String>,
+        engine: impl SearchEngineAdapter + 'static,
+    ) -> Self {
+        self.search_registry
+            .register_engine(index_or_model, Arc::new(engine));
+        self
+    }
+
+    /// Sets the default fallback [`SearchEngineAdapter`] for `@search`.
+    #[cfg(feature = "search")]
+    #[must_use]
+    pub fn with_default_search_engine(mut self, engine: impl SearchEngineAdapter + 'static) -> Self {
+        self.search_registry.set_default_engine(Arc::new(engine));
+        self
+    }
+
+    /// Registers a [`ScoutEnhancer`] under `method` for `@scoutBuilder(method: "...")`.
+    #[cfg(feature = "search")]
+    #[must_use]
+    pub fn register_scout_builder(
+        mut self,
+        method: impl Into<String>,
+        enhancer: impl ScoutEnhancer + 'static,
+    ) -> Self {
+        self.search_registry
+            .register_builder(method, Arc::new(enhancer));
+        self
+    }
+
+    /// Registers a closure-based [`ScoutEnhancer`] under `method` for `@scoutBuilder(method: "...")`.
+    #[cfg(feature = "search")]
+    #[must_use]
+    pub fn register_scout_builder_fn<F>(mut self, method: impl Into<String>, enhancer: F) -> Self
+    where
+        F: Fn(
+                &mut SearchQuery,
+                Option<&Value>,
+                &dyn crate::execution::GraphQLContext,
+            ) -> Result<()>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.search_registry.register_builder_fn(method, enhancer);
+        self
+    }
+
+    /// Registers a static boolean feature flag for `@feature(name: "...")`.
+    #[cfg(feature = "feature-flags")]
+    #[must_use]
+    pub fn register_feature_flag(mut self, name: impl Into<String>, active: bool) -> Self {
+        self.feature_flags.register_static(name, active);
+        self
+    }
+
+    /// Registers a context-aware async feature flag evaluator for `@feature(name: "...")`.
+    #[cfg(feature = "feature-flags")]
+    #[must_use]
+    pub fn register_feature_flag_fn<F, Fut>(
+        mut self,
+        name: impl Into<String>,
+        callback: F,
+    ) -> Self
+    where
+        F: Fn(Arc<dyn crate::execution::GraphQLContext>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<bool>> + Send + 'static,
+    {
+        self.feature_flags.register_fn(name, callback);
+        self
+    }
+
+    /// Overrides the active [`TracingDriver`] implementation (e.g. `ApolloTracing`, `FederatedTracing`).
+    #[cfg(feature = "tracing")]
+    #[must_use]
+    pub fn with_tracing_driver(mut self, driver: impl TracingDriver + 'static) -> Self {
+        self.tracing_driver = Some(Arc::new(driver));
+        self
+    }
+
     /// Explicitly registers (or overrides) a named async field resolver.
     #[must_use]
     pub fn register_resolver<F, Fut>(mut self, name: impl Into<String>, resolver: F) -> Self
@@ -1552,6 +1833,39 @@ impl LighthouseServiceProvider {
         if let Some(queue) = &self.async_mutation_queue {
             registry.async_mutation_queue = queue.clone();
         }
+        if let Some(fed_cfg) = &self.federation_override {
+            registry.federation_config = fed_cfg.clone();
+        } else if let Some(cfg) = &self.config_override {
+            registry.federation_config = cfg.federation.clone();
+        }
+        if let Some(trace_cfg) = &self.tracing_override {
+            registry.tracing_config = trace_cfg.clone();
+        } else if let Some(cfg) = &self.config_override {
+            registry.tracing_config = cfg.tracing.clone();
+        }
+        #[cfg(feature = "global-id")]
+        {
+            if let Some(codec) = &self.global_id {
+                registry.global_id = Arc::clone(codec);
+            }
+            registry.node_registry = self.node_registry.clone();
+        }
+        #[cfg(feature = "federation")]
+        {
+            registry.entity_resolvers = self.entity_resolvers.clone();
+        }
+        #[cfg(feature = "search")]
+        {
+            registry.search_registry = self.search_registry.clone();
+        }
+        #[cfg(feature = "feature-flags")]
+        {
+            registry.feature_flags = self.feature_flags.clone();
+        }
+        #[cfg(feature = "tracing")]
+        {
+            registry.tracing_driver = self.tracing_driver.clone();
+        }
         for (name, scalar) in &self.scalar_instances {
             registry
                 .scalar_instances
@@ -1621,6 +1935,14 @@ impl ServiceProvider for LighthouseServiceProvider {
         if let Some(sub_cfg) = &self.subscriptions_override {
             config.section_mut::<LighthouseConfig>().subscriptions = sub_cfg.clone();
         }
+
+        if let Some(fed_cfg) = &self.federation_override {
+            config.section_mut::<LighthouseConfig>().federation = fed_cfg.clone();
+        }
+
+        if let Some(trace_cfg) = &self.tracing_override {
+            config.section_mut::<LighthouseConfig>().tracing = trace_cfg.clone();
+        }
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -1655,6 +1977,12 @@ impl ServiceProvider for LighthouseServiceProvider {
         }
         if self.subscriptions_override.is_none() {
             registry.subscriptions_config = cfg.subscriptions.clone();
+        }
+        if self.federation_override.is_none() {
+            registry.federation_config = cfg.federation.clone();
+        }
+        if self.tracing_override.is_none() {
+            registry.tracing_config = cfg.tracing.clone();
         }
         app.instance(registry.mocks.clone());
         app.instance(registry.events.clone());

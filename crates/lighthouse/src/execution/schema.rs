@@ -21,8 +21,8 @@ use crate::auth::{
 };
 use crate::cache::{CacheKeyAndTags, CacheKeyAndTagsGenerator, QueryCache};
 use crate::config::{
-    LighthouseConfig, NamespacesConfig, OrderByConfig, PaginationConfig, SecurityConfig,
-    WhereConditionsConfig,
+    FederationConfig, LighthouseConfig, NamespacesConfig, OrderByConfig, PaginationConfig,
+    SecurityConfig, TracingConfig, WhereConditionsConfig,
 };
 use crate::directives::contracts::{ComplexityResolverDirective, FieldMiddleware, TypeResolver};
 use crate::directives::mock::MockResolverService;
@@ -57,6 +57,16 @@ use crate::orm::{ModelBinding, ModelRegistry};
 use crate::subscriptions::SubscriptionService;
 #[cfg(feature = "async-mutations")]
 use crate::async_mutations::AsyncMutationQueue;
+#[cfg(feature = "global-id")]
+use crate::global_id::{Base64GlobalId, GlobalId, NodeRegistry};
+#[cfg(feature = "federation")]
+use crate::federation::EntityResolverProvider;
+#[cfg(feature = "search")]
+use crate::search::SearchRegistry;
+#[cfg(feature = "feature-flags")]
+use crate::feature_flags::FeatureFlagRegistry;
+#[cfg(feature = "tracing")]
+use crate::tracing::TracingDriver;
 
 /// Boxed future returned by an execution-level field resolver.
 pub type BoxFieldFuture<'a> = Pin<Box<dyn Future<Output = Result<ResolvedValue>> + Send + 'a>>;
@@ -196,6 +206,20 @@ pub struct ExecutableSchema {
     subscription_service: SubscriptionService,
     #[cfg(feature = "async-mutations")]
     async_mutation_queue: AsyncMutationQueue,
+    federation_config: FederationConfig,
+    tracing_config: TracingConfig,
+    #[cfg(feature = "global-id")]
+    global_id: Arc<dyn GlobalId>,
+    #[cfg(feature = "global-id")]
+    node_registry: NodeRegistry,
+    #[cfg(feature = "federation")]
+    entity_resolvers: EntityResolverProvider,
+    #[cfg(feature = "search")]
+    search_registry: SearchRegistry,
+    #[cfg(feature = "feature-flags")]
+    feature_flags: FeatureFlagRegistry,
+    #[cfg(feature = "tracing")]
+    tracing_driver: Option<Arc<dyn TracingDriver>>,
     #[cfg(feature = "database")]
     models: ModelRegistry,
 }
@@ -335,6 +359,20 @@ impl ExecutableSchema {
             ),
             #[cfg(feature = "async-mutations")]
             async_mutation_queue: registry.async_mutation_queue.clone(),
+            federation_config: registry.federation_config.clone(),
+            tracing_config: registry.tracing_config.clone(),
+            #[cfg(feature = "global-id")]
+            global_id: Arc::clone(&registry.global_id),
+            #[cfg(feature = "global-id")]
+            node_registry: registry.node_registry.clone(),
+            #[cfg(feature = "federation")]
+            entity_resolvers: registry.entity_resolvers.clone(),
+            #[cfg(feature = "search")]
+            search_registry: registry.search_registry.clone(),
+            #[cfg(feature = "feature-flags")]
+            feature_flags: registry.feature_flags.clone(),
+            #[cfg(feature = "tracing")]
+            tracing_driver: registry.tracing_driver.clone(),
             #[cfg(feature = "database")]
             models: ModelRegistry::from_lighthouse_registry(registry),
         }
@@ -412,6 +450,20 @@ impl ExecutableSchema {
             ),
             #[cfg(feature = "async-mutations")]
             async_mutation_queue: AsyncMutationQueue::new(),
+            federation_config: FederationConfig::default(),
+            tracing_config: TracingConfig::default(),
+            #[cfg(feature = "global-id")]
+            global_id: Arc::new(Base64GlobalId),
+            #[cfg(feature = "global-id")]
+            node_registry: NodeRegistry::new(),
+            #[cfg(feature = "federation")]
+            entity_resolvers: EntityResolverProvider::new(),
+            #[cfg(feature = "search")]
+            search_registry: SearchRegistry::new(),
+            #[cfg(feature = "feature-flags")]
+            feature_flags: FeatureFlagRegistry::new(),
+            #[cfg(feature = "tracing")]
+            tracing_driver: None,
             #[cfg(feature = "database")]
             models: ModelRegistry::from_inventory(),
         })
@@ -988,6 +1040,130 @@ impl ExecutableSchema {
         self.async_mutation_queue = queue;
     }
 
+    /// Returns the active [`FederationConfig`].
+    #[must_use]
+    pub const fn federation_config(&self) -> &FederationConfig {
+        &self.federation_config
+    }
+
+    /// Replaces the active [`FederationConfig`].
+    pub fn set_federation_config(&mut self, config: FederationConfig) {
+        self.federation_config = config;
+    }
+
+    /// Returns the active [`TracingConfig`].
+    #[must_use]
+    pub const fn tracing_config(&self) -> &TracingConfig {
+        &self.tracing_config
+    }
+
+    /// Replaces the active [`TracingConfig`].
+    pub fn set_tracing_config(&mut self, config: TracingConfig) {
+        self.tracing_config = config;
+    }
+
+    /// Returns the active Relay [`GlobalId`] codec.
+    #[cfg(feature = "global-id")]
+    #[must_use]
+    pub fn global_id(&self) -> &Arc<dyn GlobalId> {
+        &self.global_id
+    }
+
+    /// Replaces the active Relay [`GlobalId`] codec.
+    #[cfg(feature = "global-id")]
+    pub fn set_global_id(&mut self, codec: Arc<dyn GlobalId>) {
+        self.global_id = codec;
+    }
+
+    /// Returns the active Relay [`NodeRegistry`].
+    #[cfg(feature = "global-id")]
+    #[must_use]
+    pub const fn node_registry(&self) -> &NodeRegistry {
+        &self.node_registry
+    }
+
+    /// Returns a mutable reference to the active Relay [`NodeRegistry`].
+    #[cfg(feature = "global-id")]
+    pub fn node_registry_mut(&mut self) -> &mut NodeRegistry {
+        &mut self.node_registry
+    }
+
+    /// Replaces the active Relay [`NodeRegistry`].
+    #[cfg(feature = "global-id")]
+    pub fn set_node_registry(&mut self, registry: NodeRegistry) {
+        self.node_registry = registry;
+    }
+
+    /// Returns the active Apollo Federation [`EntityResolverProvider`].
+    #[cfg(feature = "federation")]
+    #[must_use]
+    pub const fn entity_resolvers(&self) -> &EntityResolverProvider {
+        &self.entity_resolvers
+    }
+
+    /// Returns a mutable reference to the active [`EntityResolverProvider`].
+    #[cfg(feature = "federation")]
+    pub fn entity_resolvers_mut(&mut self) -> &mut EntityResolverProvider {
+        &mut self.entity_resolvers
+    }
+
+    /// Replaces the active [`EntityResolverProvider`].
+    #[cfg(feature = "federation")]
+    pub fn set_entity_resolvers(&mut self, provider: EntityResolverProvider) {
+        self.entity_resolvers = provider;
+    }
+
+    /// Returns the active [`SearchRegistry`].
+    #[cfg(feature = "search")]
+    #[must_use]
+    pub const fn search_registry(&self) -> &SearchRegistry {
+        &self.search_registry
+    }
+
+    /// Returns a mutable reference to the active [`SearchRegistry`].
+    #[cfg(feature = "search")]
+    pub fn search_registry_mut(&mut self) -> &mut SearchRegistry {
+        &mut self.search_registry
+    }
+
+    /// Replaces the active [`SearchRegistry`].
+    #[cfg(feature = "search")]
+    pub fn set_search_registry(&mut self, registry: SearchRegistry) {
+        self.search_registry = registry;
+    }
+
+    /// Returns the active [`FeatureFlagRegistry`].
+    #[cfg(feature = "feature-flags")]
+    #[must_use]
+    pub const fn feature_flags(&self) -> &FeatureFlagRegistry {
+        &self.feature_flags
+    }
+
+    /// Returns a mutable reference to the active [`FeatureFlagRegistry`].
+    #[cfg(feature = "feature-flags")]
+    pub fn feature_flags_mut(&mut self) -> &mut FeatureFlagRegistry {
+        &mut self.feature_flags
+    }
+
+    /// Replaces the active [`FeatureFlagRegistry`].
+    #[cfg(feature = "feature-flags")]
+    pub fn set_feature_flags(&mut self, flags: FeatureFlagRegistry) {
+        self.feature_flags = flags;
+    }
+
+    /// Returns the optional explicit [`TracingDriver`] override.
+    #[cfg(feature = "tracing")]
+    #[must_use]
+    pub fn tracing_driver(&self) -> Option<&Arc<dyn TracingDriver>> {
+        self.tracing_driver.as_ref()
+    }
+
+    /// Sets or clears the explicit [`TracingDriver`] override.
+    #[cfg(feature = "tracing")]
+    pub fn set_tracing_driver(&mut self, driver: Option<Arc<dyn TracingDriver>>) {
+        self.tracing_driver = driver;
+    }
+
     /// Returns the shared [`MockResolverService`].
     #[must_use]
     pub fn mocks(&self) -> &MockResolverService {
@@ -1127,6 +1303,10 @@ fn parse_and_validate_document(
     WhereHasConditionsManipulator::new().register_on_builder(&mut ast_builder);
     OrderByManipulator::new().register_on_builder(&mut ast_builder);
     ast_builder.manipulate(&mut document)?;
+    #[cfg(feature = "global-id")]
+    let _ = crate::global_id::NodeManipulator::new().manipulate_document(&mut document)?;
+    #[cfg(feature = "federation")]
+    let _ = crate::federation::ASTManipulator::new().manipulate_if_federated(&mut document)?;
     let metadata = std::mem::take(&mut document.metadata);
     let valid = document.validate()?;
     Ok((valid, metadata))

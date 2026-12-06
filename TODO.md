@@ -6,8 +6,8 @@
 
 | Area | Totale in `nuwave/lighthouse` | Stato |
 | :--- | :--- | :--- |
-| Fasi di sviluppo | 13 fasi (Fase 0 → Fase 12) + Milestone 0.5 (Vertical Slice ORM) | 12 / 14 |
-| Direttive SDL built-in | **119 direttive** | 101 / 119 |
+| Fasi di sviluppo | 13 fasi (Fase 0 → Fase 12) + Milestone 0.5 (Vertical Slice ORM) | 13 / 14 |
+| Direttive SDL built-in | **119 direttive** | 119 / 119 |
 | Eventi lifecycle | 12 eventi (`StartRequest` → `EndRequest`) | 12 / 12 |
 | Scalari built-in | 6 scalari (`Date`, `DateTime`, `DateTimeTz`, `DateTimeUtc`, `Upload`, `DateScalar` base) | 6 / 6 |
 | Comandi CLI (`lighthouse:*`) | 16 comandi eseguibili + generatori base & stubs | 0 / 16 |
@@ -381,39 +381,39 @@
 
 ## Fase 11 — GlobalId (Relay), Apollo Federation v1/v2 & Integrazioni Ecosistema
 
-- [ ] **Relay Global Object Identification (`global-id` feature)**
-  - [ ] `GlobalId` trait & `Base64GlobalId` (`encode(type, id)` / `decode(global_id)`)
-  - [ ] `NodeRegistry`
-  - [ ] Direttiva `@globalId` (encoding output / decoding input su argomenti e campi)
-  - [ ] Direttiva `@node` (implementazione interfaccia `Node` e generazione/risoluzione query `node(id: ID!)`)
-- [ ] **Apollo Federation v1 & v2 (`federation` feature)**
-  - [ ] `ASTManipulator`, `FederationHelper`, `FederationPrinter`, `FederationSchemaValidator`
-  - [ ] Tipi di servizio: `_Service`, `_service { sdl }`, `_Any`, `_Entity`, query `_entities(representations: [_Any!]!)`
-  - [ ] `EntityResolverProvider` & `BatchedEntityResolver` (risoluzione batch di entità per chiave `@key`)
-  - [ ] Tutte le 12 direttive Federation:
-    - [ ] `@key`
-    - [ ] `@external`
-    - [ ] `@requires`
-    - [ ] `@provides`
-    - [ ] `@extends`
-    - [ ] `@shareable`
-    - [ ] `@inaccessible`
-    - [ ] `@override`
-    - [ ] `@tag`
-    - [ ] `@link`
-    - [ ] `@composeDirective`
-    - [ ] `@interfaceObject`
-- [ ] **Ricerca Full-Text (`search` feature → `laravel::search`)**
-  - [ ] Direttiva `@search` (ricerca su indice modello, compatibile con `@paginate`)
-  - [ ] Direttiva `@scoutBuilder` & `ScoutEnhancer`
-- [ ] **Feature Flags (`feature-flags` feature → `laravel::feature`)**
-  - [ ] Direttiva `@feature` (esposizione/gating condizionale di campi e tipi tramite `laravel::feature`)
-- [ ] **Tracing & Observability (`tracing` feature)**
-  - [ ] Direttiva `@tracing` & `TracingUtilities`
-  - [ ] Driver `ApolloTracing` (`extensions.tracing`)
-  - [ ] Driver `FederatedTracing` (`extensions.ftv1` protobuf base64 per Apollo Router)
-  - [ ] Integrazione nativa con `tracing` / OpenTelemetry di `laravel-rust`
-- [ ] **Criterio di completamento Fase 11**: Test compatibilità subgraph Apollo Federation (`_service`, `_entities` batched, tutte le 12 direttive), test Relay `node(id:)`, `@search`, `@feature` e verifica payload `tracing`/`ftv1`.
+- [x] **Relay Global Object Identification (`global-id` feature)**
+  - [x] `GlobalId` trait & `Base64GlobalId` (`encode(type, id)` / `decode(global_id)`)
+  - [x] `NodeRegistry`
+  - [x] Direttiva `@globalId` (encoding output / decoding input su argomenti e campi)
+  - [x] Direttiva `@node` (implementazione interfaccia `Node` e generazione/risoluzione query `node(id: ID!)`)
+- [x] **Apollo Federation v1 & v2 (`federation` feature)**
+  - [x] `ASTManipulator`, `FederationHelper`, `FederationPrinter`, `FederationSchemaValidator`
+  - [x] Tipi di servizio: `_Service`, `_service { sdl }`, `_Any`, `_Entity`, query `_entities(representations: [_Any!]!)`
+  - [x] `EntityResolverProvider` & `BatchedEntityResolver` (risoluzione batch di entità per chiave `@key`)
+  - [x] Tutte le 12 direttive Federation:
+    - [x] `@key`
+    - [x] `@external`
+    - [x] `@requires`
+    - [x] `@provides`
+    - [x] `@extends`
+    - [x] `@shareable`
+    - [x] `@inaccessible`
+    - [x] `@override`
+    - [x] `@tag`
+    - [x] `@link`
+    - [x] `@composeDirective`
+    - [x] `@interfaceObject`
+- [x] **Ricerca Full-Text (`search` feature → `laravel::search`)**
+  - [x] Direttiva `@search` (ricerca su indice modello, compatibile con `@paginate`)
+  - [x] Direttiva `@scoutBuilder` & `ScoutEnhancer`
+- [x] **Feature Flags (`feature-flags` feature → `laravel::feature`)**
+  - [x] Direttiva `@feature` (esposizione/gating condizionale di campi e tipi tramite `laravel::feature`)
+- [x] **Tracing & Observability (`tracing` feature)**
+  - [x] Direttiva `@tracing` & `TracingUtilities`
+  - [x] Driver `ApolloTracing` (`extensions.tracing`)
+  - [x] Driver `FederatedTracing` (`extensions.ftv1` protobuf base64 per Apollo Router)
+  - [x] Integrazione nativa con `tracing` / OpenTelemetry di `laravel-rust`
+- [x] **Criterio di completamento Fase 11**: Test compatibilità subgraph Apollo Federation (`_service`, `_entities` batched, tutte le 12 direttive), test Relay `node(id:)`, `@search`, `@feature` e verifica payload `tracing`/`ftv1`.
 
 ---
 
@@ -575,22 +575,22 @@
 - [x] `@defer` (Fase 10)
 
 ### 11. GlobalId, Federation, Search, Feature Flags, Tracing & Testing (19)
-- [ ] `@globalId` (Fase 11)
-- [ ] `@node` (Fase 11)
-- [ ] `@key` (Fase 11)
-- [ ] `@external` (Fase 11)
-- [ ] `@requires` (Fase 11)
-- [ ] `@provides` (Fase 11)
-- [ ] `@extends` (Fase 11)
-- [ ] `@shareable` (Fase 11)
-- [ ] `@inaccessible` (Fase 11)
-- [ ] `@override` (Fase 11)
-- [ ] `@tag` (Fase 11)
-- [ ] `@link` (Fase 11)
-- [ ] `@composeDirective` (Fase 11)
-- [ ] `@interfaceObject` (Fase 11)
-- [ ] `@search` (Fase 11)
-- [ ] `@scoutBuilder` (Fase 11)
-- [ ] `@feature` (Fase 11)
-- [ ] `@tracing` (Fase 11)
+- [x] `@globalId` (Fase 11)
+- [x] `@node` (Fase 11)
+- [x] `@key` (Fase 11)
+- [x] `@external` (Fase 11)
+- [x] `@requires` (Fase 11)
+- [x] `@provides` (Fase 11)
+- [x] `@extends` (Fase 11)
+- [x] `@shareable` (Fase 11)
+- [x] `@inaccessible` (Fase 11)
+- [x] `@override` (Fase 11)
+- [x] `@tag` (Fase 11)
+- [x] `@link` (Fase 11)
+- [x] `@composeDirective` (Fase 11)
+- [x] `@interfaceObject` (Fase 11)
+- [x] `@search` (Fase 11)
+- [x] `@scoutBuilder` (Fase 11)
+- [x] `@feature` (Fase 11)
+- [x] `@tracing` (Fase 11)
 - [x] `@mock` (Fase 2)

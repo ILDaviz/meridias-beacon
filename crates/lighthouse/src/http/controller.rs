@@ -182,6 +182,17 @@ impl GraphQLService {
                         if !configured_handlers.is_empty() {
                             compiled.set_error_handlers(configured_handlers);
                         }
+                        if config.federation != crate::config::FederationConfig::default()
+                            && registry.federation_config
+                                == crate::config::FederationConfig::default()
+                        {
+                            compiled.set_federation_config(config.federation.clone());
+                        }
+                        if config.tracing != crate::config::TracingConfig::default()
+                            && registry.tracing_config == crate::config::TracingConfig::default()
+                        {
+                            compiled.set_tracing_config(config.tracing.clone());
+                        }
                         #[cfg(feature = "subscriptions")]
                         if config.subscriptions != crate::config::SubscriptionsConfig::default()
                             && registry.subscriptions_config

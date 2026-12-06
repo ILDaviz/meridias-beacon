@@ -14,6 +14,12 @@ pub mod directives;
 pub mod error;
 pub mod events;
 pub mod execution;
+#[cfg(feature = "feature-flags")]
+pub mod feature_flags;
+#[cfg(feature = "federation")]
+pub mod federation;
+#[cfg(feature = "global-id")]
+pub mod global_id;
 pub mod http;
 pub mod order_by;
 #[cfg(feature = "database")]
@@ -22,9 +28,13 @@ pub mod pagination;
 pub mod provider;
 pub mod scalars;
 pub mod schema;
+#[cfg(feature = "search")]
+pub mod search;
 #[cfg(feature = "subscriptions")]
 pub mod subscriptions;
 pub mod testing;
+#[cfg(feature = "tracing")]
+pub mod tracing;
 pub mod validation;
 pub mod where_conditions;
 
@@ -72,6 +82,32 @@ pub use directives::{
 };
 pub use error::{ClientSafe, LighthouseError, Result};
 pub use events::{LifecycleEvent, LifecycleEventBus};
+#[cfg(feature = "feature-flags")]
+pub use feature_flags::{
+    BoxFeatureFuture, FEATURE_DIRECTIVE_SDL, FeatureDirective, FeatureFlagCallback,
+    FeatureFlagRegistry, FeatureVisibility,
+};
+#[cfg(feature = "federation")]
+pub use federation::{
+    ASTManipulator, BatchedEntityResolver, BatchedEntityResolverFn, BoxBatchedEntityFuture,
+    BoxEntityFuture, COMPOSE_DIRECTIVE_SDL, ComposeDirective, EXTENDS_DIRECTIVE_SDL,
+    EXTERNAL_DIRECTIVE_SDL, EntityKey, EntityResolver, EntityResolverProvider, ExtendsDirective,
+    ExternalDirective, FEDERATION_DIRECTIVE_NAMES, FEDERATION_V1_DIRECTIVE_NAMES,
+    FEDERATION_V2_ONLY_DIRECTIVE_NAMES, FederationHelper, FederationPrintOptions,
+    FederationPrinter, FederationSchemaValidator, FederationVersion, FieldSelection, FieldSet,
+    INACCESSIBLE_DIRECTIVE_SDL, INTERFACE_OBJECT_DIRECTIVE_SDL, InaccessibleDirective,
+    InterfaceObjectDirective, KEY_DIRECTIVE_SDL, KeyDirective, LINK_DIRECTIVE_SDL, LinkDirective,
+    LinkImport, LinkPurpose, OVERRIDE_DIRECTIVE_SDL, OverrideDirective, PROVIDES_DIRECTIVE_SDL,
+    ProvidesDirective, REQUIRES_DIRECTIVE_SDL, RequiresDirective, SHAREABLE_DIRECTIVE_SDL,
+    ShareableDirective, SingleEntityResolverFn, TAG_DIRECTIVE_SDL, TagDirective,
+    all_federation_directives, is_federation_directive,
+};
+#[cfg(feature = "global-id")]
+pub use global_id::{
+    Base64GlobalId, BoxNodeFuture, GLOBAL_ID_DIRECTIVE_SDL, GlobalId, GlobalIdDecodeMode,
+    GlobalIdDirective, NODE_DIRECTIVE_SDL, NodeDirective, NodeManipulator, NodeRegistry,
+    NodeResolverFn,
+};
 pub use lighthouse_macros::{
     directive, enum_type, include_schema, model, policy, resolver, scalar, scope, scopes,
     subscription, validator,
@@ -107,6 +143,13 @@ pub use schema::{
     DirectiveLocator, RootType, SchemaBuilder, SchemaPrinter, SchemaSourceProvider,
     SchemaStitcher, SchemaValidator, TypeRegistry,
 };
+#[cfg(feature = "search")]
+pub use search::{
+    FnScoutEnhancer, InMemorySearchEngine, LaravelSearchableAdapter, SCOUT_BUILDER_DIRECTIVE_SDL,
+    SEARCH_DIRECTIVE_SDL, ScoutBuilderDirective, ScoutEnhancer, SearchDirective,
+    SearchEngineAdapter, SearchFilter, SearchFilterOperator, SearchHits, SearchQuery,
+    SearchRegistry, SearchSort,
+};
 #[cfg(feature = "subscriptions")]
 pub use subscriptions::{
     BROADCAST_DIRECTIVE_SDL, BroadcastDirective, BroadcastDriverManager, BroadcastExecutionFn,
@@ -119,6 +162,16 @@ pub use subscriptions::{
     SubscriptionRegistry, SubscriptionResolverProvider, SubscriptionRouter, SubscriptionService,
     SubscriptionStorage, SUBSCRIPTION_DIRECTIVE_SDL, box_subscription,
     build_subscription_extensions, unbox_subscription,
+};
+#[cfg(feature = "opentelemetry")]
+pub use tracing::{OpenTelemetryBridge, OpenTelemetryGraphQLConfig};
+#[cfg(feature = "tracing")]
+pub use tracing::{
+    ApolloTracing, DecodedFtv1Node, DecodedFtv1Trace, FEDERATED_TRACING_HEADER,
+    FEDERATED_TRACING_HEADER_VALUE, FederatedTracing, PhaseSpanRecord, ResolverSpanGuard,
+    ResolverSpanRecord, TRACING_DIRECTIVE_SDL, TraceCollector, TraceSnapshot, TracingDirective,
+    TracingDriver, TracingUtilities, build_span_attributes, decode_ftv1_trace, field_span,
+    operation_span, record_span_error, tracing_driver_from_config,
 };
 pub use validation::{
     ArgumentSetValidation, ArgumentValidation, AsyncValidationRule,
@@ -184,6 +237,32 @@ pub mod prelude {
     };
     pub use crate::error::{ClientSafe, LighthouseError, Result};
     pub use crate::events::{GraphQLEvent, LifecycleEvent, LifecycleEventBus};
+    #[cfg(feature = "feature-flags")]
+    pub use crate::feature_flags::{
+        BoxFeatureFuture, FEATURE_DIRECTIVE_SDL, FeatureDirective, FeatureFlagCallback,
+        FeatureFlagRegistry, FeatureVisibility,
+    };
+    #[cfg(feature = "federation")]
+    pub use crate::federation::{
+        ASTManipulator, BatchedEntityResolver, BatchedEntityResolverFn, BoxBatchedEntityFuture,
+        BoxEntityFuture, COMPOSE_DIRECTIVE_SDL, ComposeDirective, EXTENDS_DIRECTIVE_SDL,
+        EXTERNAL_DIRECTIVE_SDL, EntityKey, EntityResolver, EntityResolverProvider,
+        ExtendsDirective, ExternalDirective, FEDERATION_DIRECTIVE_NAMES,
+        FEDERATION_V1_DIRECTIVE_NAMES, FEDERATION_V2_ONLY_DIRECTIVE_NAMES, FederationHelper,
+        FederationPrintOptions, FederationPrinter, FederationSchemaValidator, FederationVersion,
+        FieldSelection, FieldSet, INACCESSIBLE_DIRECTIVE_SDL, INTERFACE_OBJECT_DIRECTIVE_SDL,
+        InaccessibleDirective, InterfaceObjectDirective, KEY_DIRECTIVE_SDL, KeyDirective,
+        LINK_DIRECTIVE_SDL, LinkDirective, LinkImport, LinkPurpose, OVERRIDE_DIRECTIVE_SDL,
+        OverrideDirective, PROVIDES_DIRECTIVE_SDL, ProvidesDirective, REQUIRES_DIRECTIVE_SDL,
+        RequiresDirective, SHAREABLE_DIRECTIVE_SDL, ShareableDirective, SingleEntityResolverFn,
+        TAG_DIRECTIVE_SDL, TagDirective, all_federation_directives, is_federation_directive,
+    };
+    #[cfg(feature = "global-id")]
+    pub use crate::global_id::{
+        Base64GlobalId, BoxNodeFuture, GLOBAL_ID_DIRECTIVE_SDL, GlobalId, GlobalIdDecodeMode,
+        GlobalIdDirective, NODE_DIRECTIVE_SDL, NodeDirective, NodeManipulator, NodeRegistry,
+        NodeResolverFn,
+    };
     pub use crate::order_by::{
         OrderByAggregate, OrderByClause, OrderByDirectiveConfig, OrderByHandler,
         OrderByManipulator, OrderByMetadata, OrderByRelationConfig, OrderByRelationMetadata,
@@ -222,6 +301,13 @@ pub mod prelude {
         SchemaPrinter, SchemaSourceProvider, SchemaStitcher, SchemaValidator, StitchedSchema,
         TypeOrigin, TypeRegistry,
     };
+    #[cfg(feature = "search")]
+    pub use crate::search::{
+        FnScoutEnhancer, InMemorySearchEngine, LaravelSearchableAdapter,
+        SCOUT_BUILDER_DIRECTIVE_SDL, SEARCH_DIRECTIVE_SDL, ScoutBuilderDirective, ScoutEnhancer,
+        SearchDirective, SearchEngineAdapter, SearchFilter, SearchFilterOperator, SearchHits,
+        SearchQuery, SearchRegistry, SearchSort,
+    };
     pub use crate::testing::{
         GraphQLTestResponseExt, MakesGraphQLRequests, MockableResolver, MocksResolvers,
         RefreshesSchemaCache, RethrowingErrorHandler, TestSchemaProvider, UsesTestSchema,
@@ -240,6 +326,16 @@ pub mod prelude {
     };
     #[cfg(feature = "subscriptions")]
     pub use crate::testing::{SubscriptionTestHelper, TestsSubscriptions};
+    #[cfg(feature = "opentelemetry")]
+    pub use crate::tracing::{OpenTelemetryBridge, OpenTelemetryGraphQLConfig};
+    #[cfg(feature = "tracing")]
+    pub use crate::tracing::{
+        ApolloTracing, DecodedFtv1Node, DecodedFtv1Trace, FEDERATED_TRACING_HEADER,
+        FEDERATED_TRACING_HEADER_VALUE, FederatedTracing, PhaseSpanRecord, ResolverSpanGuard,
+        ResolverSpanRecord, TRACING_DIRECTIVE_SDL, TraceCollector, TraceSnapshot, TracingDirective,
+        TracingDriver, TracingUtilities, build_span_attributes, decode_ftv1_trace, field_span,
+        operation_span, record_span_error, tracing_driver_from_config,
+    };
     pub use crate::validation::{
         ArgumentSetValidation, ArgumentValidation, AsyncValidationRule,
         CacheableValidationRulesProvider, ComplexityDirective, DisableIntrospectionRule,

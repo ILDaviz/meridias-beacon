@@ -184,6 +184,10 @@ impl SchemaBuilder {
         OrderByManipulator::new().register_on_builder(&mut ast_builder);
         self.locator.populate_ast_builder(&mut ast_builder);
         ast_builder.manipulate(&mut document)?;
+        #[cfg(feature = "global-id")]
+        let _ = crate::global_id::NodeManipulator::new().manipulate_document(&mut document)?;
+        #[cfg(feature = "federation")]
+        let _ = crate::federation::ASTManipulator::new().manipulate_if_federated(&mut document)?;
 
         let type_registry = TypeRegistry::from_schema(document.schema());
         let valid_schema = self

@@ -281,6 +281,7 @@ pub(crate) fn schedule_deferred_specs(
                         batch_registry.as_ref(),
                         Some(&mut nested_tasks),
                         None,
+                        None,
                         debug,
                         &mut map,
                     )
@@ -364,6 +365,7 @@ pub(crate) fn schedule_deferred_specs(
                             #[cfg(feature = "database")]
                             batch_registry.as_ref(),
                             Some(&mut nested_tasks),
+                            None,
                             None,
                             debug,
                             &mut map,
