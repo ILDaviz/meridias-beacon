@@ -10,8 +10,6 @@
 //! - `@bind` (`BindDirective`, `BindDefinition`, `PendingBinding`, `ModelBinding`,
 //!   `resolve_bindings`, and `orm::bind::validation`).
 
-#![cfg(feature = "database")]
-
 use apollo_compiler::ExecutableDocument;
 use laravel::Application;
 use laravel::db::{DatabaseManager, Json as DbJson, col};

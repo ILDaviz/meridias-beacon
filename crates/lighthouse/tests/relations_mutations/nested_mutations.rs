@@ -9,8 +9,6 @@
 //! - `NestedMorphTo` (`connect` via `ModelRegistry` morph map + target validation, `disconnect`)
 //! - Transactional rollback proving zero partial rows are committed when any nested step fails.
 
-#![cfg(feature = "database")]
-
 use laravel::Application;
 use laravel::db::{Builder, DatabaseManager, col, table};
 use laravel::model::{

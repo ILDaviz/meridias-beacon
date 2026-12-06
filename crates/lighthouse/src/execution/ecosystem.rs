@@ -1,4 +1,4 @@
-//! Fase 11 execution integration:
+//! Ecosystem GraphQL execution integration:
 //! - Relay Global Object Identification (`@globalId` input decode / output encode, `Query.node`)
 //! - Apollo Federation v1/v2 (`Query._service`, `Query._entities`)
 //! - Full-text Search (`@search`, `@scoutBuilder` standalone and `@all`/`@paginate` composition)
@@ -703,7 +703,7 @@ impl OperationTraceHandle {
 
 /// Ensures shared helpers stay cleanly referenced across feature subsets.
 #[allow(dead_code)]
-fn _keep_phase11_imports() {
+fn _keep_ecosystem_imports() {
     let _ = ResolvedValue::Null;
     let _ = Arc::<ExecutableSchema>::strong_count;
     #[cfg(any(not(feature = "global-id"), not(feature = "search")))]

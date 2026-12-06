@@ -10,8 +10,6 @@
 //! - **`--no-default-features`**: Verifies clean compilation and explicit `database`
 //!   feature diagnostics when ORM execution is disabled.
 
-#![forbid(unsafe_code)]
-
 #[cfg(not(feature = "database"))]
 mod no_db_matrix_tests {
     use lighthouse::execution::{ExecutableSchema, execute_query};

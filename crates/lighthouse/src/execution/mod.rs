@@ -8,8 +8,8 @@ pub mod context;
 pub mod error_handler;
 pub mod executor;
 pub mod introspection;
-mod phase10;
-mod phase11;
+mod async_subscriptions;
+mod ecosystem;
 pub mod response;
 pub mod schema;
 pub mod value;
@@ -32,9 +32,9 @@ pub use executor::{
     execute_query_with_context,
 };
 #[cfg(feature = "async-mutations")]
-pub use phase10::execute_queued_async_mutation;
+pub use async_subscriptions::execute_queued_async_mutation;
 #[cfg(feature = "subscriptions")]
-pub use phase10::execute_subscription_broadcast;
+pub use async_subscriptions::execute_subscription_broadcast;
 pub use introspection::{IntrospectionFilter, IntrospectionPartialResult, execute_introspection};
 pub use response::{
     BatchResponse, CreatesResponse, DefaultResponseCreator, ExtensionsResponse,

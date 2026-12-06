@@ -337,7 +337,7 @@ mod db_tests {
     }
 
     #[lighthouse::model]
-    #[model(table = "p7e_posts", morph = "post")]
+    #[model(table = "p7e_posts", morph = "p7e_post")]
     pub struct P7ePost {
         pub id: i64,
         pub author_id: Option<i64>,
@@ -370,7 +370,7 @@ mod db_tests {
     }
 
     #[lighthouse::model]
-    #[model(table = "p7e_videos", morph = "video")]
+    #[model(table = "p7e_videos", morph = "p7e_video")]
     pub struct P7eVideo {
         pub id: i64,
         pub title: String,
@@ -1235,7 +1235,7 @@ mod db_tests {
                 r#"mutation {{
                     createComment(input: {{
                         body: "Morph comment",
-                        commentable: {{ connect: {{ type: "post", id: "{pid}" }} }}
+                        commentable: {{ connect: {{ type: "p7e_post", id: "{pid}" }} }}
                     }}) {{
                         id
                         commentable {{
@@ -1260,7 +1260,7 @@ mod db_tests {
                 r#"mutation {{
                     updateComment(input: {{
                         id: "{cid}",
-                        commentable: {{ connect: {{ type: "video", id: "{vid}" }} }}
+                        commentable: {{ connect: {{ type: "p7e_video", id: "{vid}" }} }}
                     }}) {{
                         commentable {{
                             __typename

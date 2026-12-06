@@ -1,4 +1,4 @@
-//! Fase 10 execution integration for GraphQL Subscriptions (`@subscription`,
+//! Async GraphQL execution integration for Subscriptions (`@subscription`,
 //! `@broadcast`), Async Mutations (`@async`, `AsyncRoot`, `AsyncMutationQueue`), and
 //! Incremental Delivery (`@defer`, `Defer`).
 

@@ -426,7 +426,7 @@ mod db_tests {
     }
 
     #[lighthouse::model]
-    #[model(table = "p6i_posts", morph = "post")]
+    #[model(table = "p6i_posts", morph = "p6i_post")]
     pub struct P6iPost {
         pub id: i64,
         pub author_id: i64,
@@ -463,7 +463,7 @@ mod db_tests {
     }
 
     #[lighthouse::model]
-    #[model(table = "p6i_videos", morph = "video")]
+    #[model(table = "p6i_videos", morph = "p6i_video")]
     pub struct P6iVideo {
         pub id: i64,
         pub title: String,
@@ -858,7 +858,7 @@ mod db_tests {
                 if u == 1 && p == 1 {
                     for (t_id, who) in [(tag_rust.id, "alice"), (tag_gql.id, "bob")] {
                         create!(P6iTaggableRow {
-                            taggable_type: "post".to_owned(),
+                            taggable_type: "p6i_post".to_owned(),
                             taggable_id: post.id,
                             p6i_tag_id: t_id,
                             assigned_by: who.to_owned(),

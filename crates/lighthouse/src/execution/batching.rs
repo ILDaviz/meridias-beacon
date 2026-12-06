@@ -303,7 +303,7 @@ pub(crate) async fn resolve_paginate_directive(
     let model_name = resolve_paginate_model_name(schema, field, paginate_dir);
 
     #[cfg(feature = "search")]
-    if let Some(paged) = super::phase11::try_resolve_search_paginated(
+    if let Some(paged) = super::ecosystem::try_resolve_search_paginated(
         schema,
         &model_name,
         field,
