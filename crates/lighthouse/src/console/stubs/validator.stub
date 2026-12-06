@@ -1,0 +1,17 @@
+//! Custom GraphQL input validator `{{struct_name}}` (namespace: `{{namespace}}`).
+
+use std::collections::BTreeMap;
+
+use lighthouse::validation::Validator;
+use serde_json::Value;
+
+/// Custom `@validator(class: "{{struct_name}}")` implementation.
+#[derive(Debug, Default, Clone, Copy)]
+#[lighthouse::validator(name = "{{struct_name}}")]
+pub struct {{struct_name}};
+
+impl Validator for {{struct_name}} {
+    fn rules(&self, _args: &BTreeMap<String, Value>) -> BTreeMap<String, Vec<String>> {
+        BTreeMap::new()
+    }
+}

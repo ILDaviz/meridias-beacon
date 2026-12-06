@@ -8,6 +8,7 @@ pub mod auth;
 pub mod cache;
 pub mod cache_control;
 pub mod config;
+pub mod console;
 #[cfg(feature = "defer")]
 pub mod defer;
 pub mod directives;
@@ -70,6 +71,16 @@ pub use cache_control::{
     CACHE_CONTROL_DIRECTIVE_SDL, CacheControl, CacheControlDirective, CacheControlScope,
 };
 pub use config::LighthouseConfig;
+pub use console::{
+    CacheCommand, ClearCacheCommand, ClearQueryCacheCommand, ClearSchemaCacheCommand,
+    DirectiveCommand, DirectiveGenerator, FieldCommand, FieldGenerator, FieldGeneratorCommand,
+    GeneratedFile, GeneratorOptions, IdeHelperCommand, InterfaceCommand, InterfaceGenerator,
+    LIGHTHOUSE_CONSOLE_COMMANDS, LighthouseGeneratorCommand, MutationCommand, MutationGenerator,
+    PrintSchemaCommand, QueryCommand, QueryGenerator, ScalarCommand, ScalarGenerator,
+    SubscriptionCommand, SubscriptionGenerator, UnionCommand, UnionGenerator,
+    ValidateSchemaCommand, ValidatorCommand, ValidatorGenerator, all_console_commands,
+    register_console_commands,
+};
 #[cfg(feature = "defer")]
 pub use defer::{
     BoxDeferredFuture, CanStreamResponse, DEFER_DIRECTIVE_SDL, Defer, DeferrableDirective,
@@ -221,6 +232,16 @@ pub mod prelude {
         CACHE_CONTROL_DIRECTIVE_SDL, CacheControl, CacheControlDirective, CacheControlScope,
     };
     pub use crate::config::LighthouseConfig;
+    pub use crate::console::{
+        CacheCommand, ClearCacheCommand, ClearQueryCacheCommand, ClearSchemaCacheCommand,
+        DirectiveCommand, DirectiveGenerator, FieldCommand, FieldGenerator, FieldGeneratorCommand,
+        GeneratedFile, GeneratorOptions, IdeHelperCommand, InterfaceCommand, InterfaceGenerator,
+        LIGHTHOUSE_CONSOLE_COMMANDS, LighthouseGeneratorCommand, MutationCommand,
+        MutationGenerator, PrintSchemaCommand, QueryCommand, QueryGenerator, ScalarCommand,
+        ScalarGenerator, SubscriptionCommand, SubscriptionGenerator, UnionCommand, UnionGenerator,
+        ValidateSchemaCommand, ValidatorCommand, ValidatorGenerator, all_console_commands,
+        register_console_commands,
+    };
     #[cfg(feature = "defer")]
     pub use crate::defer::{
         BoxDeferredFuture, CanStreamResponse, DEFER_DIRECTIVE_SDL, Defer, DeferrableDirective,

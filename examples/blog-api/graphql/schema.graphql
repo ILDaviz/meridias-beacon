@@ -1,0 +1,175 @@
+enum PostSortColumn {
+    ID @enum(value: "id")
+    TITLE @enum(value: "title")
+    VIEWS @enum(value: "views")
+}
+
+type User {
+    id: ID!
+    name: String!
+    email: String!
+    role: String!
+    posts: [Post!]! @hasMany
+    comments: [Comment!]! @hasMany
+}
+
+type TagPivot {
+    featured: Int
+}
+
+type Tag {
+    id: ID!
+    name: String!
+    slug: String!
+    pivot: TagPivot
+    posts: [Post!]! @belongsToMany
+}
+
+type Comment {
+    id: ID!
+    post_id: Int!
+    author_id: Int!
+    body: String!
+    post: Post! @belongsTo
+    author: User! @belongsTo
+}
+
+type Post {
+    id: ID!
+    author_id: Int
+    title: String!
+    postTitle: String! @rename(attribute: "title")
+    body: String!
+    published: Boolean!
+    views: Int!
+    internal_note: String @canRoot(ability: "view_internal_note", model: "Post")
+    author: User @belongsTo
+    comments: [Comment!]! @hasMany
+    tags: [Tag!]! @belongsToMany
+}
+
+input CreateAuthorInput {
+    name: String! @rules(apply: ["required", "min:2"])
+    email: String! @rules(apply: ["required", "email"])
+    role: String = "editor"
+    api_token: String! @rules(apply: ["required", "min:4"])
+}
+
+input AuthorRelationInput {
+    create: CreateAuthorInput
+    connect: ID
+    disconnect: Boolean
+}
+
+input CreateCommentInlineInput {
+    author_id: Int!
+    body: String! @rules(apply: ["required", "min:2"])
+}
+
+input UpdateCommentInlineInput {
+    id: ID!
+    body: String! @rules(apply: ["required", "min:2"])
+}
+
+input CommentsRelationInput {
+    create: [CreateCommentInlineInput!]
+    update: [UpdateCommentInlineInput!]
+    delete: [ID!]
+}
+
+input CreateTagInlineInput {
+    name: String!
+    slug: String!
+}
+
+input ConnectTagPivotInput {
+    id: ID!
+    featured: Int
+}
+
+input TagsRelationInput {
+    create: [CreateTagInlineInput!]
+    connect: [ConnectTagPivotInput!]
+    sync: [ConnectTagPivotInput!]
+    disconnect: [ID!]
+}
+
+input CreatePostInput {
+    title: String! @rules(apply: ["required", "min:3"])
+    body: String! @rules(apply: ["required"])
+    published: Boolean = false
+    views: Int = 0
+    internal_note: String
+    author: AuthorRelationInput
+    comments: CommentsRelationInput
+    tags: TagsRelationInput
+}
+
+input UpdatePostInput {
+    id: ID!
+    title: String
+    body: String
+    published: Boolean
+    views: Int
+    internal_note: String
+    author: AuthorRelationInput
+    comments: CommentsRelationInput
+    tags: TagsRelationInput
+}
+
+type Query {
+    "Currently authenticated user resolved via the bearer guard."
+    me: User @auth(guard: "bearer")
+
+    "Only authenticated users can read their own posts."
+    myPosts: [Post!]! @all @guard @whereAuth(column: "author_id")
+
+    "Offset pagination (PAGINATOR) with dynamic @whereConditions and @orderBy."
+    posts(
+        where: _ @whereConditions(columns: ["id", "title", "published", "views", "author_id"])
+        hasComments: _ @whereHasConditions(relation: "comments", columns: ["body"])
+        orderBy: _ @orderBy(
+            columnsEnum: "PostSortColumn",
+            relations: [{ relation: "author", columns: ["name"] }]
+        )
+    ): [Post!]! @paginate(defaultCount: 5, maxCount: 20)
+
+    "Relay cursor pagination (CONNECTION) with dynamic @whereConditions and @orderBy."
+    postsConnection(
+        where: _ @whereConditions(columns: ["title", "published", "views"])
+        orderBy: _ @orderBy(columns: ["id", "views"])
+    ): [Post!]! @paginate(type: CONNECTION, defaultCount: 5, maxCount: 20)
+
+    "Find a single post by ID, enforcing PostPolicy::view on the resolved model."
+    post(id: ID! @eq): Post @find @canResolved(ability: "view", model: "Post")
+
+    "List all tags."
+    tags: [Tag!]! @all
+}
+
+type Mutation {
+    "Create a post (editors/admins only) with nested relations and broadcast to Reverb subscribers."
+    createPost(input: CreatePostInput! @spread): Post!
+        @guard
+        @canModel(ability: "create", model: "Post")
+        @create
+        @broadcast(subscription: "postPublished")
+
+    "Update a post after authorizing against the target record via @canFind."
+    updatePost(input: UpdatePostInput! @spread): Post!
+        @guard
+        @canFind(ability: "update", find: "id", model: "Post")
+        @update
+        @broadcast(subscription: "postPublished")
+
+    "Delete a post after authorizing via @canFind."
+    deletePost(id: ID!): Post
+        @guard
+        @canFind(ability: "delete", find: "id", model: "Post")
+        @delete
+}
+
+type Subscription {
+    "Real-time stream of created or updated published posts over Laravel Reverb."
+    postPublished(authorId: Int): Post @subscription(class: "postPublished")
+}

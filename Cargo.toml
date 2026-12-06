@@ -4,6 +4,7 @@ members = [
     "crates/lighthouse",
     "crates/lighthouse-macros",
 ]
+exclude = ["examples/blog-api"]
 
 [workspace.package]
 edition = "2024"

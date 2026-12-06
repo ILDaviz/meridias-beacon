@@ -53,5 +53,10 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+criterion = { version = "0.5", features = ["async_tokio"] }
 laravel-rust = { version = "0.1.4", default-features = false, features = ["database-sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[[bench]]
+name = "lighthouse_benchmarks"
+harness = false

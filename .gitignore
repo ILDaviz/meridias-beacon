@@ -1,5 +1,5 @@
 # Rust / Cargo build artifacts
-/target/
+target/
 **/*.rs.bk
 *.pdb
 

@@ -1,0 +1,29 @@
+//! Custom GraphQL scalar `{{struct_name}}` (namespace: `{{namespace}}`).
+
+use lighthouse::error::{LighthouseError, Result};
+use lighthouse::scalars::GraphQLScalar;
+use serde_json::Value;
+
+/// Custom GraphQL scalar `{{struct_name}}`.
+#[derive(Debug, Default, Clone, Copy)]
+#[lighthouse::scalar(name = "{{struct_name}}")]
+pub struct {{struct_name}};
+
+impl GraphQLScalar for {{struct_name}} {
+    fn name(&self) -> &'static str {
+        "{{struct_name}}"
+    }
+
+    fn serialize(&self, value: &Value) -> Result<Value> {
+        Ok(value.clone())
+    }
+
+    fn parse_value(&self, value: &Value) -> Result<Value> {
+        if value.is_null() {
+            return Err(LighthouseError::Execution(
+                "Invalid value for scalar `{{struct_name}}`.".to_owned(),
+            ));
+        }
+        Ok(value.clone())
+    }
+}

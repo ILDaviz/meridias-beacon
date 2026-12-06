@@ -1990,6 +1990,7 @@ impl ServiceProvider for LighthouseServiceProvider {
         app.instance(registry.query_cache.clone());
         #[cfg(feature = "async-mutations")]
         app.instance(registry.async_mutation_queue.clone());
+        crate::console::register_console_commands(app.commands());
         crate::http::register_graphql_endpoint(app, &registry);
         app.instance(registry);
     }

@@ -1,0 +1,11 @@
+//! GraphQL Mutation resolver `Mutation.{{field_name}}` (namespace: `{{namespace}}`).
+
+use lighthouse::error::Result;
+use serde_json::{Value, json};
+
+/// Resolves `Mutation.{{field_name}}`.
+#[lighthouse::resolver(name = "Mutation.{{field_name}}")]
+pub async fn {{fn_name}}(args: Value) -> Result<Value> {
+    let _ = args;
+    Ok(json!(null))
+}

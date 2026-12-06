@@ -1,0 +1,22 @@
+//! GraphQL Subscription `Subscription.{{field_name}}` (namespace: `{{namespace}}`).
+
+use async_trait::async_trait;
+use lighthouse::error::Result;
+use lighthouse::execution::ResolvedValue;
+use lighthouse::subscriptions::{GraphQLSubscription, Subscriber};
+
+/// Real-time subscription handler for `Subscription.{{field_name}}`.
+#[derive(Debug, Default, Clone)]
+pub struct {{struct_name}};
+
+#[lighthouse::subscription(name = "{{field_name}}")]
+#[async_trait]
+impl GraphQLSubscription for {{struct_name}} {
+    async fn authorize(&self, _subscriber: &Subscriber) -> Result<bool> {
+        Ok(true)
+    }
+
+    async fn filter(&self, _subscriber: &Subscriber, _root: &ResolvedValue) -> Result<bool> {
+        Ok(true)
+    }
+}

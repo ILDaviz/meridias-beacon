@@ -6,11 +6,11 @@
 
 | Area | Totale in `nuwave/lighthouse` | Stato |
 | :--- | :--- | :--- |
-| Fasi di sviluppo | 13 fasi (Fase 0 → Fase 12) + Milestone 0.5 (Vertical Slice ORM) | 13 / 14 |
+| Fasi di sviluppo | 13 fasi (Fase 0 → Fase 12) + Milestone 0.5 (Vertical Slice ORM) | 14 / 14 |
 | Direttive SDL built-in | **119 direttive** | 119 / 119 |
 | Eventi lifecycle | 12 eventi (`StartRequest` → `EndRequest`) | 12 / 12 |
 | Scalari built-in | 6 scalari (`Date`, `DateTime`, `DateTimeTz`, `DateTimeUtc`, `Upload`, `DateScalar` base) | 6 / 6 |
-| Comandi CLI (`lighthouse:*`) | 16 comandi eseguibili + generatori base & stubs | 0 / 16 |
+| Comandi CLI (`lighthouse:*`) | 16 comandi eseguibili + generatori base & stubs | 16 / 16 |
 | Broadcaster Subscriptions | 4 driver (`reverb`, `pusher`, `echo`, `log`) | 4 / 4 |
 | Moduli di Testing | 7 componenti principali | 7 / 7 |
 
@@ -419,34 +419,34 @@
 
 ## Fase 12 — CLI (`laravel::console`), Documentazione & Audit Parità 100%
 
-- [ ] **Comandi Console (`laravel::console`)**
-  - [ ] Astrazione base generatori (`LighthouseGeneratorCommand`, `FieldGeneratorCommand`) + template `stubs/`
-  - [ ] `lighthouse:validate-schema`
-  - [ ] `lighthouse:print-schema` (con flag `--federation`, `--write`)
-  - [ ] `lighthouse:cache`
-  - [ ] `lighthouse:clear-cache`
-  - [ ] `lighthouse:clear-schema-cache`
-  - [ ] `lighthouse:clear-query-cache`
-  - [ ] `lighthouse:ide-helper` (generazione `schema-directives.graphql` e `_ide_helper`)
-  - [ ] `lighthouse:query`
-  - [ ] `lighthouse:mutation`
-  - [ ] `lighthouse:subscription`
-  - [ ] `lighthouse:field`
-  - [ ] `lighthouse:directive`
-  - [ ] `lighthouse:scalar`
-  - [ ] `lighthouse:interface`
-  - [ ] `lighthouse:union`
-  - [ ] `lighthouse:validator`
-- [ ] **Documentazione & Esempi**
-  - [ ] Documentazione in `docs/` (getting-started, schema, models, mutations, validation, auth, subscriptions, federation, testing) coerente con `laravel/rust-framework/docs/`
-  - [ ] Progetto esempio completo (`examples/blog-api`) con auth, paginazione, nested mutations, `@whereConditions` e subscriptions Reverb
-- [ ] **Benchmark & Audit Finale**
-  - [ ] Benchmark Criterion su parsing, AST cache hit, query N+1 batched e serializzazione
-  - [ ] Verifica 119/119 direttive nella Matrice di Parità qui sotto
-  - [ ] `cargo test --all-features` verde (SQLite in-memory di default) e verifica test Postgres/MySQL opt-in (`#[ignore]` con variabili d'ambiente dedicate, stile `laravel-rust`)
-  - [ ] `cargo test --no-default-features` verde
-  - [ ] `cargo clippy --all-targets --all-features -- -D warnings` zero warning
-- [ ] **Criterio di completamento Fase 12**: Release `v0.1.0` pronta, parità 100% verificata.
+- [x] **Comandi Console (`laravel::console`)**
+  - [x] Astrazione base generatori (`LighthouseGeneratorCommand`, `FieldGeneratorCommand`) + template `stubs/`
+  - [x] `lighthouse:validate-schema`
+  - [x] `lighthouse:print-schema` (con flag `--federation`, `--write`)
+  - [x] `lighthouse:cache`
+  - [x] `lighthouse:clear-cache`
+  - [x] `lighthouse:clear-schema-cache`
+  - [x] `lighthouse:clear-query-cache`
+  - [x] `lighthouse:ide-helper` (generazione `schema-directives.graphql` e `_ide_helper`)
+  - [x] `lighthouse:query`
+  - [x] `lighthouse:mutation`
+  - [x] `lighthouse:subscription`
+  - [x] `lighthouse:field`
+  - [x] `lighthouse:directive`
+  - [x] `lighthouse:scalar`
+  - [x] `lighthouse:interface`
+  - [x] `lighthouse:union`
+  - [x] `lighthouse:validator`
+- [x] **Documentazione & Esempi**
+  - [x] Documentazione in `docs/` (getting-started, schema, models, mutations, validation, auth, subscriptions, federation, testing) coerente con `laravel/rust-framework/docs/`
+  - [x] Progetto esempio completo (`examples/blog-api`) con auth, paginazione, nested mutations, `@whereConditions` e subscriptions Reverb
+- [x] **Benchmark & Audit Finale**
+  - [x] Benchmark Criterion su parsing, AST cache hit, query N+1 batched e serializzazione
+  - [x] Verifica 119/119 direttive nella Matrice di Parità qui sotto
+  - [x] `cargo test --all-features` verde (SQLite in-memory di default) e verifica test Postgres/MySQL opt-in (`#[ignore]` con variabili d'ambiente dedicate, stile `laravel-rust`)
+  - [x] `cargo test --no-default-features` verde
+  - [x] `cargo clippy --all-targets --all-features -- -D warnings` zero warning
+- [x] **Criterio di completamento Fase 12**: Release `v0.1.0` pronta, parità 100% verificata.
 
 ---
 
