@@ -9,6 +9,7 @@ mod policy;
 mod resolver;
 mod scalar;
 mod scope;
+mod subscription;
 mod validator;
 
 use proc_macro::TokenStream;
@@ -209,6 +210,21 @@ pub fn validator(args: TokenStream, input: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn policy(args: TokenStream, input: TokenStream) -> TokenStream {
     match policy::expand(args.into(), input.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Registers a [`GraphQLSubscription`](::lighthouse::subscriptions::GraphQLSubscription)
+/// struct as a [`RegisteredSubscription`](::lighthouse::subscriptions::RegisteredSubscription)
+/// and submits a [`SubscriptionRegistration`](::lighthouse::provider::SubscriptionRegistration)
+/// to `inventory` auto-discovery.
+///
+/// Optional arguments:
+/// - `name = "postUpdated"`: override the registered subscription name (defaults to the exact struct name).
+#[proc_macro_attribute]
+pub fn subscription(args: TokenStream, input: TokenStream) -> TokenStream {
+    match subscription::expand(args.into(), input.into()) {
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
     }

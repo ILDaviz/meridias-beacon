@@ -46,7 +46,9 @@ use super::error_handler::{ErrorPool, GraphQLErrorItem, GraphQLLocation};
 use super::introspection::{
     execute_introspection, is_ast_element_visible, is_schema_element_visible,
 };
-use super::response::{BatchResponse, ExtensionsResponse, GraphQLResponse, SingleResponse};
+use super::response::{
+    BatchResponse, ExtensionsResponse, GraphQLExecutionResult, GraphQLResponse, SingleResponse,
+};
 use super::schema::{
     ArgumentMap, ExecutableSchema, FieldResolverFn, QueryAuthContext, ResolveInfo,
     directive_string_arg,
@@ -124,9 +126,22 @@ pub async fn execute_query_with_context(
     context: Arc<dyn GraphQLContext>,
     debug: bool,
 ) -> SingleResponse {
+    execute_query_stream_with_context(schema, request, context, debug)
+        .await
+        .into_single()
+}
+
+/// Executes a GraphQL operation with an explicit [`GraphQLContext`], preserving
+/// Incremental Delivery (`@defer`) streams when active.
+pub async fn execute_query_stream_with_context(
+    schema: &ExecutableSchema,
+    request: &ExecutionRequest,
+    context: Arc<dyn GraphQLContext>,
+    debug: bool,
+) -> GraphQLExecutionResult {
     let bus = schema.events().clone();
     with_event_bus(bus, async move {
-        execute_inner(schema, request, context, debug).await
+        execute_inner_with_options(schema, request, context, debug, None).await
     })
     .await
 }
@@ -145,12 +160,13 @@ pub async fn execute_batch(
     BatchResponse::new(responses)
 }
 
-async fn execute_inner(
+pub(super) async fn execute_inner_with_options(
     schema: &ExecutableSchema,
     request: &ExecutionRequest,
     context: Arc<dyn GraphQLContext>,
     debug: bool,
-) -> SingleResponse {
+    broadcast_root: Option<&JsonValue>,
+) -> GraphQLExecutionResult {
     let doc = match schema.query_cache().get_or_parse_document(
         schema.schema(),
         schema.schema_fingerprint(),
@@ -176,7 +192,7 @@ async fn execute_inner(
                     }
                 })
                 .collect();
-            return GraphQLResponse::from_errors(errors);
+            return GraphQLExecutionResult::Single(GraphQLResponse::from_errors(errors));
         }
     };
 
@@ -189,27 +205,31 @@ async fn execute_inner(
                 "category".to_owned(),
                 JsonValue::String("graphql".to_owned()),
             );
-            return GraphQLResponse::from_errors(vec![GraphQLErrorItem {
-                message: gql.message,
-                locations: gql.locations.into_iter().map(Into::into).collect(),
-                path: Vec::new(),
-                extensions,
-            }]);
+            return GraphQLExecutionResult::Single(GraphQLResponse::from_errors(vec![
+                GraphQLErrorItem {
+                    message: gql.message,
+                    locations: gql.locations.into_iter().map(Into::into).collect(),
+                    path: Vec::new(),
+                    extensions,
+                },
+            ]));
         }
     };
 
+    #[cfg(not(feature = "subscriptions"))]
     if matches!(operation.operation_type, OperationType::Subscription) {
+        let _ = broadcast_root;
         let pool = ErrorPool::new();
         pool.record(
-            &LighthouseError::Execution(
-                "Subscription operations cannot be executed via execute_query".to_owned(),
+            &LighthouseError::directive(
+                "GraphQL subscriptions require the `subscriptions` feature on `lighthouse`",
             ),
             Vec::new(),
             Vec::new(),
             schema.error_handlers(),
             debug,
         );
-        return GraphQLResponse::from_errors(pool.take_all());
+        return GraphQLExecutionResult::Single(GraphQLResponse::from_errors(pool.take_all()));
     }
 
     let raw_vars_json = JsonValue::Object(request.variables.clone().unwrap_or_default());
@@ -224,7 +244,7 @@ async fn execute_inner(
                 schema.error_handlers(),
                 debug,
             );
-            return GraphQLResponse::from_errors(pool.take_all());
+            return GraphQLExecutionResult::Single(GraphQLResponse::from_errors(pool.take_all()));
         }
     };
 
@@ -237,12 +257,14 @@ async fn execute_inner(
                 "category".to_owned(),
                 JsonValue::String("graphql".to_owned()),
             );
-            return GraphQLResponse::from_errors(vec![GraphQLErrorItem {
-                message: gql.message,
-                locations: gql.locations.into_iter().map(Into::into).collect(),
-                path: Vec::new(),
-                extensions,
-            }]);
+            return GraphQLExecutionResult::Single(GraphQLResponse::from_errors(vec![
+                GraphQLErrorItem {
+                    message: gql.message,
+                    locations: gql.locations.into_iter().map(Into::into).collect(),
+                    path: Vec::new(),
+                    extensions,
+                },
+            ]));
         }
     };
 
@@ -273,7 +295,26 @@ async fn execute_inner(
         let pool = ErrorPool::new();
         pool.record(&err, Vec::new(), Vec::new(), schema.error_handlers(), debug);
         let _ = dispatch(EndExecution { has_errors: true }).await;
-        return GraphQLResponse::from_errors(pool.take_all());
+        return GraphQLExecutionResult::Single(GraphQLResponse::from_errors(pool.take_all()));
+    }
+
+    #[cfg(feature = "subscriptions")]
+    if matches!(operation.operation_type, OperationType::Subscription) && broadcast_root.is_none() {
+        let response = super::phase10::execute_subscription_handshake(
+            schema,
+            &doc,
+            operation,
+            &request.query,
+            request.operation_name.as_deref(),
+            &coerced_vars_json,
+            &context,
+            debug,
+        )
+        .await;
+        let has_errors = !response.errors.is_empty();
+        let _ = dispatch(ManipulateResult { has_errors }).await;
+        let _ = dispatch(EndExecution { has_errors }).await;
+        return GraphQLExecutionResult::Single(response);
     }
 
     let intro = execute_introspection(
@@ -285,7 +326,7 @@ async fn execute_inner(
     );
     if intro.is_request_error {
         let _ = dispatch(EndExecution { has_errors: true }).await;
-        return GraphQLResponse::from_errors(intro.errors);
+        return GraphQLExecutionResult::Single(GraphQLResponse::from_errors(intro.errors));
     }
 
     let root_value = ResolvedValue::Map(BTreeMap::new());
@@ -303,6 +344,9 @@ async fn execute_inner(
     let active_cache_control =
         matches!(operation.operation_type, OperationType::Query).then_some(&cache_control);
 
+    #[cfg(feature = "defer")]
+    let mut deferred_tasks = Vec::new();
+
     let data = execute_selection_set(
         schema,
         &doc,
@@ -317,6 +361,9 @@ async fn execute_inner(
         None,
         #[cfg(feature = "database")]
         batch_registry.as_ref(),
+        #[cfg(feature = "defer")]
+        Some(&mut deferred_tasks),
+        broadcast_root,
         debug,
     )
     .await;
@@ -345,7 +392,19 @@ async fn execute_inner(
     let _ = dispatch(ManipulateResult { has_errors }).await;
     let _ = dispatch(EndExecution { has_errors }).await;
 
-    response
+    #[cfg(feature = "defer")]
+    if !deferred_tasks.is_empty() {
+        let mut defer = crate::defer::Defer::new();
+        for task in deferred_tasks {
+            defer.schedule_task(task);
+        }
+        return GraphQLExecutionResult::Deferred {
+            initial: response,
+            defer,
+        };
+    }
+
+    GraphQLExecutionResult::Single(response)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -362,6 +421,8 @@ fn execute_selection_set<'a>(
     cache_control: Option<&'a CacheControl>,
     parent_max_age: Option<u64>,
     #[cfg(feature = "database")] batch_registry: Option<&'a BatchLoaderRegistry>,
+    #[cfg(feature = "defer")] mut deferred_tasks: Option<&'a mut Vec<crate::defer::DeferredTask>>,
+    broadcast_root: Option<&'a JsonValue>,
     debug: bool,
 ) -> BoxExecFuture<'a, JsonValue> {
     Box::pin(async move {
@@ -381,321 +442,468 @@ fn execute_selection_set<'a>(
             parent_max_age,
         );
 
-        let mut fields = Vec::new();
-        collect_fields(
-            schema.schema(),
-            doc,
-            selection_set,
-            &runtime_type,
-            variables,
-            &mut fields,
-        );
+        #[cfg(not(feature = "defer"))]
+        if let Err(err) = super::phase10::check_selection_set_defer_disabled(doc, selection_set, variables)
+        {
+            error_pool.record(&err, path, Vec::new(), schema.error_handlers(), debug);
+            return JsonValue::Null;
+        }
 
-        let mut map = JsonMap::new();
-        for field in fields {
-            let response_key = field.response_key().as_str().to_owned();
-            let mut field_path = path.clone();
-            field_path.push(JsonValue::String(response_key.clone()));
-
-            if path.is_empty() && matches!(field.name.as_str(), "__schema" | "__type") {
-                if let Some(val) = introspection_root_fields.get(&response_key) {
-                    map.insert(response_key, val.clone());
-                } else {
-                    map.insert(response_key, JsonValue::Null);
-                }
-                continue;
-            }
-
-            if field.name == "__typename" {
-                map.insert(response_key, JsonValue::String(runtime_type.clone()));
-                continue;
-            }
-
-            let locations = field_location(doc, field);
-
-            if !is_field_visible(schema, field) {
-                let err = LighthouseError::Execution(format!(
-                    "Field `{}.{}` is hidden in environment `{}`",
-                    selection_set.ty,
-                    field.name,
-                    schema.app_env()
-                ));
-                error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-                map.insert(response_key, JsonValue::Null);
-                continue;
-            }
-
-            record_field_deprecation(schema, selection_set.ty.as_str(), field);
-
-            let field_max_age = match apply_field_cache_control(
-                schema,
+        #[cfg(feature = "defer")]
+        let fields = if deferred_tasks.is_some() {
+            let mut eager_fields = Vec::new();
+            let mut deferred_specs = Vec::new();
+            if let Err(err) = super::phase10::collect_fields_with_defer(
+                schema.schema(),
+                doc,
+                selection_set,
                 &runtime_type,
-                field,
-                cache_control,
-                type_max_age,
-            ) {
-                Ok(v) => v,
-                Err(err) => {
-                    error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-                    map.insert(response_key, JsonValue::Null);
-                    continue;
-                }
-            };
-
-            let argument_set = match prepare_field_arguments(
-                schema,
-                runtime_type.as_str(),
-                field,
                 variables,
-                context.as_ref(),
-            )
-            .await
-            {
-                Ok(s) => s,
-                Err(err) => {
-                    error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-                    map.insert(response_key, JsonValue::Null);
-                    continue;
-                }
-            };
-            let args = argument_set.to_value_map();
-
-            if let Err(err) = check_throttle_and_validation(
-                schema,
-                runtime_type.as_str(),
-                field,
-                &argument_set,
-                &args,
-                context.as_ref(),
-            )
-            .await
-            {
-                error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-                map.insert(response_key, JsonValue::Null);
-                continue;
-            }
-
-            let pre_auth = match enforce_pre_resolution_auth(
-                schema,
-                runtime_type.as_str(),
-                field,
-                parent,
-                &args,
-                context.as_ref(),
-            )
-            .await
-            {
-                Ok(auth) => auth,
-                Err(err) => {
-                    error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-                    map.insert(response_key, JsonValue::Null);
-                    continue;
-                }
-            };
-
-            let prepared_cache = match prepare_field_cache(
-                schema,
-                &runtime_type,
-                field,
-                parent,
-                &args,
-                pre_auth.auth_user.as_ref(),
-                context.as_ref(),
+                &mut eager_fields,
+                &mut deferred_specs,
             ) {
-                Ok(c) => c,
-                Err(err) => {
-                    error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-                    map.insert(response_key, JsonValue::Null);
-                    continue;
-                }
-            };
-
-            if let Some(ref cache_entry) = prepared_cache {
-                match schema.query_cache().get::<JsonValue>(&cache_entry.key).await {
-                    Ok(Some(cached_json)) => {
-                        if !field.selection_set.selections.is_empty() {
-                            apply_cache_control_for_cached_selection(
-                                schema,
-                                doc,
-                                &field.selection_set,
-                                &cached_json,
-                                variables,
-                                cache_control,
-                                field_max_age,
-                            );
-                        }
-                        map.insert(response_key, cached_json);
-                        continue;
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        error_pool.record(
-                            &err,
-                            field_path,
-                            locations,
-                            schema.error_handlers(),
-                            debug,
-                        );
-                        map.insert(response_key, JsonValue::Null);
-                        continue;
-                    }
-                }
+                error_pool.record(&err, path, Vec::new(), schema.error_handlers(), debug);
+                return JsonValue::Null;
             }
-
-            let resolved = match resolve_field_with_middleware(
-                schema,
-                &selection_set.ty,
-                field,
-                parent,
-                variables,
-                argument_set,
-                args.clone(),
-                pre_auth.query_auth,
-                context,
-                &field_path,
-                #[cfg(feature = "database")]
-                batch_registry,
-            )
-            .await
+            if !deferred_specs.is_empty()
+                && let Some(tasks_out) = deferred_tasks.as_deref_mut()
             {
-                Ok(val) => val,
-                Err(err) => {
-                    error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-                    map.insert(response_key, JsonValue::Null);
-                    continue;
-                }
-            };
-
-            if let Err(err) = enforce_can_resolved(
-                schema,
-                runtime_type.as_str(),
-                field,
-                &resolved,
-                &args,
-                pre_auth.auth_user.as_ref(),
-                context.as_ref(),
-            )
-            .await
-            {
-                error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-                map.insert(response_key, JsonValue::Null);
-                continue;
-            }
-
-            if let Err(err) = dispatch_field_events(
-                schema,
-                runtime_type.as_str(),
-                field,
-                &resolved,
-                &args,
-            )
-            .await
-            {
-                error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-                map.insert(response_key, JsonValue::Null);
-                continue;
-            }
-
-            if let Err(err) = invalidate_clear_cache(schema, field, &args, &resolved).await {
-                error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-                map.insert(response_key, JsonValue::Null);
-                continue;
-            }
-
-            #[cfg(feature = "database")]
-            let resolved = match super::batching::apply_eager_load_directives(
-                schema,
-                field,
-                resolved,
-                batch_registry,
-            )
-            .await
-            {
-                Ok(val) => val,
-                Err(err) => {
-                    error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-                    map.insert(response_key, JsonValue::Null);
-                    continue;
-                }
-            };
-
-            #[cfg(not(feature = "database"))]
-            if !field.definition.directives.has("mock")
-                && let Some(eager_dir) = field.definition.directives.iter().find(|d| {
-                    matches!(
-                        d.name.as_str(),
-                        "with" | "withCount" | "withRelation" | "lazyLoad"
-                    )
-                })
-            {
-                let err = LighthouseError::directive(format!(
-                    "@{} on field `{}` requires the `database` feature on `lighthouse`",
-                    eager_dir.name, field.name
-                ));
-                error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-                map.insert(response_key, JsonValue::Null);
-                continue;
-            }
-
-            #[cfg(feature = "database")]
-            if let Some(reg) = batch_registry
-                && !field.selection_set.selections.is_empty()
-                && let Err(err) = super::batching::prime_selection_cohorts_for_value(
+                super::phase10::schedule_deferred_specs(
                     schema,
                     doc,
-                    &field.selection_set,
-                    &resolved,
+                    parent,
+                    &runtime_type,
                     variables,
                     context,
-                    reg,
-                )
-                .await
-            {
-                error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-                map.insert(response_key, JsonValue::Null);
-                continue;
+                    &path,
+                    deferred_specs,
+                    debug,
+                    tasks_out,
+                );
             }
+            eager_fields
+        } else {
+            let mut raw = Vec::new();
+            collect_fields(
+                schema.schema(),
+                doc,
+                selection_set,
+                &runtime_type,
+                variables,
+                &mut raw,
+            );
+            raw.into_iter().cloned().collect()
+        };
 
-            let err_before = error_pool.len();
-            let completed = complete_value(
+        #[cfg(not(feature = "defer"))]
+        let fields = {
+            let mut raw = Vec::new();
+            collect_fields(
+                schema.schema(),
+                doc,
+                selection_set,
+                &runtime_type,
+                variables,
+                &mut raw,
+            );
+            raw
+        };
+
+        let mut map = JsonMap::new();
+        for field in &fields {
+            execute_single_field_into_map(
                 schema,
                 doc,
+                &selection_set.ty,
+                &runtime_type,
                 field,
-                &resolved,
+                parent,
                 variables,
+                introspection_root_fields,
                 context,
-                field_path.clone(),
+                &path,
                 error_pool,
                 cache_control,
-                field_max_age,
+                type_max_age,
                 #[cfg(feature = "database")]
                 batch_registry,
+                #[cfg(feature = "defer")]
+                deferred_tasks.as_deref_mut(),
+                broadcast_root,
                 debug,
+                &mut map,
             )
             .await;
-
-            if let Some(ref cache_entry) = prepared_cache
-                && error_pool.len() == err_before
-                && let Err(err) = store_cached_field(
-                    schema,
-                    &runtime_type,
-                    field,
-                    cache_entry,
-                    &resolved,
-                    &completed,
-                )
-                .await
-            {
-                error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-                map.insert(response_key, JsonValue::Null);
-                continue;
-            }
-
-            map.insert(response_key, completed);
         }
 
         JsonValue::Object(map)
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_single_field_into_map(
+    schema: &ExecutableSchema,
+    doc: &Valid<ExecutableDocument>,
+    parent_selection_ty: &NamedType,
+    runtime_type: &str,
+    field: &Field,
+    parent: &ResolvedValue,
+    variables: &JsonMap<String, JsonValue>,
+    introspection_root_fields: &JsonMap<String, JsonValue>,
+    context: &Arc<dyn GraphQLContext>,
+    path: &[JsonValue],
+    error_pool: &ErrorPool,
+    cache_control: Option<&CacheControl>,
+    type_max_age: Option<u64>,
+    #[cfg(feature = "database")] batch_registry: Option<&BatchLoaderRegistry>,
+    #[cfg(feature = "defer")] deferred_tasks: Option<&mut Vec<crate::defer::DeferredTask>>,
+    broadcast_root: Option<&JsonValue>,
+    debug: bool,
+    map: &mut JsonMap<String, JsonValue>,
+) {
+    let response_key = field.response_key().as_str().to_owned();
+    let mut field_path = path.to_vec();
+    field_path.push(JsonValue::String(response_key.clone()));
+
+    if path.is_empty() && matches!(field.name.as_str(), "__schema" | "__type") {
+        if let Some(val) = introspection_root_fields.get(&response_key) {
+            map.insert(response_key, val.clone());
+        } else {
+            map.insert(response_key, JsonValue::Null);
+        }
+        return;
+    }
+
+    if field.name == "__typename" {
+        map.insert(response_key, JsonValue::String(runtime_type.to_owned()));
+        return;
+    }
+
+    let locations = field_location(doc, field);
+
+    if !is_field_visible(schema, field) {
+        let err = LighthouseError::Execution(format!(
+            "Field `{parent_selection_ty}.{}` is hidden in environment `{}`",
+            field.name,
+            schema.app_env()
+        ));
+        error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+        map.insert(response_key, JsonValue::Null);
+        return;
+    }
+
+    record_field_deprecation(schema, parent_selection_ty.as_str(), field);
+
+    let field_max_age =
+        match apply_field_cache_control(schema, runtime_type, field, cache_control, type_max_age) {
+            Ok(v) => v,
+            Err(err) => {
+                error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+                map.insert(response_key, JsonValue::Null);
+                return;
+            }
+        };
+
+    let argument_set =
+        match prepare_field_arguments(schema, runtime_type, field, variables, context.as_ref()).await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+                map.insert(response_key, JsonValue::Null);
+                return;
+            }
+        };
+    let args = argument_set.to_value_map();
+
+    if let Err(err) =
+        check_throttle_and_validation(schema, runtime_type, field, &argument_set, &args, context.as_ref())
+            .await
+    {
+        error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+        map.insert(response_key, JsonValue::Null);
+        return;
+    }
+
+    let pre_auth = match enforce_pre_resolution_auth(
+        schema,
+        runtime_type,
+        field,
+        parent,
+        &args,
+        context.as_ref(),
+    )
+    .await
+    {
+        Ok(auth) => auth,
+        Err(err) => {
+            error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+            map.insert(response_key, JsonValue::Null);
+            return;
+        }
+    };
+
+    let prepared_cache = match prepare_field_cache(
+        schema,
+        runtime_type,
+        field,
+        parent,
+        &args,
+        pre_auth.auth_user.as_ref(),
+        context.as_ref(),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+            map.insert(response_key, JsonValue::Null);
+            return;
+        }
+    };
+
+    if let Some(ref cache_entry) = prepared_cache {
+        match schema.query_cache().get::<JsonValue>(&cache_entry.key).await {
+            Ok(Some(cached_json)) => {
+                if !field.selection_set.selections.is_empty() {
+                    apply_cache_control_for_cached_selection(
+                        schema,
+                        doc,
+                        &field.selection_set,
+                        &cached_json,
+                        variables,
+                        cache_control,
+                        field_max_age,
+                    );
+                }
+                map.insert(response_key, cached_json);
+                return;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+                map.insert(response_key, JsonValue::Null);
+                return;
+            }
+        }
+    }
+
+    let resolved = match execute_resolved_field_pipeline(
+        schema,
+        parent_selection_ty,
+        runtime_type,
+        field,
+        parent,
+        variables,
+        argument_set,
+        args,
+        pre_auth.query_auth,
+        pre_auth.auth_user.as_ref(),
+        context,
+        &field_path,
+        #[cfg(feature = "database")]
+        batch_registry,
+        broadcast_root,
+    )
+    .await
+    {
+        Ok(val) => val,
+        Err(err) => {
+            error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+            map.insert(response_key, JsonValue::Null);
+            return;
+        }
+    };
+
+    #[cfg(feature = "database")]
+    let resolved = match super::batching::apply_eager_load_directives(
+        schema,
+        field,
+        resolved,
+        batch_registry,
+    )
+    .await
+    {
+        Ok(val) => val,
+        Err(err) => {
+            error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+            map.insert(response_key, JsonValue::Null);
+            return;
+        }
+    };
+
+    #[cfg(not(feature = "database"))]
+    if !field.definition.directives.has("mock")
+        && let Some(eager_dir) = field.definition.directives.iter().find(|d| {
+            matches!(
+                d.name.as_str(),
+                "with" | "withCount" | "withRelation" | "lazyLoad"
+            )
+        })
+    {
+        let err = LighthouseError::directive(format!(
+            "@{} on field `{}` requires the `database` feature on `lighthouse`",
+            eager_dir.name, field.name
+        ));
+        error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+        map.insert(response_key, JsonValue::Null);
+        return;
+    }
+
+    #[cfg(feature = "database")]
+    if let Some(reg) = batch_registry
+        && !field.selection_set.selections.is_empty()
+        && let Err(err) = super::batching::prime_selection_cohorts_for_value(
+            schema,
+            doc,
+            &field.selection_set,
+            &resolved,
+            variables,
+            context,
+            reg,
+        )
+        .await
+    {
+        error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+        map.insert(response_key, JsonValue::Null);
+        return;
+    }
+
+    let err_before = error_pool.len();
+    let completed = complete_value(
+        schema,
+        doc,
+        field,
+        &resolved,
+        variables,
+        context,
+        field_path.clone(),
+        error_pool,
+        cache_control,
+        field_max_age,
+        #[cfg(feature = "database")]
+        batch_registry,
+        #[cfg(feature = "defer")]
+        deferred_tasks,
+        broadcast_root,
+        debug,
+    )
+    .await;
+
+    if let Some(ref cache_entry) = prepared_cache
+        && error_pool.len() == err_before
+        && let Err(err) = store_cached_field(
+            schema,
+            runtime_type,
+            field,
+            cache_entry,
+            &resolved,
+            &completed,
+        )
+        .await
+    {
+        error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+        map.insert(response_key, JsonValue::Null);
+        return;
+    }
+
+    map.insert(response_key, completed);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_resolved_field_pipeline(
+    schema: &ExecutableSchema,
+    parent_selection_ty: &NamedType,
+    runtime_type: &str,
+    field: &Field,
+    parent: &ResolvedValue,
+    variables: &JsonMap<String, JsonValue>,
+    argument_set: ArgumentSet,
+    args: ArgumentMap,
+    query_auth: QueryAuthContext,
+    pre_auth_user: Option<&crate::auth::AuthenticatedUser>,
+    context: &Arc<dyn GraphQLContext>,
+    field_path: &[JsonValue],
+    #[cfg(feature = "database")] batch_registry: Option<&BatchLoaderRegistry>,
+    broadcast_root: Option<&JsonValue>,
+) -> Result<ResolvedValue> {
+    if field.definition.directives.has("async") {
+        #[cfg(feature = "async-mutations")]
+        if let Some(dispatched) = super::phase10::maybe_dispatch_async_mutation(
+            schema,
+            runtime_type,
+            field,
+            parent,
+            &args,
+            context.as_ref(),
+        )
+        .await?
+        {
+            return Ok(dispatched);
+        }
+        #[cfg(not(feature = "async-mutations"))]
+        if !field.definition.directives.has("mock") {
+            return Err(LighthouseError::directive(format!(
+                "@async on field `{}` requires the `async-mutations` feature on `lighthouse`",
+                field.name
+            )));
+        }
+    }
+
+    let resolved = resolve_field_with_middleware(
+        schema,
+        parent_selection_ty,
+        field,
+        parent,
+        variables,
+        argument_set,
+        args.clone(),
+        query_auth,
+        context,
+        field_path,
+        #[cfg(feature = "database")]
+        batch_registry,
+        broadcast_root,
+    )
+    .await?;
+
+    let resolved_user;
+    let auth_user = if let Some(u) = pre_auth_user {
+        Some(u)
+    } else {
+        resolved_user = schema
+            .authenticate_for_guards(context.as_ref(), None)
+            .await
+            .ok()
+            .flatten();
+        resolved_user.as_ref()
+    };
+
+    enforce_can_resolved(
+        schema,
+        runtime_type,
+        field,
+        &resolved,
+        &args,
+        auth_user,
+        context.as_ref(),
+    )
+    .await?;
+
+    dispatch_field_events(schema, runtime_type, field, &resolved, &args).await?;
+    invalidate_clear_cache(schema, field, &args, &resolved).await?;
+
+    if field.definition.directives.has("broadcast") {
+        #[cfg(feature = "subscriptions")]
+        super::phase10::broadcast_mutation_field(schema, field, &resolved).await?;
+        #[cfg(not(feature = "subscriptions"))]
+        if !field.definition.directives.has("mock") {
+            return Err(LighthouseError::directive(format!(
+                "@broadcast on field `{}` requires the `subscriptions` feature on `lighthouse`",
+                field.name
+            )));
+        }
+    }
+
+    Ok(resolved)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -711,6 +919,8 @@ fn complete_value<'a>(
     cache_control: Option<&'a CacheControl>,
     field_max_age: Option<u64>,
     #[cfg(feature = "database")] batch_registry: Option<&'a BatchLoaderRegistry>,
+    #[cfg(feature = "defer")] mut deferred_tasks: Option<&'a mut Vec<crate::defer::DeferredTask>>,
+    broadcast_root: Option<&'a JsonValue>,
     debug: bool,
 ) -> BoxExecFuture<'a, JsonValue> {
     Box::pin(async move {
@@ -734,6 +944,9 @@ fn complete_value<'a>(
                         field_max_age,
                         #[cfg(feature = "database")]
                         batch_registry,
+                        #[cfg(feature = "defer")]
+                        deferred_tasks.as_deref_mut(),
+                        broadcast_root,
                         debug,
                     )
                     .await;
@@ -759,6 +972,9 @@ fn complete_value<'a>(
                     field_max_age,
                     #[cfg(feature = "database")]
                     batch_registry,
+                    #[cfg(feature = "defer")]
+                    deferred_tasks,
+                    broadcast_root,
                     debug,
                 )
                 .await
@@ -860,6 +1076,7 @@ async fn resolve_field_with_middleware(
     context: &Arc<dyn GraphQLContext>,
     path: &[JsonValue],
     #[cfg(feature = "database")] batch_registry: Option<&BatchLoaderRegistry>,
+    broadcast_root: Option<&JsonValue>,
 ) -> Result<ResolvedValue> {
     #[cfg(feature = "database")]
     let bound_models = if !field.definition.directives.has("mock") {
@@ -911,6 +1128,7 @@ async fn resolve_field_with_middleware(
             batch_registry,
             context,
             path,
+            broadcast_root,
         )
         .await
         .resolve()
@@ -957,6 +1175,7 @@ async fn resolve_field_with_middleware(
             query_auth,
             #[cfg(feature = "database")]
             batch_registry,
+            broadcast_root,
         )
         .await
     }
@@ -972,6 +1191,7 @@ fn run_middleware_chain<'a>(
     mut info_template: ResolveInfo,
     query_auth: QueryAuthContext,
     #[cfg(feature = "database")] batch_registry: Option<&'a BatchLoaderRegistry>,
+    broadcast_root: Option<&'a JsonValue>,
 ) -> BoxExecFuture<'a, Result<ResolvedValue>> {
     Box::pin(async move {
         if let Some((first, rest)) = middlewares.split_first() {
@@ -986,6 +1206,7 @@ fn run_middleware_chain<'a>(
                     query_auth,
                     #[cfg(feature = "database")]
                     batch_registry,
+                    broadcast_root,
                 )
             });
             first.handle_field(field_value, next).await
@@ -1007,6 +1228,7 @@ fn run_middleware_chain<'a>(
                 batch_registry,
                 &info_template.context,
                 &info_template.path,
+                broadcast_root,
             )
             .await
             .resolve()
@@ -1030,6 +1252,7 @@ async fn resolve_terminal_field(
     #[cfg(feature = "database")] batch_registry: Option<&BatchLoaderRegistry>,
     context: &Arc<dyn GraphQLContext>,
     path: &[JsonValue],
+    broadcast_root: Option<&JsonValue>,
 ) -> Resolved {
     // 1. `@mock` directive takes precedence when present (testing support)
     if let Some(mock_dir) = field.definition.directives.get("mock") {
@@ -1044,6 +1267,47 @@ async fn resolve_terminal_field(
         .with_context(Arc::new(Arc::clone(context)));
         return Resolved::sync(schema.mocks().invoke(&key, fv).await);
     }
+
+    // 1b. Subscription broadcast re-execution delegates `Subscription` root fields to
+    // the registered `GraphQLSubscription::resolve(...)` implementation.
+    #[cfg(feature = "subscriptions")]
+    if let Some(root_json) = broadcast_root {
+        let sub_root_name = schema
+            .schema()
+            .root_operation(OperationType::Subscription)
+            .map_or("Subscription", apollo_compiler::Name::as_str);
+        if parent_type.as_str() == sub_root_name {
+            let sub = match schema
+                .subscription_service()
+                .resolver_provider()
+                .resolve_for_field(&field.definition)
+            {
+                Ok(s) => s,
+                Err(err) => return Resolved::sync(Err(err)),
+            };
+            let info = ResolveInfo {
+                parent_type: parent_type.to_string(),
+                field_name: field.name.to_string(),
+                return_type: field.ty().to_string(),
+                path: path.to_vec(),
+                selection_fields: field
+                    .selection_set
+                    .fields()
+                    .map(|f| f.name.as_str().to_owned())
+                    .collect(),
+                variable_values: variables.clone(),
+                argument_set,
+                args,
+                client_directives,
+                #[cfg(feature = "database")]
+                bound_models,
+                context: Arc::clone(context),
+            };
+            return Resolved::sync(sub.resolve(root_json, &info, context.as_ref()).await);
+        }
+    }
+    #[cfg(not(feature = "subscriptions"))]
+    let _ = broadcast_root;
 
     // 2. `@method(name: "...")` invokes a method on the parent `GraphQLObject`
     if let Some(method_dir) = field.definition.directives.get("method") {
@@ -2313,6 +2577,18 @@ fn find_concrete_type_for_object(
     None
 }
 
+#[cfg(feature = "subscriptions")]
+pub(super) fn collect_fields_ignoring_defer<'doc>(
+    schema: &Schema,
+    doc: &'doc Valid<ExecutableDocument>,
+    selection_set: &'doc SelectionSet,
+    runtime_type: &str,
+    variables: &JsonMap<String, JsonValue>,
+    out: &mut Vec<&'doc apollo_compiler::Node<Field>>,
+) {
+    collect_fields(schema, doc, selection_set, runtime_type, variables, out);
+}
+
 pub(super) fn collect_fields<'doc>(
     schema: &Schema,
     doc: &'doc Valid<ExecutableDocument>,
@@ -2368,7 +2644,7 @@ pub(super) fn collect_fields<'doc>(
     }
 }
 
-fn should_include(directives: &DirectiveList, variables: &JsonMap<String, JsonValue>) -> bool {
+pub(super) fn should_include(directives: &DirectiveList, variables: &JsonMap<String, JsonValue>) -> bool {
     if let Some(skip) = directives.get("skip")
         && directive_bool_arg_with_vars(skip, "if", variables) == Some(true)
     {
@@ -2382,7 +2658,7 @@ fn should_include(directives: &DirectiveList, variables: &JsonMap<String, JsonVa
     true
 }
 
-fn directive_bool_arg_with_vars(
+pub(super) fn directive_bool_arg_with_vars(
     dir: &apollo_compiler::ast::Directive,
     arg_name: &str,
     variables: &JsonMap<String, JsonValue>,
@@ -2391,7 +2667,7 @@ fn directive_bool_arg_with_vars(
     ast_value_to_json(val, variables)?.as_bool()
 }
 
-fn type_matches_condition(schema: &Schema, runtime_type: &str, condition: &str) -> bool {
+pub(super) fn type_matches_condition(schema: &Schema, runtime_type: &str, condition: &str) -> bool {
     if runtime_type == condition {
         return true;
     }
@@ -2425,7 +2701,7 @@ fn parent_type_name<'a>(parent: &'a ResolvedValue, fallback: &'a str) -> &'a str
     }
 }
 
-fn field_location(doc: &ExecutableDocument, field: &Field) -> Vec<GraphQLLocation> {
+pub(super) fn field_location(doc: &ExecutableDocument, field: &Field) -> Vec<GraphQLLocation> {
     field
         .name
         .location()

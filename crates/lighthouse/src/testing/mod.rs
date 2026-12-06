@@ -7,6 +7,8 @@ pub mod cache;
 pub mod mocks;
 pub mod requests;
 pub mod schema;
+#[cfg(feature = "subscriptions")]
+pub mod subscriptions;
 
 use serde_json::Value as JsonValue;
 
@@ -20,6 +22,8 @@ pub use mocks::{
 };
 pub use requests::{MakesGraphQLRequests, graphql_endpoint_uri};
 pub use schema::{TestSchemaProvider, UsesTestSchema};
+#[cfg(feature = "subscriptions")]
+pub use subscriptions::{SubscriptionTestHelper, TestsSubscriptions};
 
 /// Test [`ErrorHandler`] that rethrows (panics on) internal GraphQL errors instead of
 /// swallowing them into a generic `"Internal server error"` response.

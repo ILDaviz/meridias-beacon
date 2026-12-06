@@ -4,13 +4,13 @@
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::error::{ClientSafe, LighthouseError};
 
 /// 1-based source coordinate in a GraphQL query.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphQLLocation {
     /// 1-based line number.
     pub line: usize,
@@ -28,18 +28,18 @@ impl From<apollo_compiler::parser::LineColumn> for GraphQLLocation {
 }
 
 /// GraphQL execution error formatted for HTTP/JSON responses.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphQLErrorItem {
     /// Human-readable error message (redacted when `!is_client_safe` and debug is off).
     pub message: String,
     /// Optional 1-based source locations in the executable query document.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub locations: Vec<GraphQLLocation>,
     /// Optional response path segments.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path: Vec<JsonValue>,
     /// Structured error metadata (`category`, `validation`, etc.).
-    #[serde(skip_serializing_if = "JsonMap::is_empty")]
+    #[serde(default, skip_serializing_if = "JsonMap::is_empty")]
     pub extensions: JsonMap<String, JsonValue>,
 }
 

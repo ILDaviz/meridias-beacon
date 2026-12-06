@@ -332,6 +332,42 @@ fn validate_field_directive(
             crate::cache::ClearCacheDirective::from_ast(dir).map(|_| ())
         }
         "cacheControl" => validate_cache_control_directive(dir, coord),
+        "subscription" => {
+            let sub_root = schema
+                .root_operation(apollo_compiler::ast::OperationType::Subscription)
+                .map_or("Subscription", |n| n.as_str());
+            let parent_ty = coord.split('.').next().unwrap_or("");
+            if parent_ty != sub_root {
+                return Err(LighthouseError::directive(format!(
+                    "@subscription on `{coord}` may only be used on the `{sub_root}` root type"
+                )));
+            }
+            validate_non_empty_optional_string(dir, "class", coord)
+        }
+        "broadcast" => {
+            let mut_root = schema
+                .root_operation(apollo_compiler::ast::OperationType::Mutation)
+                .map_or("Mutation", |n| n.as_str());
+            let parent_ty = coord.split('.').next().unwrap_or("");
+            if parent_ty != mut_root {
+                return Err(LighthouseError::directive(format!(
+                    "@broadcast on `{coord}` may only be used on the `{mut_root}` root type"
+                )));
+            }
+            validate_non_empty_required_string(dir, "subscription", coord)
+        }
+        "async" => {
+            let mut_root = schema
+                .root_operation(apollo_compiler::ast::OperationType::Mutation)
+                .map_or("Mutation", |n| n.as_str());
+            let parent_ty = coord.split('.').next().unwrap_or("");
+            if parent_ty != mut_root {
+                return Err(LighthouseError::directive(format!(
+                    "@async on `{coord}` may only be used on the `{mut_root}` root type"
+                )));
+            }
+            validate_non_empty_optional_string(dir, "queue", coord)
+        }
         _ => Ok(()),
     }
 }

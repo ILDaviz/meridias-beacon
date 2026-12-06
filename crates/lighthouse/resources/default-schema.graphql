@@ -907,3 +907,31 @@ directive @cacheControl(
     "Inherit `maxAge` from the parent object/field when resolving."
     inheritMaxAge: Boolean = false
 ) on FIELD_DEFINITION | OBJECT | INTERFACE | UNION
+
+"Bind a `Subscription` field to a registered `GraphQLSubscription` class."
+directive @subscription(
+    "Exact registered subscription class/name (defaults to field name)."
+    class: String
+) on FIELD_DEFINITION
+
+"Broadcast the resolved mutation payload to a GraphQL subscription after execution."
+directive @broadcast(
+    "Target subscription field/name to broadcast to."
+    subscription: String!
+    "Override whether broadcasting is dispatched onto `laravel::queue`."
+    shouldQueue: Boolean
+) repeatable on FIELD_DEFINITION
+
+"Execute a mutation asynchronously on `laravel::queue` and return `true` immediately."
+directive @async(
+    "Optional queue name to dispatch the mutation job onto."
+    queue: String
+) on FIELD_DEFINITION
+
+"Defer execution of a fragment or field for GraphQL Incremental Delivery (`multipart/mixed`)."
+directive @defer(
+    "When `false`, executes eagerly as part of the initial response."
+    if: Boolean = true
+    "Optional client-supplied label attached to the incremental payload."
+    label: String
+) on FRAGMENT_SPREAD | INLINE_FRAGMENT | FIELD

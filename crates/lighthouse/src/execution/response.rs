@@ -155,3 +155,31 @@ impl CreatesResponse for DefaultResponseCreator {
         result.to_json()
     }
 }
+
+/// Result returned by streaming-capable GraphQL execution (`execute_query_stream_with_context`),
+/// yielding either a single JSON [`SingleResponse`] or an initial payload plus deferred tasks.
+#[derive(Debug)]
+pub enum GraphQLExecutionResult {
+    /// Standard single-operation JSON response.
+    Single(SingleResponse),
+    /// Incremental Delivery (`@defer`) response containing the initial payload and queued deferred tasks.
+    #[cfg(feature = "defer")]
+    Deferred {
+        /// Initial GraphQL payload (`hasNext: true` when streamed).
+        initial: SingleResponse,
+        /// Coordinator holding all deferred tasks collected from the operation.
+        defer: crate::defer::Defer,
+    },
+}
+
+impl GraphQLExecutionResult {
+    /// Consumes this result into its [`SingleResponse`] (collapsing any deferred wrapper to `initial`).
+    #[must_use]
+    pub fn into_single(self) -> SingleResponse {
+        match self {
+            Self::Single(resp) => resp,
+            #[cfg(feature = "defer")]
+            Self::Deferred { initial, .. } => initial,
+        }
+    }
+}

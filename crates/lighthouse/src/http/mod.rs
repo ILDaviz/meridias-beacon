@@ -28,6 +28,11 @@ pub fn register_graphql_endpoint(app: &mut Registrar, registry: &LighthouseRegis
     let config = app.config().section::<LighthouseConfig>().clone();
     let service = GraphQLService::from_config_and_registry(&config, registry);
     let query_log = GraphQLQueryLog::new();
+    #[cfg(feature = "subscriptions")]
+    crate::subscriptions::SubscriptionRouter::register(
+        app,
+        service.subscription_service().clone(),
+    );
     app.instance(service);
     app.instance(query_log.clone());
 

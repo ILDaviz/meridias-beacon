@@ -53,6 +53,10 @@ use super::introspection::IntrospectionFilter;
 
 #[cfg(feature = "database")]
 use crate::orm::{ModelBinding, ModelRegistry};
+#[cfg(feature = "subscriptions")]
+use crate::subscriptions::SubscriptionService;
+#[cfg(feature = "async-mutations")]
+use crate::async_mutations::AsyncMutationQueue;
 
 /// Boxed future returned by an execution-level field resolver.
 pub type BoxFieldFuture<'a> = Pin<Box<dyn Future<Output = Result<ResolvedValue>> + Send + 'a>>;
@@ -188,6 +192,10 @@ pub struct ExecutableSchema {
     query_cache: QueryCache,
     cache_key_generator: Arc<dyn CacheKeyAndTags>,
     schema_fingerprint: String,
+    #[cfg(feature = "subscriptions")]
+    subscription_service: SubscriptionService,
+    #[cfg(feature = "async-mutations")]
+    async_mutation_queue: AsyncMutationQueue,
     #[cfg(feature = "database")]
     models: ModelRegistry,
 }
@@ -320,6 +328,13 @@ impl ExecutableSchema {
             query_cache: registry.query_cache.clone(),
             cache_key_generator: Arc::clone(&registry.cache_key_generator),
             schema_fingerprint,
+            #[cfg(feature = "subscriptions")]
+            subscription_service: SubscriptionService::from_config_and_registry(
+                &registry.subscriptions_config,
+                registry,
+            ),
+            #[cfg(feature = "async-mutations")]
+            async_mutation_queue: registry.async_mutation_queue.clone(),
             #[cfg(feature = "database")]
             models: ModelRegistry::from_lighthouse_registry(registry),
         }
@@ -390,6 +405,13 @@ impl ExecutableSchema {
             query_cache: QueryCache::default(),
             cache_key_generator: Arc::new(CacheKeyAndTagsGenerator::new()),
             schema_fingerprint,
+            #[cfg(feature = "subscriptions")]
+            subscription_service: SubscriptionService::from_config_and_registry(
+                &crate::config::SubscriptionsConfig::default(),
+                &LighthouseRegistry::default(),
+            ),
+            #[cfg(feature = "async-mutations")]
+            async_mutation_queue: AsyncMutationQueue::new(),
             #[cfg(feature = "database")]
             models: ModelRegistry::from_inventory(),
         })
@@ -938,6 +960,32 @@ impl ExecutableSchema {
     #[must_use]
     pub fn schema_fingerprint(&self) -> &str {
         &self.schema_fingerprint
+    }
+
+    /// Returns the active [`SubscriptionService`].
+    #[cfg(feature = "subscriptions")]
+    #[must_use]
+    pub const fn subscription_service(&self) -> &SubscriptionService {
+        &self.subscription_service
+    }
+
+    /// Replaces the active [`SubscriptionService`] on this executable schema.
+    #[cfg(feature = "subscriptions")]
+    pub fn set_subscription_service(&mut self, service: SubscriptionService) {
+        self.subscription_service = service;
+    }
+
+    /// Returns the active [`AsyncMutationQueue`].
+    #[cfg(feature = "async-mutations")]
+    #[must_use]
+    pub const fn async_mutation_queue(&self) -> &AsyncMutationQueue {
+        &self.async_mutation_queue
+    }
+
+    /// Replaces the active [`AsyncMutationQueue`] on this executable schema.
+    #[cfg(feature = "async-mutations")]
+    pub fn set_async_mutation_queue(&mut self, queue: AsyncMutationQueue) {
+        self.async_mutation_queue = queue;
     }
 
     /// Returns the shared [`MockResolverService`].

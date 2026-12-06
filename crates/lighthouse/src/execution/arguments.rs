@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use apollo_compiler::ast::{Directive, InputValueDefinition, Type as AstType, Value as AstValue};
+use apollo_compiler::ast::{
+    Directive, FieldDefinition, InputValueDefinition, Type as AstType, Value as AstValue,
+};
 use apollo_compiler::executable::Field;
 use apollo_compiler::schema::ExtendedType;
 use apollo_compiler::{Node, Schema};
@@ -333,6 +335,45 @@ impl ArgumentSetFactory {
             set.insert(build_argument_from_def(schema, &field_def.node, value));
         }
 
+        set
+    }
+
+    /// Reconstructs an [`ArgumentSet`] for `field_def` from a JSON map of coerced arguments
+    /// (used when re-executing queued `@async` mutations).
+    #[must_use]
+    pub fn from_field_args_map(
+        schema: &Schema,
+        field_def: &FieldDefinition,
+        raw_args: &BTreeMap<String, JsonValue>,
+    ) -> ArgumentSet {
+        let mut set = ArgumentSet::new();
+        for arg_def in &field_def.arguments {
+            let sdl_name = arg_def.name.as_str();
+            let value = if let Some(v) = raw_args.get(sdl_name) {
+                v.clone()
+            } else if let Some(default_ast) = &arg_def.default_value {
+                let empty = JsonMap::new();
+                match ast_value_to_json(default_ast, &empty) {
+                    Some(v) => v,
+                    None => continue,
+                }
+            } else {
+                continue;
+            };
+            set.insert(build_argument_from_def(schema, arg_def, value));
+        }
+        for (k, v) in raw_args {
+            if !set.has(k) {
+                set.insert(Argument::simple(
+                    k.clone(),
+                    v.clone(),
+                    ArgumentType::Named(NamedType {
+                        name: "Mixed".to_owned(),
+                        non_null: false,
+                    }),
+                ));
+            }
+        }
         set
     }
 }

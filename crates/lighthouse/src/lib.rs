@@ -2,10 +2,14 @@
 //! `lighthouse` — SDL-first GraphQL server framework for Laravel Rust.
 
 pub mod ast;
+#[cfg(feature = "async-mutations")]
+pub mod async_mutations;
 pub mod auth;
 pub mod cache;
 pub mod cache_control;
 pub mod config;
+#[cfg(feature = "defer")]
+pub mod defer;
 pub mod directives;
 pub mod error;
 pub mod events;
@@ -18,6 +22,8 @@ pub mod pagination;
 pub mod provider;
 pub mod scalars;
 pub mod schema;
+#[cfg(feature = "subscriptions")]
+pub mod subscriptions;
 pub mod testing;
 pub mod validation;
 pub mod where_conditions;
@@ -32,6 +38,11 @@ pub use inventory as __inventory;
 pub const DEFAULT_SCHEMA: &str = include_str!("../resources/default-schema.graphql");
 
 pub use ast::{ASTBuilder, ASTCache, ASTHelper, CachedAST, DocumentAST};
+#[cfg(feature = "async-mutations")]
+pub use async_mutations::{
+    ASYNC_DIRECTIVE_SDL, AsyncDirective, AsyncDispatchMode, AsyncMutation, AsyncMutationExecutorFn,
+    AsyncMutationQueue, AsyncMutationRecord, AsyncRoot, BoxAsyncMutationFuture,
+};
 pub use auth::{
     AuthDirective, AuthGuard, AuthenticatedUser, AuthenticationErrorHandler,
     AuthorizationErrorHandler, CanDirective, CanFindDirective, CanModelDirective,
@@ -49,6 +60,12 @@ pub use cache_control::{
     CACHE_CONTROL_DIRECTIVE_SDL, CacheControl, CacheControlDirective, CacheControlScope,
 };
 pub use config::LighthouseConfig;
+#[cfg(feature = "defer")]
+pub use defer::{
+    BoxDeferredFuture, CanStreamResponse, DEFER_DIRECTIVE_SDL, Defer, DeferrableDirective,
+    DeferredResolution, DeferredTask, IncrementalChunk, IncrementalPayload, MULTIPART_BOUNDARY,
+    MULTIPART_CONTENT_TYPE, MemoryStream, ResponseStream, ResponseStreamReceiver,
+};
 pub use directives::{
     Directive, FieldMiddleware, FieldResolver, FieldValue, MockDirective, MockResolverService,
     NextField, SoftDeletesDirective, SoftDeletesManipulator, TrashedDirective, TrashedMode,
@@ -56,7 +73,8 @@ pub use directives::{
 pub use error::{ClientSafe, LighthouseError, Result};
 pub use events::{LifecycleEvent, LifecycleEventBus};
 pub use lighthouse_macros::{
-    directive, enum_type, include_schema, model, policy, resolver, scalar, scope, scopes, validator,
+    directive, enum_type, include_schema, model, policy, resolver, scalar, scope, scopes,
+    subscription, validator,
 };
 pub use order_by::{
     OrderByAggregate, OrderByClause, OrderByDirectiveConfig, OrderByHandler, OrderByManipulator,
@@ -89,6 +107,19 @@ pub use schema::{
     DirectiveLocator, RootType, SchemaBuilder, SchemaPrinter, SchemaSourceProvider,
     SchemaStitcher, SchemaValidator, TypeRegistry,
 };
+#[cfg(feature = "subscriptions")]
+pub use subscriptions::{
+    BROADCAST_DIRECTIVE_SDL, BroadcastDirective, BroadcastDriverManager, BroadcastExecutionFn,
+    BroadcastJobQueue, BroadcastRecord, BroadcastSubscriptionJob, CacheSubscriptionStorage,
+    ChannelAuthRequest, DefaultSubscriptionExceptionHandler, EchoBroadcaster, GraphQLSubscription,
+    LIGHTHOUSE_SUBSCRIPTION_EVENT, LogBroadcaster, NotFoundSubscription, PusherBroadcaster,
+    RedisSubscriptionStorage, RegisteredSubscription, ReverbBroadcaster, SseEvent, Subscriber,
+    SubscriberBatchIterator, SubscriptionAuthorizer, SubscriptionBroadcaster,
+    SubscriptionController, SubscriptionDirective, SubscriptionExceptionHandler, SubscriptionGuard,
+    SubscriptionRegistry, SubscriptionResolverProvider, SubscriptionRouter, SubscriptionService,
+    SubscriptionStorage, SUBSCRIPTION_DIRECTIVE_SDL, box_subscription,
+    build_subscription_extensions, unbox_subscription,
+};
 pub use validation::{
     ArgumentSetValidation, ArgumentValidation, AsyncValidationRule,
     CacheableValidationRulesProvider, ComplexityDirective, DisableIntrospectionRule,
@@ -114,6 +145,12 @@ pub mod prelude {
         InputFieldManipulator, ManipulatorSet, TypeExtensionManipulator, TypeManipulator,
         TypeNodeConverter,
     };
+    #[cfg(feature = "async-mutations")]
+    pub use crate::async_mutations::{
+        ASYNC_DIRECTIVE_SDL, AsyncDirective, AsyncDispatchMode, AsyncMutation,
+        AsyncMutationExecutorFn, AsyncMutationQueue, AsyncMutationRecord, AsyncRoot,
+        BoxAsyncMutationFuture,
+    };
     pub use crate::auth::{
         AuthDirective, AuthGuard, AuthenticatedUser, AuthenticationErrorHandler,
         AuthorizationErrorHandler, CanDirective, CanFindDirective, CanModelDirective,
@@ -131,6 +168,12 @@ pub mod prelude {
         CACHE_CONTROL_DIRECTIVE_SDL, CacheControl, CacheControlDirective, CacheControlScope,
     };
     pub use crate::config::LighthouseConfig;
+    #[cfg(feature = "defer")]
+    pub use crate::defer::{
+        BoxDeferredFuture, CanStreamResponse, DEFER_DIRECTIVE_SDL, Defer, DeferrableDirective,
+        DeferredResolution, DeferredTask, IncrementalChunk, IncrementalPayload, MULTIPART_BOUNDARY,
+        MULTIPART_CONTENT_TYPE, MemoryStream, ResponseStream, ResponseStreamReceiver,
+    };
     pub use crate::directives::{
         ArgBuilderDirective, ArgDirective, ArgDirectiveForArray, ArgResolver, ArgSanitizerDirective,
         ArgTransformerDirective, ArgTraversalDirective, ComplexityResolverDirective, Directive,
@@ -183,6 +226,20 @@ pub mod prelude {
         GraphQLTestResponseExt, MakesGraphQLRequests, MockableResolver, MocksResolvers,
         RefreshesSchemaCache, RethrowingErrorHandler, TestSchemaProvider, UsesTestSchema,
     };
+    #[cfg(feature = "subscriptions")]
+    pub use crate::subscriptions::{
+        BROADCAST_DIRECTIVE_SDL, BroadcastDirective, BroadcastDriverManager, BroadcastJobQueue,
+        BroadcastRecord, BroadcastSubscriptionJob, CacheSubscriptionStorage,
+        DefaultSubscriptionExceptionHandler, EchoBroadcaster, GraphQLSubscription, LogBroadcaster,
+        NotFoundSubscription, PusherBroadcaster, RedisSubscriptionStorage, RegisteredSubscription,
+        ReverbBroadcaster, SseEvent, Subscriber, SubscriberBatchIterator, SubscriptionAuthorizer,
+        SubscriptionBroadcaster, SubscriptionController, SubscriptionDirective,
+        SubscriptionExceptionHandler, SubscriptionGuard, SubscriptionRegistry,
+        SubscriptionResolverProvider, SubscriptionRouter, SubscriptionService, SubscriptionStorage,
+        SUBSCRIPTION_DIRECTIVE_SDL,
+    };
+    #[cfg(feature = "subscriptions")]
+    pub use crate::testing::{SubscriptionTestHelper, TestsSubscriptions};
     pub use crate::validation::{
         ArgumentSetValidation, ArgumentValidation, AsyncValidationRule,
         CacheableValidationRulesProvider, ComplexityDirective, DisableIntrospectionRule,
@@ -201,6 +258,6 @@ pub mod prelude {
     };
     pub use lighthouse_macros::{
         directive, enum_type, include_schema, model, policy, resolver, scalar, scope, scopes,
-        validator,
+        subscription, validator,
     };
 }

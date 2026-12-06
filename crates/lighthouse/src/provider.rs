@@ -13,13 +13,20 @@ use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 use serde_json::Value;
 
+#[cfg(feature = "async-mutations")]
+use crate::async_mutations::AsyncMutationQueue;
 use crate::auth::{
     AuthGuard, AuthenticatedUser, BoxAccessFuture, BoxGuardFuture, BoxQueryAuthFuture,
     FnAuthGuard, GateCallback, GraphQLPolicy, QueryPolicyCallback,
 };
 use crate::cache::{CacheKeyAndTags, CacheKeyAndTagsGenerator, QueryCache};
 use crate::config::{
-    LighthouseConfig, OrderByConfig, PaginationConfig, SecurityConfig, WhereConditionsConfig,
+    LighthouseConfig, OrderByConfig, PaginationConfig, SecurityConfig, SubscriptionsConfig,
+    WhereConditionsConfig,
+};
+#[cfg(feature = "subscriptions")]
+use crate::subscriptions::{
+    GraphQLSubscription, RegisteredSubscription, SubscriptionBroadcaster, SubscriptionStorage,
 };
 use crate::directives::{
     ComplexityResolverDirective, FieldMiddleware, MockResolverService, TypeResolver,
@@ -349,6 +356,20 @@ pub struct LighthouseRegistry {
     pub cache_key_generator: Arc<dyn CacheKeyAndTags>,
     /// Registered subscriptions keyed by exact name.
     pub subscriptions: BTreeMap<String, ComponentEntry>,
+    /// Subscription runtime settings (`broadcaster`, `storage`, `version`, `queue_broadcasts`, etc.).
+    pub subscriptions_config: SubscriptionsConfig,
+    /// Explicitly registered [`GraphQLSubscription`] instances keyed by exact name.
+    #[cfg(feature = "subscriptions")]
+    pub subscription_instances: BTreeMap<String, Arc<dyn GraphQLSubscription>>,
+    /// Optional custom [`SubscriptionBroadcaster`] overriding the default driver.
+    #[cfg(feature = "subscriptions")]
+    pub subscription_broadcaster: Option<Arc<dyn SubscriptionBroadcaster>>,
+    /// Optional custom [`SubscriptionStorage`] overriding cache/redis storage.
+    #[cfg(feature = "subscriptions")]
+    pub subscription_storage: Option<Arc<dyn SubscriptionStorage>>,
+    /// Shared [`AsyncMutationQueue`] backing `@async` mutations.
+    #[cfg(feature = "async-mutations")]
+    pub async_mutation_queue: AsyncMutationQueue,
     /// Shared `@mock` resolver service.
     pub mocks: MockResolverService,
     /// Shared lifecycle event bus/recorder.
@@ -408,6 +429,15 @@ impl Default for LighthouseRegistry {
             query_cache: QueryCache::default(),
             cache_key_generator: Arc::new(CacheKeyAndTagsGenerator::new()),
             subscriptions: BTreeMap::new(),
+            subscriptions_config: SubscriptionsConfig::default(),
+            #[cfg(feature = "subscriptions")]
+            subscription_instances: BTreeMap::new(),
+            #[cfg(feature = "subscriptions")]
+            subscription_broadcaster: None,
+            #[cfg(feature = "subscriptions")]
+            subscription_storage: None,
+            #[cfg(feature = "async-mutations")]
+            async_mutation_queue: AsyncMutationQueue::new(),
             mocks: MockResolverService::new(),
             events: LifecycleEventBus::new(),
             field_middlewares: Vec::new(),
@@ -476,6 +506,7 @@ impl fmt::Debug for LighthouseRegistry {
             )
             .field("query_cache", &self.query_cache)
             .field("subscriptions", &self.subscriptions.keys().collect::<Vec<_>>())
+            .field("subscriptions_config", &self.subscriptions_config)
             .field("mocks", &self.mocks)
             .field("events", &self.events)
             .field("field_middlewares_count", &self.field_middlewares.len())
@@ -508,6 +539,16 @@ pub struct LighthouseServiceProvider {
     query_policies: BTreeMap<(String, String), QueryPolicyCallback>,
     query_cache_override: Option<QueryCache>,
     cache_key_generator: Option<Arc<dyn CacheKeyAndTags>>,
+    subscriptions_override: Option<SubscriptionsConfig>,
+    subscriptions: Vec<ComponentEntry>,
+    #[cfg(feature = "subscriptions")]
+    subscription_instances: BTreeMap<String, Arc<dyn GraphQLSubscription>>,
+    #[cfg(feature = "subscriptions")]
+    subscription_broadcaster: Option<Arc<dyn SubscriptionBroadcaster>>,
+    #[cfg(feature = "subscriptions")]
+    subscription_storage: Option<Arc<dyn SubscriptionStorage>>,
+    #[cfg(feature = "async-mutations")]
+    async_mutation_queue: Option<AsyncMutationQueue>,
     app_env_override: Option<String>,
     upload_local_root: Option<PathBuf>,
     auto_discovery: bool,
@@ -589,6 +630,16 @@ impl LighthouseServiceProvider {
             query_policies: BTreeMap::new(),
             query_cache_override: None,
             cache_key_generator: None,
+            subscriptions_override: None,
+            subscriptions: Vec::new(),
+            #[cfg(feature = "subscriptions")]
+            subscription_instances: BTreeMap::new(),
+            #[cfg(feature = "subscriptions")]
+            subscription_broadcaster: None,
+            #[cfg(feature = "subscriptions")]
+            subscription_storage: None,
+            #[cfg(feature = "async-mutations")]
+            async_mutation_queue: None,
             app_env_override: None,
             upload_local_root: None,
             auto_discovery: true,
@@ -1172,6 +1223,65 @@ impl LighthouseServiceProvider {
         self
     }
 
+    /// Overrides subscription settings (`broadcaster`, `storage`, `version`, `queue_broadcasts`, etc.).
+    #[must_use]
+    pub fn subscriptions(mut self, config: SubscriptionsConfig) -> Self {
+        self.subscriptions_override = Some(config);
+        self
+    }
+
+    /// Explicitly registers a [`RegisteredSubscription`] type `S` (usually annotated with `#[lighthouse::subscription]`).
+    #[cfg(feature = "subscriptions")]
+    #[must_use]
+    pub fn register_subscription<S: RegisteredSubscription>(mut self) -> Self {
+        self.subscriptions.push(ComponentEntry {
+            name: S::subscription_name().to_owned(),
+            type_id: Some(TypeId::of::<S>()),
+            metadata: S::subscription_metadata(),
+        });
+        self
+    }
+
+    /// Explicitly registers a [`GraphQLSubscription`] instance under `name`.
+    #[cfg(feature = "subscriptions")]
+    #[must_use]
+    pub fn register_subscription_instance(
+        mut self,
+        name: impl Into<String>,
+        subscription: Arc<dyn GraphQLSubscription>,
+    ) -> Self {
+        self.subscription_instances
+            .insert(name.into(), subscription);
+        self
+    }
+
+    /// Overrides the active [`SubscriptionBroadcaster`] driver instance.
+    #[cfg(feature = "subscriptions")]
+    #[must_use]
+    pub fn with_subscription_broadcaster(
+        mut self,
+        broadcaster: Arc<dyn SubscriptionBroadcaster>,
+    ) -> Self {
+        self.subscription_broadcaster = Some(broadcaster);
+        self
+    }
+
+    /// Overrides the active [`SubscriptionStorage`] backend instance.
+    #[cfg(feature = "subscriptions")]
+    #[must_use]
+    pub fn with_subscription_storage(mut self, storage: Arc<dyn SubscriptionStorage>) -> Self {
+        self.subscription_storage = Some(storage);
+        self
+    }
+
+    /// Overrides the shared [`AsyncMutationQueue`] used by `@async` mutations.
+    #[cfg(feature = "async-mutations")]
+    #[must_use]
+    pub fn with_async_mutation_queue(mut self, queue: AsyncMutationQueue) -> Self {
+        self.async_mutation_queue = Some(queue);
+        self
+    }
+
     /// Explicitly registers (or overrides) a named async field resolver.
     #[must_use]
     pub fn register_resolver<F, Fut>(mut self, name: impl Into<String>, resolver: F) -> Self
@@ -1418,6 +1528,30 @@ impl LighthouseServiceProvider {
         if let Some(generator) = &self.cache_key_generator {
             registry.cache_key_generator = Arc::clone(generator);
         }
+        if let Some(sub_cfg) = &self.subscriptions_override {
+            registry.subscriptions_config = sub_cfg.clone();
+        } else if let Some(cfg) = &self.config_override {
+            registry.subscriptions_config = cfg.subscriptions.clone();
+        }
+        for entry in &self.subscriptions {
+            registry
+                .subscriptions
+                .insert(entry.name.clone(), entry.clone());
+        }
+        #[cfg(feature = "subscriptions")]
+        {
+            for (name, sub) in &self.subscription_instances {
+                registry
+                    .subscription_instances
+                    .insert(name.clone(), Arc::clone(sub));
+            }
+            registry.subscription_broadcaster = self.subscription_broadcaster.clone();
+            registry.subscription_storage = self.subscription_storage.clone();
+        }
+        #[cfg(feature = "async-mutations")]
+        if let Some(queue) = &self.async_mutation_queue {
+            registry.async_mutation_queue = queue.clone();
+        }
         for (name, scalar) in &self.scalar_instances {
             registry
                 .scalar_instances
@@ -1483,6 +1617,10 @@ impl ServiceProvider for LighthouseServiceProvider {
         if let Some(guards) = &self.guards_override {
             config.section_mut::<LighthouseConfig>().guards = guards.clone();
         }
+
+        if let Some(sub_cfg) = &self.subscriptions_override {
+            config.section_mut::<LighthouseConfig>().subscriptions = sub_cfg.clone();
+        }
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -1515,10 +1653,15 @@ impl ServiceProvider for LighthouseServiceProvider {
         if self.query_cache_override.is_none() {
             registry.query_cache = QueryCache::new(cfg.query_cache.clone());
         }
+        if self.subscriptions_override.is_none() {
+            registry.subscriptions_config = cfg.subscriptions.clone();
+        }
         app.instance(registry.mocks.clone());
         app.instance(registry.events.clone());
         app.instance(registry.rate_limiters.clone());
         app.instance(registry.query_cache.clone());
+        #[cfg(feature = "async-mutations")]
+        app.instance(registry.async_mutation_queue.clone());
         crate::http::register_graphql_endpoint(app, &registry);
         app.instance(registry);
     }

@@ -6,13 +6,13 @@
 
 | Area | Totale in `nuwave/lighthouse` | Stato |
 | :--- | :--- | :--- |
-| Fasi di sviluppo | 13 fasi (Fase 0 → Fase 12) + Milestone 0.5 (Vertical Slice ORM) | 11 / 14 |
-| Direttive SDL built-in | **119 direttive** | 97 / 119 |
+| Fasi di sviluppo | 13 fasi (Fase 0 → Fase 12) + Milestone 0.5 (Vertical Slice ORM) | 12 / 14 |
+| Direttive SDL built-in | **119 direttive** | 101 / 119 |
 | Eventi lifecycle | 12 eventi (`StartRequest` → `EndRequest`) | 12 / 12 |
 | Scalari built-in | 6 scalari (`Date`, `DateTime`, `DateTimeTz`, `DateTimeUtc`, `Upload`, `DateScalar` base) | 6 / 6 |
 | Comandi CLI (`lighthouse:*`) | 16 comandi eseguibili + generatori base & stubs | 0 / 16 |
-| Broadcaster Subscriptions | 4 driver (`reverb`, `pusher`, `echo`, `log`) | 0 / 4 |
-| Moduli di Testing | 7 componenti principali | 6 / 7 |
+| Broadcaster Subscriptions | 4 driver (`reverb`, `pusher`, `echo`, `log`) | 4 / 4 |
+| Moduli di Testing | 7 componenti principali | 7 / 7 |
 
 **Legenda:** `[ ]` Da fare · `[x]` Completato e verificato con test
 
@@ -352,30 +352,30 @@
 
 ## Fase 10 — Subscriptions Real-Time, Async Mutations & `@defer`
 
-- [ ] **GraphQL Subscriptions (`subscriptions` feature)**
-  - [ ] Trait `GraphQLSubscription` (`authorize`, `filter`, `resolve`, `encode_topic`, `decode_topic`) + `#[lighthouse::subscription]`
-  - [ ] `NotFoundSubscription`
-  - [ ] Direttiva `@subscription` (collegamento campo `Subscription` a `GraphQLSubscription`)
-  - [ ] Direttiva `@broadcast` (trigger broadcast automatico dopo una mutation)
-  - [ ] `SubscriptionRegistry`, `SubscriptionResolverProvider`, `SubscriptionBroadcaster`
-  - [ ] `SubscriptionAuthorizer`, `SubscriptionGuard`, `SubscriptionController`, `SubscriptionRouter`
-  - [ ] `SubscriptionStorage` (Cache / Redis)
-  - [ ] `BroadcastDriverManager` & `BroadcastSubscriptionJob` (esecuzione su `laravel::queue`)
-  - [ ] `SubscriptionExceptionHandler` & iteratori batching
-  - [ ] Driver Broadcasters:
-    - [ ] **Laravel Reverb** (integrazione nativa `laravel::reverb` / WebSocket)
-    - [ ] **Pusher** (HTTP API compatibile)
-    - [ ] **Echo / SSE** (Server-Sent Events)
-    - [ ] **Log** (sviluppo locale)
-  - [ ] Testing helper `TestsSubscriptions`
-- [ ] **Async Mutations (`async-mutations` feature)**
-  - [ ] Direttiva `@async`
-  - [ ] `AsyncMutation` job su `laravel::queue` & `AsyncRoot`
-- [ ] **Incremental Delivery (`defer` feature)**
-  - [ ] Direttiva `@defer` (`DeferrableDirective`) & motore `Defer`
-  - [ ] `CanStreamResponse`, `ResponseStream`, `MemoryStream`
-  - [ ] Risposta HTTP streaming `multipart/mixed` secondo la spec GraphQL Incremental Delivery
-- [ ] **Criterio di completamento Fase 10**: Test end-to-end subscription con `TestsSubscriptions` e `laravel::reverb`, test `@async` con coda in-memory e test HTTP streaming `multipart/mixed` per `@defer`.
+- [x] **GraphQL Subscriptions (`subscriptions` feature)**
+  - [x] Trait `GraphQLSubscription` (`authorize`, `filter`, `resolve`, `encode_topic`, `decode_topic`) + `#[lighthouse::subscription]`
+  - [x] `NotFoundSubscription`
+  - [x] Direttiva `@subscription` (collegamento campo `Subscription` a `GraphQLSubscription`)
+  - [x] Direttiva `@broadcast` (trigger broadcast automatico dopo una mutation)
+  - [x] `SubscriptionRegistry`, `SubscriptionResolverProvider`, `SubscriptionBroadcaster`
+  - [x] `SubscriptionAuthorizer`, `SubscriptionGuard`, `SubscriptionController`, `SubscriptionRouter`
+  - [x] `SubscriptionStorage` (Cache / Redis)
+  - [x] `BroadcastDriverManager` & `BroadcastSubscriptionJob` (esecuzione su `laravel::queue`)
+  - [x] `SubscriptionExceptionHandler` & iteratori batching
+  - [x] Driver Broadcasters:
+    - [x] **Laravel Reverb** (integrazione nativa `laravel::reverb` / WebSocket)
+    - [x] **Pusher** (HTTP API compatibile)
+    - [x] **Echo / SSE** (Server-Sent Events)
+    - [x] **Log** (sviluppo locale)
+  - [x] Testing helper `TestsSubscriptions`
+- [x] **Async Mutations (`async-mutations` feature)**
+  - [x] Direttiva `@async`
+  - [x] `AsyncMutation` job su `laravel::queue` & `AsyncRoot`
+- [x] **Incremental Delivery (`defer` feature)**
+  - [x] Direttiva `@defer` (`DeferrableDirective`) & motore `Defer`
+  - [x] `CanStreamResponse`, `ResponseStream`, `MemoryStream`
+  - [x] Risposta HTTP streaming `multipart/mixed` secondo la spec GraphQL Incremental Delivery
+- [x] **Criterio di completamento Fase 10**: Test end-to-end subscription con `TestsSubscriptions` e `laravel::reverb`, test `@async` con coda in-memory e test HTTP streaming `multipart/mixed` per `@defer`.
 
 ---
 
@@ -569,10 +569,10 @@
 - [x] `@cacheKey` (Fase 9)
 - [x] `@clearCache` (Fase 9)
 - [x] `@cacheControl` (Fase 9)
-- [ ] `@subscription` (Fase 10)
-- [ ] `@broadcast` (Fase 10)
-- [ ] `@async` (Fase 10)
-- [ ] `@defer` (Fase 10)
+- [x] `@subscription` (Fase 10)
+- [x] `@broadcast` (Fase 10)
+- [x] `@async` (Fase 10)
+- [x] `@defer` (Fase 10)
 
 ### 11. GlobalId, Federation, Search, Feature Flags, Tracing & Testing (19)
 - [ ] `@globalId` (Fase 11)

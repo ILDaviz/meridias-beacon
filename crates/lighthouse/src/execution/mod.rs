@@ -8,6 +8,7 @@ pub mod context;
 pub mod error_handler;
 pub mod executor;
 pub mod introspection;
+mod phase10;
 pub mod response;
 pub mod schema;
 pub mod value;
@@ -25,11 +26,18 @@ pub use error_handler::{
     AlwaysReportingErrorHandler, ErrorHandler, ErrorPool, ErrorReporterFn, GraphQLErrorItem,
     GraphQLLocation, ReportingErrorHandler, format_lighthouse_error,
 };
-pub use executor::{ExecutionRequest, execute_batch, execute_query, execute_query_with_context};
+pub use executor::{
+    ExecutionRequest, execute_batch, execute_query, execute_query_stream_with_context,
+    execute_query_with_context,
+};
+#[cfg(feature = "async-mutations")]
+pub use phase10::execute_queued_async_mutation;
+#[cfg(feature = "subscriptions")]
+pub use phase10::execute_subscription_broadcast;
 pub use introspection::{IntrospectionFilter, IntrospectionPartialResult, execute_introspection};
 pub use response::{
     BatchResponse, CreatesResponse, DefaultResponseCreator, ExtensionsResponse,
-    GraphQLBatchResponse, GraphQLResponse, SingleResponse,
+    GraphQLBatchResponse, GraphQLExecutionResult, GraphQLResponse, SingleResponse,
 };
 pub use schema::{
     ArgumentMap, BoxFieldFuture, ExecutableSchema, FieldResolverFn, ResolveInfo,

@@ -23,8 +23,9 @@ use crate::events::{
 use crate::execution::{
     AlwaysReportingErrorHandler, BatchResponse, ContextFactory, ContextRequest, CreatesContext,
     CreatesResponse, DefaultResponseCreator, ErrorHandler, ExecutableSchema, ExecutionRequest,
-    GraphQLContext, GraphQLErrorItem, GraphQLResponse, ReportingErrorHandler, SingleResponse,
-    UploadedPart, execute_batch, execute_query_with_context,
+    GraphQLContext, GraphQLErrorItem, GraphQLExecutionResult, GraphQLResponse,
+    ReportingErrorHandler, SingleResponse, UploadedPart, execute_batch,
+    execute_query_stream_with_context, execute_query_with_context,
 };
 use crate::provider::LighthouseRegistry;
 use crate::schema::{
@@ -103,6 +104,8 @@ pub struct GraphQLService {
     events: LifecycleEventBus,
     context_factory: Arc<dyn CreatesContext>,
     response_creator: Arc<dyn CreatesResponse>,
+    #[cfg(feature = "subscriptions")]
+    subscription_service: crate::subscriptions::SubscriptionService,
 }
 
 impl std::fmt::Debug for GraphQLService {
@@ -179,12 +182,35 @@ impl GraphQLService {
                         if !configured_handlers.is_empty() {
                             compiled.set_error_handlers(configured_handlers);
                         }
-                        Arc::new(compiled)
+                        #[cfg(feature = "subscriptions")]
+                        if config.subscriptions != crate::config::SubscriptionsConfig::default()
+                            && registry.subscriptions_config
+                                == crate::config::SubscriptionsConfig::default()
+                        {
+                            compiled.set_subscription_service(
+                                crate::subscriptions::SubscriptionService::from_config_and_registry(
+                                    &config.subscriptions,
+                                    registry,
+                                ),
+                            );
+                        }
+                        let compiled = Arc::new(compiled);
+                        wire_phase10_executors(&compiled);
+                        compiled
                     })
                     .map(Some)
                     .map_err(|err| err.to_string())
             }
             None => Ok(None),
+        };
+
+        #[cfg(feature = "subscriptions")]
+        let subscription_service = match &schema {
+            Ok(Some(compiled)) => compiled.subscription_service().clone(),
+            _ => crate::subscriptions::SubscriptionService::from_config_and_registry(
+                &config.subscriptions,
+                registry,
+            ),
         };
 
         Self {
@@ -193,6 +219,8 @@ impl GraphQLService {
             events: registry.events.clone(),
             context_factory: Arc::new(ContextFactory),
             response_creator: Arc::new(DefaultResponseCreator),
+            #[cfg(feature = "subscriptions")]
+            subscription_service,
         }
     }
 
@@ -200,12 +228,18 @@ impl GraphQLService {
     #[must_use]
     pub fn with_schema(schema: ExecutableSchema, debug: bool) -> Self {
         let events = schema.events().clone();
+        #[cfg(feature = "subscriptions")]
+        let subscription_service = schema.subscription_service().clone();
+        let compiled = Arc::new(schema);
+        wire_phase10_executors(&compiled);
         Self {
-            schema: Ok(Some(Arc::new(schema))),
+            schema: Ok(Some(compiled)),
             debug,
             events,
             context_factory: Arc::new(ContextFactory),
             response_creator: Arc::new(DefaultResponseCreator),
+            #[cfg(feature = "subscriptions")]
+            subscription_service,
         }
     }
 
@@ -255,6 +289,13 @@ impl GraphQLService {
         self.debug
     }
 
+    /// Returns the shared [`crate::subscriptions::SubscriptionService`].
+    #[cfg(feature = "subscriptions")]
+    #[must_use]
+    pub const fn subscription_service(&self) -> &crate::subscriptions::SubscriptionService {
+        &self.subscription_service
+    }
+
     /// Builds a [`GraphQLContext`] for an incoming [`ContextRequest`].
     pub async fn build_context(
         &self,
@@ -284,6 +325,23 @@ impl GraphQLService {
             }
             Ok(None) => self.missing_schema_response(),
             Err(msg) => self.schema_error_response(msg),
+        }
+    }
+
+    /// Executes an incoming [`GraphQLRequest`] with an explicit [`GraphQLContext`], preserving
+    /// Incremental Delivery (`@defer`) streams when active.
+    pub async fn execute_stream_with_context(
+        &self,
+        request: GraphQLRequest,
+        context: Arc<dyn GraphQLContext>,
+    ) -> GraphQLExecutionResult {
+        match &self.schema {
+            Ok(Some(schema)) => {
+                let exec_req = ExecutionRequest::from(request);
+                execute_query_stream_with_context(schema, &exec_req, context, self.debug).await
+            }
+            Ok(None) => GraphQLExecutionResult::Single(self.missing_schema_response()),
+            Err(msg) => GraphQLExecutionResult::Single(self.schema_error_response(msg)),
         }
     }
 
@@ -399,11 +457,11 @@ fn resolve_configured_error_handlers(
 pub struct GraphQLController;
 
 impl GraphQLController {
-    /// Handles `POST` GraphQL requests (single JSON, batched JSON, and multipart uploads).
+    /// Handles `POST` GraphQL requests (single JSON, batched JSON, multipart uploads, and `@defer` streams).
     pub async fn post(
         service: Inject<GraphQLService>,
         request: AxumRequest,
-    ) -> (StatusCode, HeaderMap, laravel::http::Json<JsonValue>) {
+    ) -> axum::response::Response {
         let bus = service.events().clone();
         with_event_bus(bus, async move { Self::handle_post_inner(&service, request).await }).await
     }
@@ -415,7 +473,7 @@ impl GraphQLController {
     pub async fn get(
         service: Inject<GraphQLService>,
         request: AxumRequest,
-    ) -> (StatusCode, HeaderMap, laravel::http::Json<JsonValue>) {
+    ) -> axum::response::Response {
         let bus = service.events().clone();
         with_event_bus(bus, async move { Self::handle_get_inner(&service, request).await }).await
     }
@@ -423,7 +481,7 @@ impl GraphQLController {
     async fn handle_post_inner(
         service: &GraphQLService,
         request: AxumRequest,
-    ) -> (StatusCode, HeaderMap, laravel::http::Json<JsonValue>) {
+    ) -> axum::response::Response {
         let (parts, body) = request.into_parts();
         let method = parts.method.to_string();
         let uri = parts
@@ -447,7 +505,7 @@ impl GraphQLController {
         };
 
         let _ = dispatch(EndRequest {
-            status_code: result.0.as_u16(),
+            status_code: result.status().as_u16(),
         })
         .await;
 
@@ -458,7 +516,7 @@ impl GraphQLController {
         service: &GraphQLService,
         body: Body,
         ctx_req: ContextRequest,
-    ) -> (StatusCode, HeaderMap, laravel::http::Json<JsonValue>) {
+    ) -> axum::response::Response {
         let bytes = match axum::body::to_bytes(body, MAX_JSON_BODY_BYTES).await {
             Ok(b) => b,
             Err(err) => {
@@ -480,7 +538,7 @@ impl GraphQLController {
         service: &GraphQLService,
         request: AxumRequest,
         ctx_req: &mut ContextRequest,
-    ) -> (StatusCode, HeaderMap, laravel::http::Json<JsonValue>) {
+    ) -> axum::response::Response {
         let mut multipart = match Multipart::from_request(request, &()).await {
             Ok(mp) => mp,
             Err(err) => {
@@ -626,7 +684,7 @@ impl GraphQLController {
     async fn handle_get_inner(
         service: &GraphQLService,
         request: AxumRequest,
-    ) -> (StatusCode, HeaderMap, laravel::http::Json<JsonValue>) {
+    ) -> axum::response::Response {
         let (parts, _body) = request.into_parts();
         let method = parts.method.to_string();
         let uri = parts
@@ -643,7 +701,7 @@ impl GraphQLController {
         let result = Self::execute_get(service, &parts, method, uri).await;
 
         let _ = dispatch(EndRequest {
-            status_code: result.0.as_u16(),
+            status_code: result.status().as_u16(),
         })
         .await;
 
@@ -655,7 +713,7 @@ impl GraphQLController {
         parts: &http::request::Parts,
         method: String,
         uri: String,
-    ) -> (StatusCode, HeaderMap, laravel::http::Json<JsonValue>) {
+    ) -> axum::response::Response {
         let query_params: GraphQLGetQuery =
             match axum::extract::Query::<GraphQLGetQuery>::try_from_uri(&parts.uri) {
                 Ok(axum::extract::Query(params)) => params,
@@ -693,12 +751,10 @@ impl GraphQLController {
 
         // Per GraphQL-over-HTTP spec, mutations cannot be executed over HTTP GET.
         if is_mutation_operation(service, &query, query_params.operation_name.as_deref()) {
-            return (
+            return json_axum_response(
                 StatusCode::METHOD_NOT_ALLOWED,
                 HeaderMap::new(),
-                laravel::http::Json(request_error_json(
-                    "GET requests cannot execute mutations.",
-                )),
+                &request_error_json("GET requests cannot execute mutations."),
             );
         }
 
@@ -717,7 +773,7 @@ impl GraphQLController {
 pub async fn graphql_handler(
     service: Inject<GraphQLService>,
     request: AxumRequest,
-) -> (StatusCode, HeaderMap, laravel::http::Json<JsonValue>) {
+) -> axum::response::Response {
     GraphQLController::post(service, request).await
 }
 
@@ -725,15 +781,15 @@ async fn execute_payload(
     service: &GraphQLService,
     payload: GraphQLRequestPayload,
     ctx_req: ContextRequest,
-) -> (StatusCode, HeaderMap, laravel::http::Json<JsonValue>) {
+) -> axum::response::Response {
     let context = match service.build_context(Some(&ctx_req)).await {
         Ok(ctx) => ctx,
         Err(err) => {
             let resp = service.error_response(&err);
-            return (
+            return json_axum_response(
                 StatusCode::OK,
                 HeaderMap::new(),
-                laravel::http::Json(service.create_response(resp)),
+                &service.create_response(resp),
             );
         }
     };
@@ -746,21 +802,54 @@ async fn execute_payload(
             })
             .await;
 
-            let response = service.execute_with_context(single, context).await;
-            let mut headers = HeaderMap::new();
-            if let Some(cc_header) = response.cache_control_header()
-                && let Ok(val) = header::HeaderValue::from_str(cc_header)
-            {
-                headers.insert(header::CACHE_CONTROL, val);
+            match service.execute_stream_with_context(single, context).await {
+                GraphQLExecutionResult::Single(response) => {
+                    let mut headers = HeaderMap::new();
+                    if let Some(cc_header) = response.cache_control_header()
+                        && let Ok(val) = header::HeaderValue::from_str(cc_header)
+                    {
+                        headers.insert(header::CACHE_CONTROL, val);
+                    }
+
+                    let _ = dispatch(EndOperationOrOperations { result_count: 1 }).await;
+
+                    json_axum_response(StatusCode::OK, headers, &service.create_response(response))
+                }
+                #[cfg(feature = "defer")]
+                GraphQLExecutionResult::Deferred { initial, defer } => {
+                    let stream_res = defer
+                        .execute_to_response_stream(
+                            initial.data,
+                            initial.errors,
+                            initial.extensions,
+                        )
+                        .await;
+
+                    let _ = dispatch(EndOperationOrOperations { result_count: 1 }).await;
+
+                    match stream_res {
+                        Ok(receiver) => {
+                            let bytes = receiver.collect_all().await;
+                            axum::response::Response::builder()
+                                .status(StatusCode::OK)
+                                .header(
+                                    header::CONTENT_TYPE,
+                                    crate::defer::MULTIPART_CONTENT_TYPE,
+                                )
+                                .body(Body::from(bytes))
+                                .expect("valid multipart/mixed response")
+                        }
+                        Err(err) => {
+                            let err_resp = service.error_response(&err);
+                            json_axum_response(
+                                StatusCode::OK,
+                                HeaderMap::new(),
+                                &service.create_response(err_resp),
+                            )
+                        }
+                    }
+                }
             }
-
-            let _ = dispatch(EndOperationOrOperations { result_count: 1 }).await;
-
-            (
-                StatusCode::OK,
-                headers,
-                laravel::http::Json(service.create_response(response)),
-            )
         }
         GraphQLRequestPayload::Batch(batch_reqs) => {
             let count = batch_reqs.len();
@@ -778,13 +867,45 @@ async fn execute_payload(
 
             let _ = dispatch(EndOperationOrOperations { result_count }).await;
 
-            (
+            json_axum_response(
                 StatusCode::OK,
                 headers,
-                laravel::http::Json(service.create_batch_response(batch_res)),
+                &service.create_batch_response(batch_res),
             )
         }
     }
+}
+
+fn wire_phase10_executors(compiled: &Arc<ExecutableSchema>) {
+    #[cfg(not(any(feature = "subscriptions", feature = "async-mutations")))]
+    let _ = compiled;
+
+    #[cfg(feature = "subscriptions")]
+    compiled.subscription_service().set_executor({
+        let schema_for_sub = Arc::clone(compiled);
+        Arc::new(move |subscriber, root_json| {
+            let schema_owned = Arc::clone(&schema_for_sub);
+            Box::pin(async move {
+                crate::execution::execute_subscription_broadcast(
+                    &schema_owned,
+                    subscriber,
+                    root_json,
+                )
+                .await
+            })
+        })
+    });
+
+    #[cfg(feature = "async-mutations")]
+    compiled.async_mutation_queue().set_executor({
+        let schema_for_async = Arc::clone(compiled);
+        move |job, root, ctx| {
+            let schema_owned = Arc::clone(&schema_for_async);
+            async move {
+                crate::execution::execute_queued_async_mutation(&schema_owned, job, root, ctx).await
+            }
+        }
+    });
 }
 
 fn batch_cache_control_headers(batch: &BatchResponse) -> HeaderMap {
@@ -958,14 +1079,28 @@ fn set_json_path(root: &mut JsonValue, segments: &[&str], value: JsonValue) -> b
     }
 }
 
-fn bad_request_json(
-    message: impl Into<String>,
-) -> (StatusCode, HeaderMap, laravel::http::Json<JsonValue>) {
-    (
+fn bad_request_json(message: impl Into<String>) -> axum::response::Response {
+    json_axum_response(
         StatusCode::BAD_REQUEST,
         HeaderMap::new(),
-        laravel::http::Json(request_error_json(message)),
+        &request_error_json(message),
     )
+}
+
+fn json_axum_response(
+    status: StatusCode,
+    mut headers: HeaderMap,
+    value: &JsonValue,
+) -> axum::response::Response {
+    let body_bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    let mut response = axum::response::Response::new(Body::from(body_bytes));
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    response
 }
 
 fn request_error_json(message: impl Into<String>) -> JsonValue {
