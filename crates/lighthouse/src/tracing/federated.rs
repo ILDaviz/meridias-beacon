@@ -1,8 +1,11 @@
-//! Apollo Federated Tracing v1 (`extensions.ftv1`) driver with pure safe Rust protobuf wire encoding.
+//! Apollo Federated Tracing v1 (`extensions.ftv1`) driver with `prost` protobuf encoding.
 
 use std::collections::BTreeMap;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use http::HeaderMap;
+use prost::Message as _;
 use serde_json::Value as JsonValue;
 
 use crate::error::{LighthouseError, Result};
@@ -52,24 +55,24 @@ impl FederatedTracing {
     /// Encodes `trace` directly into raw `apollo.reporting.Trace` protobuf wire bytes.
     #[must_use]
     pub fn encode_protobuf(trace: &TraceSnapshot) -> Vec<u8> {
-        let mut out = Vec::new();
         let (end_secs, end_nanos) = TracingUtilities::system_time_to_unix_parts(trace.end_time);
         let (start_secs, start_nanos) =
             TracingUtilities::system_time_to_unix_parts(trace.start_time);
 
-        // Field 3: end_time (google.protobuf.Timestamp)
-        write_len_delimited(&mut out, 3, &encode_timestamp(end_secs, end_nanos));
-        // Field 4: start_time (google.protobuf.Timestamp)
-        write_len_delimited(&mut out, 4, &encode_timestamp(start_secs, start_nanos));
-        // Field 11: duration_ns (uint64)
-        write_varint_field(&mut out, 11, trace.duration_ns);
+        let proto = ProtoTrace {
+            end_time: Some(ProtoTimestamp {
+                seconds: end_secs,
+                nanos: end_nanos,
+            }),
+            start_time: Some(ProtoTimestamp {
+                seconds: start_secs,
+                nanos: start_nanos,
+            }),
+            duration_ns: trace.duration_ns,
+            root: Some(build_node_tree(&trace.resolvers)),
+        };
 
-        // Field 14: root (Trace.Node)
-        let root = build_node_tree(&trace.resolvers);
-        let root_bytes = encode_node(&root);
-        write_len_delimited(&mut out, 14, &root_bytes);
-
-        out
+        proto.encode_to_vec()
     }
 }
 
@@ -94,21 +97,62 @@ impl TracingDriver for FederatedTracing {
 
     fn format_extension(&self, trace: &TraceSnapshot) -> Result<JsonValue> {
         let proto = Self::encode_protobuf(trace);
-        Ok(JsonValue::String(base64_encode(&proto)))
+        Ok(JsonValue::String(STANDARD.encode(&proto)))
     }
 }
 
-#[derive(Debug, Default)]
-struct ProtoNode {
-    response_name: Option<String>,
-    index: Option<u32>,
-    original_field_name: Option<String>,
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+struct ProtoTimestamp {
+    #[prost(int64, tag = "1")]
+    seconds: i64,
+    #[prost(int32, tag = "2")]
+    nanos: i32,
+}
+
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+struct ProtoTraceError {
+    #[prost(string, tag = "1")]
+    message: String,
+}
+
+#[derive(Clone, PartialEq, Eq, ::prost::Oneof)]
+enum ProtoNodeId {
+    #[prost(string, tag = "1")]
+    ResponseName(String),
+    #[prost(uint32, tag = "2")]
+    Index(u32),
+}
+
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+struct ProtoTraceNode {
+    #[prost(oneof = "ProtoNodeId", tags = "1, 2")]
+    id: Option<ProtoNodeId>,
+    #[prost(string, optional, tag = "3")]
     field_type: Option<String>,
-    parent_type: Option<String>,
+    #[prost(uint64, tag = "8")]
     start_time: u64,
+    #[prost(uint64, tag = "9")]
     end_time: u64,
-    errors: Vec<String>,
-    children: Vec<ProtoNode>,
+    #[prost(message, repeated, tag = "11")]
+    error: Vec<ProtoTraceError>,
+    #[prost(message, repeated, tag = "12")]
+    child: Vec<ProtoTraceNode>,
+    #[prost(string, optional, tag = "13")]
+    parent_type: Option<String>,
+    #[prost(string, optional, tag = "14")]
+    original_field_name: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+struct ProtoTrace {
+    #[prost(message, optional, tag = "3")]
+    end_time: Option<ProtoTimestamp>,
+    #[prost(message, optional, tag = "4")]
+    start_time: Option<ProtoTimestamp>,
+    #[prost(uint64, tag = "11")]
+    duration_ns: u64,
+    #[prost(message, optional, tag = "14")]
+    root: Option<ProtoTraceNode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -117,15 +161,15 @@ enum PathSegment {
     Index(u32),
 }
 
-fn build_node_tree(resolvers: &[ResolverSpanRecord]) -> ProtoNode {
-    let mut root = ProtoNode::default();
+fn build_node_tree(resolvers: &[ResolverSpanRecord]) -> ProtoTraceNode {
+    let mut root = ProtoTraceNode::default();
     for resolver in resolvers {
         insert_resolver(&mut root, resolver);
     }
     root
 }
 
-fn insert_resolver(root: &mut ProtoNode, resolver: &ResolverSpanRecord) {
+fn insert_resolver(root: &mut ProtoTraceNode, resolver: &ResolverSpanRecord) {
     let segments: Vec<PathSegment> = resolver
         .path
         .iter()
@@ -142,30 +186,30 @@ fn insert_resolver(root: &mut ProtoNode, resolver: &ResolverSpanRecord) {
     let mut current = root;
     for (idx, segment) in segments.iter().enumerate() {
         let is_leaf = idx + 1 == segments.len();
-        let child_pos = current.children.iter().position(|child| match segment {
-            PathSegment::Field(name) => child.response_name.as_deref() == Some(name.as_str()),
-            PathSegment::Index(i) => child.index == Some(*i),
+        let child_pos = current.child.iter().position(|child| match (&child.id, segment) {
+            (Some(ProtoNodeId::ResponseName(existing)), PathSegment::Field(name)) => {
+                existing == name
+            }
+            (Some(ProtoNodeId::Index(existing)), PathSegment::Index(i)) => existing == i,
+            _ => false,
         });
 
         let pos = match child_pos {
             Some(existing) => existing,
             None => {
-                let node = match segment {
-                    PathSegment::Field(name) => ProtoNode {
-                        response_name: Some(name.clone()),
-                        ..ProtoNode::default()
-                    },
-                    PathSegment::Index(i) => ProtoNode {
-                        index: Some(*i),
-                        ..ProtoNode::default()
-                    },
+                let id = match segment {
+                    PathSegment::Field(name) => Some(ProtoNodeId::ResponseName(name.clone())),
+                    PathSegment::Index(i) => Some(ProtoNodeId::Index(*i)),
                 };
-                current.children.push(node);
-                current.children.len() - 1
+                current.child.push(ProtoTraceNode {
+                    id,
+                    ..ProtoTraceNode::default()
+                });
+                current.child.len() - 1
             }
         };
 
-        current = &mut current.children[pos];
+        current = &mut current.child[pos];
         if is_leaf {
             if let PathSegment::Field(resp_name) = segment
                 && resp_name != &resolver.field_name
@@ -177,79 +221,12 @@ fn insert_resolver(root: &mut ProtoNode, resolver: &ResolverSpanRecord) {
             current.start_time = resolver.start_offset_ns;
             current.end_time = resolver.start_offset_ns.saturating_add(resolver.duration_ns);
             if let Some(err) = &resolver.error {
-                current.errors.push(err.clone());
+                current.error.push(ProtoTraceError {
+                    message: err.clone(),
+                });
             }
         }
     }
-}
-
-fn encode_timestamp(seconds: i64, nanos: i32) -> Vec<u8> {
-    let mut out = Vec::new();
-    if seconds != 0 {
-        write_varint_field(&mut out, 1, seconds as u64);
-    }
-    if nanos != 0 {
-        write_varint_field(&mut out, 2, nanos as u64);
-    }
-    out
-}
-
-fn encode_node(node: &ProtoNode) -> Vec<u8> {
-    let mut out = Vec::new();
-    if let Some(name) = &node.response_name {
-        write_len_delimited(&mut out, 1, name.as_bytes());
-    }
-    if let Some(index) = node.index {
-        write_varint_field(&mut out, 2, u64::from(index));
-    }
-    if let Some(ty) = &node.field_type {
-        write_len_delimited(&mut out, 3, ty.as_bytes());
-    }
-    if node.start_time != 0 {
-        write_varint_field(&mut out, 8, node.start_time);
-    }
-    if node.end_time != 0 {
-        write_varint_field(&mut out, 9, node.end_time);
-    }
-    for err in &node.errors {
-        let mut err_buf = Vec::new();
-        write_len_delimited(&mut err_buf, 1, err.as_bytes());
-        write_len_delimited(&mut out, 11, &err_buf);
-    }
-    for child in &node.children {
-        let child_bytes = encode_node(child);
-        write_len_delimited(&mut out, 12, &child_bytes);
-    }
-    if let Some(parent) = &node.parent_type {
-        write_len_delimited(&mut out, 13, parent.as_bytes());
-    }
-    if let Some(orig) = &node.original_field_name {
-        write_len_delimited(&mut out, 14, orig.as_bytes());
-    }
-    out
-}
-
-fn write_varint(buf: &mut Vec<u8>, mut val: u64) {
-    loop {
-        let byte = (val & 0x7f) as u8;
-        val >>= 7;
-        if val == 0 {
-            buf.push(byte);
-            break;
-        }
-        buf.push(byte | 0x80);
-    }
-}
-
-fn write_varint_field(buf: &mut Vec<u8>, field_number: u32, val: u64) {
-    write_varint(buf, u64::from(field_number << 3));
-    write_varint(buf, val);
-}
-
-fn write_len_delimited(buf: &mut Vec<u8>, field_number: u32, payload: &[u8]) {
-    write_varint(buf, u64::from((field_number << 3) | 2));
-    write_varint(buf, payload.len() as u64);
-    buf.extend_from_slice(payload);
 }
 
 /// Decoded `apollo.reporting.Trace.Node` returned by [`decode_ftv1_trace`].
@@ -292,285 +269,98 @@ pub struct DecodedFtv1Trace {
 
 /// Decodes a base64-encoded `extensions.ftv1` protobuf payload into [`DecodedFtv1Trace`].
 pub fn decode_ftv1_trace(encoded: &str) -> Result<DecodedFtv1Trace> {
-    let bytes = base64_decode(encoded).ok_or_else(|| {
+    let bytes = decode_base64_payload(encoded).ok_or_else(|| {
         LighthouseError::Execution("Invalid base64 payload in `extensions.ftv1`.".to_owned())
     })?;
-    let mut trace = DecodedFtv1Trace::default();
-    let mut cursor = 0usize;
-    while cursor < bytes.len() {
-        let (tag, next) = read_varint(&bytes, cursor)?;
-        cursor = next;
-        let field_number = (tag >> 3) as u32;
-        let wire_type = (tag & 0x07) as u8;
-        match (field_number, wire_type) {
-            (3, 2) => {
-                let (slice, next) = read_len_delimited(&bytes, cursor)?;
-                cursor = next;
-                trace.end_time = decode_timestamp(slice)?;
-            }
-            (4, 2) => {
-                let (slice, next) = read_len_delimited(&bytes, cursor)?;
-                cursor = next;
-                trace.start_time = decode_timestamp(slice)?;
-            }
-            (11, 0) => {
-                let (val, next) = read_varint(&bytes, cursor)?;
-                cursor = next;
-                trace.duration_ns = val;
-            }
-            (14, 2) => {
-                let (slice, next) = read_len_delimited(&bytes, cursor)?;
-                cursor = next;
-                trace.root = decode_node(slice)?;
-            }
-            (_, wt) => {
-                cursor = skip_wire_field(&bytes, cursor, wt)?;
-                *trace.extra_fields.entry(field_number).or_insert(0) += 1;
-            }
-        }
-    }
-    Ok(trace)
-}
-
-fn decode_timestamp(bytes: &[u8]) -> Result<(i64, i32)> {
-    let mut secs = 0i64;
-    let mut nanos = 0i32;
-    let mut cursor = 0usize;
-    while cursor < bytes.len() {
-        let (tag, next) = read_varint(bytes, cursor)?;
-        cursor = next;
-        let field_number = (tag >> 3) as u32;
-        let wire_type = (tag & 0x07) as u8;
-        match (field_number, wire_type) {
-            (1, 0) => {
-                let (v, next) = read_varint(bytes, cursor)?;
-                cursor = next;
-                secs = v as i64;
-            }
-            (2, 0) => {
-                let (v, next) = read_varint(bytes, cursor)?;
-                cursor = next;
-                nanos = v as i32;
-            }
-            (_, wt) => {
-                cursor = skip_wire_field(bytes, cursor, wt)?;
-            }
-        }
-    }
-    Ok((secs, nanos))
-}
-
-fn decode_node(bytes: &[u8]) -> Result<DecodedFtv1Node> {
-    let mut node = DecodedFtv1Node::default();
-    let mut cursor = 0usize;
-    while cursor < bytes.len() {
-        let (tag, next) = read_varint(bytes, cursor)?;
-        cursor = next;
-        let field_number = (tag >> 3) as u32;
-        let wire_type = (tag & 0x07) as u8;
-        match (field_number, wire_type) {
-            (1, 2) => {
-                let (slice, next) = read_len_delimited(bytes, cursor)?;
-                cursor = next;
-                node.response_name = Some(decode_utf8(slice)?);
-            }
-            (2, 0) => {
-                let (v, next) = read_varint(bytes, cursor)?;
-                cursor = next;
-                node.index = u32::try_from(v).ok();
-            }
-            (3, 2) => {
-                let (slice, next) = read_len_delimited(bytes, cursor)?;
-                cursor = next;
-                node.field_type = Some(decode_utf8(slice)?);
-            }
-            (8, 0) => {
-                let (v, next) = read_varint(bytes, cursor)?;
-                cursor = next;
-                node.start_time = v;
-            }
-            (9, 0) => {
-                let (v, next) = read_varint(bytes, cursor)?;
-                cursor = next;
-                node.end_time = v;
-            }
-            (11, 2) => {
-                let (slice, next) = read_len_delimited(bytes, cursor)?;
-                cursor = next;
-                node.errors.push(decode_error_message(slice)?);
-            }
-            (12, 2) => {
-                let (slice, next) = read_len_delimited(bytes, cursor)?;
-                cursor = next;
-                node.children.push(decode_node(slice)?);
-            }
-            (13, 2) => {
-                let (slice, next) = read_len_delimited(bytes, cursor)?;
-                cursor = next;
-                node.parent_type = Some(decode_utf8(slice)?);
-            }
-            (14, 2) => {
-                let (slice, next) = read_len_delimited(bytes, cursor)?;
-                cursor = next;
-                node.original_field_name = Some(decode_utf8(slice)?);
-            }
-            (_, wt) => {
-                cursor = skip_wire_field(bytes, cursor, wt)?;
-            }
-        }
-    }
-    Ok(node)
-}
-
-fn decode_error_message(bytes: &[u8]) -> Result<String> {
-    let mut cursor = 0usize;
-    let mut message = String::new();
-    while cursor < bytes.len() {
-        let (tag, next) = read_varint(bytes, cursor)?;
-        cursor = next;
-        let field_number = (tag >> 3) as u32;
-        let wire_type = (tag & 0x07) as u8;
-        if field_number == 1 && wire_type == 2 {
-            let (slice, next) = read_len_delimited(bytes, cursor)?;
-            cursor = next;
-            message = decode_utf8(slice)?;
-        } else {
-            cursor = skip_wire_field(bytes, cursor, wire_type)?;
-        }
-    }
-    Ok(message)
-}
-
-fn decode_utf8(slice: &[u8]) -> Result<String> {
-    std::str::from_utf8(slice)
-        .map(str::to_owned)
-        .map_err(|_| LighthouseError::Execution("Invalid UTF-8 in `ftv1` protobuf string.".to_owned()))
-}
-
-fn read_varint(bytes: &[u8], mut cursor: usize) -> Result<(u64, usize)> {
-    let mut result = 0u64;
-    let mut shift = 0u32;
-    loop {
-        if cursor >= bytes.len() || shift >= 64 {
-            return Err(LighthouseError::Execution(
-                "Truncated or malformed varint in `ftv1` protobuf.".to_owned(),
-            ));
-        }
-        let byte = bytes[cursor];
-        cursor += 1;
-        result |= u64::from(byte & 0x7f) << shift;
-        if (byte & 0x80) == 0 {
-            return Ok((result, cursor));
-        }
-        shift += 7;
-    }
-}
-
-fn read_len_delimited(bytes: &[u8], cursor: usize) -> Result<(&[u8], usize)> {
-    let (len, start) = read_varint(bytes, cursor)?;
-    let len = usize::try_from(len).map_err(|_| {
-        LighthouseError::Execution("Protobuf length overflows usize in `ftv1`.".to_owned())
+    let proto = ProtoTrace::decode(bytes.as_slice()).map_err(|err| {
+        LighthouseError::Execution(format!("Malformed `ftv1` protobuf payload: {err}"))
     })?;
-    let end = start.checked_add(len).ok_or_else(|| {
-        LighthouseError::Execution("Protobuf length overflow in `ftv1`.".to_owned())
-    })?;
-    if end > bytes.len() {
-        return Err(LighthouseError::Execution(
-            "Truncated length-delimited field in `ftv1` protobuf.".to_owned(),
-        ));
-    }
-    Ok((&bytes[start..end], end))
+
+    Ok(DecodedFtv1Trace {
+        start_time: proto
+            .start_time
+            .map_or((0, 0), |ts| (ts.seconds, ts.nanos)),
+        end_time: proto.end_time.map_or((0, 0), |ts| (ts.seconds, ts.nanos)),
+        duration_ns: proto.duration_ns,
+        root: proto
+            .root
+            .map(proto_node_to_decoded)
+            .unwrap_or_default(),
+        extra_fields: BTreeMap::new(),
+    })
 }
 
-fn skip_wire_field(bytes: &[u8], cursor: usize, wire_type: u8) -> Result<usize> {
-    match wire_type {
-        0 => Ok(read_varint(bytes, cursor)?.1),
-        1 => cursor
-            .checked_add(8)
-            .filter(|&end| end <= bytes.len())
-            .ok_or_else(|| LighthouseError::Execution("Truncated 64-bit field in `ftv1`.".to_owned())),
-        2 => Ok(read_len_delimited(bytes, cursor)?.1),
-        5 => cursor
-            .checked_add(4)
-            .filter(|&end| end <= bytes.len())
-            .ok_or_else(|| LighthouseError::Execution("Truncated 32-bit field in `ftv1`.".to_owned())),
-        other => Err(LighthouseError::Execution(format!(
-            "Unsupported protobuf wire type `{other}` in `ftv1`."
-        ))),
+fn proto_node_to_decoded(node: ProtoTraceNode) -> DecodedFtv1Node {
+    let (response_name, index) = match node.id {
+        Some(ProtoNodeId::ResponseName(name)) => (Some(name), None),
+        Some(ProtoNodeId::Index(idx)) => (None, Some(idx)),
+        None => (None, None),
+    };
+    DecodedFtv1Node {
+        response_name,
+        index,
+        original_field_name: node.original_field_name,
+        field_type: node.field_type,
+        parent_type: node.parent_type,
+        start_time: node.start_time,
+        end_time: node.end_time,
+        errors: node.error.into_iter().map(|e| e.message).collect(),
+        children: node.child.into_iter().map(proto_node_to_decoded).collect(),
     }
 }
 
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i < input.len() {
-        let b0 = input[i];
-        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
-        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
-
-        out.push(TABLE[(b0 >> 2) as usize] as char);
-        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if i + 1 < input.len() {
-            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if i + 2 < input.len() {
-            out.push(TABLE[(b2 & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        i += 3;
-    }
-    out
-}
-
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
+fn decode_base64_payload(input: &str) -> Option<Vec<u8>> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Some(Vec::new());
     }
-    let mut vals = Vec::with_capacity(trimmed.len());
-    let mut padding = 0usize;
-    for byte in trimmed.bytes() {
-        if byte == b'=' {
-            padding += 1;
-            continue;
-        }
-        if padding > 0 {
-            return None;
-        }
-        let val = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => return None,
+    STANDARD
+        .decode(trimmed)
+        .or_else(|_| STANDARD_NO_PAD.decode(trimmed))
+        .or_else(|_| URL_SAFE.decode(trimmed))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed))
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::*;
+
+    #[test]
+    fn ftv1_prost_wire_bytes_match_apollo_spec() {
+        let trace = TraceSnapshot {
+            start_time: UNIX_EPOCH + Duration::new(1_700_000_000, 1_000),
+            end_time: UNIX_EPOCH + Duration::new(1_700_000_001, 4_500),
+            duration_ns: 1_000_003_500,
+            parsing: None,
+            validation: None,
+            resolvers: vec![ResolverSpanRecord {
+                path: vec![JsonValue::String("alias".to_owned())],
+                parent_type: "Query".to_owned(),
+                field_name: "ping".to_owned(),
+                return_type: "String!".to_owned(),
+                start_offset_ns: 10,
+                duration_ns: 20,
+                error: Some("boom".to_owned()),
+            }],
         };
-        vals.push(val);
+
+        let bytes = FederatedTracing::encode_protobuf(&trace);
+        // Field 3 (end_time) length-delimited wire tag: (3 << 3) | 2 = 0x1a
+        assert_eq!(bytes.first().copied(), Some(0x1a));
+        let decoded = decode_ftv1_trace(&STANDARD.encode(&bytes)).expect("decode");
+        assert_eq!(decoded.start_time, (1_700_000_000, 1_000));
+        assert_eq!(decoded.end_time, (1_700_000_001, 4_500));
+        assert_eq!(decoded.duration_ns, 1_000_003_500);
+        let child = &decoded.root.children[0];
+        assert_eq!(child.response_name.as_deref(), Some("alias"));
+        assert_eq!(child.original_field_name.as_deref(), Some("ping"));
+        assert_eq!(child.field_type.as_deref(), Some("String!"));
+        assert_eq!(child.parent_type.as_deref(), Some("Query"));
+        assert_eq!(child.start_time, 10);
+        assert_eq!(child.end_time, 30);
+        assert_eq!(child.errors, vec!["boom".to_owned()]);
     }
-    if padding > 2 || vals.len() % 4 == 1 {
-        return None;
-    }
-    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
-    let mut i = 0;
-    while i + 3 < vals.len() {
-        let (a, b, c, d) = (vals[i], vals[i + 1], vals[i + 2], vals[i + 3]);
-        out.push((a << 2) | (b >> 4));
-        out.push((b << 4) | (c >> 2));
-        out.push((c << 6) | d);
-        i += 4;
-    }
-    match vals.len() - i {
-        0 => {}
-        2 => out.push((vals[i] << 2) | (vals[i + 1] >> 4)),
-        3 => {
-            out.push((vals[i] << 2) | (vals[i + 1] >> 4));
-            out.push((vals[i + 1] << 4) | (vals[i + 2] >> 2));
-        }
-        _ => return None,
-    }
-    Some(out)
 }

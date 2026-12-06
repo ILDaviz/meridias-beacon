@@ -9,5 +9,5 @@ pub use directives::{
     CacheDirective, CacheKeyDirective, ClearCacheDirective, extract_parent_cache_key,
     find_cache_key_field,
 };
-pub use key_and_tags::{CacheKeyAndTags, CacheKeyAndTagsGenerator};
-pub use query_cache::QueryCache;
+pub use key_and_tags::{CacheKeyAndTags, CacheKeyAndTagsGenerator, CacheKeyParams};
+pub use query_cache::{CacheFallbackMode, QueryCache};

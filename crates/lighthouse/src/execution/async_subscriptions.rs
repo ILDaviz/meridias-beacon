@@ -9,8 +9,6 @@ use std::sync::Arc;
 
 #[cfg(any(feature = "defer", feature = "async-mutations"))]
 use apollo_compiler::ast::NamedType;
-#[cfg(feature = "subscriptions")]
-use apollo_compiler::ast::OperationType;
 #[cfg(any(feature = "defer", feature = "async-mutations", feature = "subscriptions"))]
 use apollo_compiler::executable::Field;
 #[cfg(feature = "subscriptions")]
@@ -30,16 +28,16 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use crate::error::LighthouseError;
 use crate::error::Result;
 
-#[cfg(any(feature = "defer", feature = "subscriptions"))]
-use super::arguments::ast_value_to_json;
 #[cfg(any(feature = "defer", feature = "async-mutations", feature = "subscriptions"))]
 use super::context::GraphQLContext;
 #[cfg(any(feature = "defer", feature = "subscriptions"))]
 use super::error_handler::ErrorPool;
 #[cfg(feature = "defer")]
-use super::executor::{execute_single_field_into_map, should_include, type_matches_condition};
+use super::executor::{
+    SingleFieldExecParams, execute_single_field_into_map, should_include, type_matches_condition,
+};
 #[cfg(feature = "async-mutations")]
-use super::executor::execute_resolved_field_pipeline;
+use super::executor::{FieldPipelineParams, execute_resolved_field_pipeline};
 #[cfg(feature = "subscriptions")]
 use super::executor::{
     collect_fields_ignoring_defer, execute_inner_with_options, field_location,
@@ -53,6 +51,7 @@ use super::response::SingleResponse;
 use super::schema::ExecutableSchema;
 #[cfg(feature = "async-mutations")]
 use super::schema::{ArgumentMap, QueryAuthContext};
+#[cfg(any(feature = "defer", feature = "async-mutations", feature = "subscriptions"))]
 use super::value::ResolvedValue;
 
 #[cfg(feature = "async-mutations")]
@@ -227,21 +226,37 @@ pub(crate) fn collect_fields_with_defer<'doc>(
     Ok(())
 }
 
+/// Parameters for scheduling deferred `@defer` selections via [`schedule_deferred_specs`].
+#[cfg(feature = "defer")]
+pub(crate) struct DeferredScheduleParams<'a> {
+    pub(crate) schema: &'a ExecutableSchema,
+    pub(crate) doc: &'a Valid<ExecutableDocument>,
+    pub(crate) parent: &'a ResolvedValue,
+    pub(crate) runtime_type: &'a str,
+    pub(crate) variables: &'a JsonMap<String, JsonValue>,
+    pub(crate) context: &'a Arc<dyn GraphQLContext>,
+    pub(crate) path: &'a [JsonValue],
+    pub(crate) specs: Vec<DeferredSelectionSpec>,
+    pub(crate) debug: bool,
+}
+
 /// Schedules deferred fragment/field selections onto `deferred_tasks` as `'static` tasks.
 #[cfg(feature = "defer")]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn schedule_deferred_specs(
-    schema: &ExecutableSchema,
-    doc: &Valid<ExecutableDocument>,
-    parent: &ResolvedValue,
-    runtime_type: &str,
-    variables: &JsonMap<String, JsonValue>,
-    context: &Arc<dyn GraphQLContext>,
-    path: &[JsonValue],
-    specs: Vec<DeferredSelectionSpec>,
-    debug: bool,
+    params: DeferredScheduleParams<'_>,
     out_tasks: &mut Vec<DeferredTask>,
 ) {
+    let DeferredScheduleParams {
+        schema,
+        doc,
+        parent,
+        runtime_type,
+        variables,
+        context,
+        path,
+        specs,
+        debug,
+    } = params;
     for spec in specs {
         let schema_owned = schema.clone();
         let doc_owned = doc.clone();
@@ -263,26 +278,29 @@ pub(crate) fn schedule_deferred_specs(
                         .then(crate::orm::BatchLoaderRegistry::new);
 
                     let rt_named = NamedType::new_unchecked(&runtime_type_owned);
+                    let empty_intro = JsonMap::new();
                     execute_single_field_into_map(
-                        &schema_owned,
-                        &doc_owned,
-                        &rt_named,
-                        &runtime_type_owned,
-                        &field,
-                        &parent_owned,
-                        &variables_owned,
-                        &JsonMap::new(),
-                        &context_owned,
-                        &path_owned,
-                        &error_pool,
-                        None,
-                        None,
-                        #[cfg(feature = "database")]
-                        batch_registry.as_ref(),
-                        Some(&mut nested_tasks),
-                        None,
-                        None,
-                        debug,
+                        SingleFieldExecParams {
+                            schema: &schema_owned,
+                            doc: &doc_owned,
+                            parent_selection_ty: &rt_named,
+                            runtime_type: &runtime_type_owned,
+                            field: &field,
+                            parent: &parent_owned,
+                            variables: &variables_owned,
+                            introspection_root_fields: &empty_intro,
+                            context: &context_owned,
+                            path: &path_owned,
+                            error_pool: &error_pool,
+                            cache_control: None,
+                            type_max_age: None,
+                            #[cfg(feature = "database")]
+                            batch_registry: batch_registry.as_ref(),
+                            deferred_tasks: Some(&mut nested_tasks),
+                            broadcast_root: None,
+                            trace: None,
+                            debug,
+                        },
                         &mut map,
                     )
                     .await;
@@ -332,42 +350,47 @@ pub(crate) fn schedule_deferred_specs(
 
                     if !inner_deferred.is_empty() {
                         schedule_deferred_specs(
-                            &schema_owned,
-                            &doc_owned,
-                            &parent_owned,
-                            &runtime_type_owned,
-                            &variables_owned,
-                            &context_owned,
-                            &path_owned,
-                            inner_deferred,
-                            debug,
+                            DeferredScheduleParams {
+                                schema: &schema_owned,
+                                doc: &doc_owned,
+                                parent: &parent_owned,
+                                runtime_type: &runtime_type_owned,
+                                variables: &variables_owned,
+                                context: &context_owned,
+                                path: &path_owned,
+                                specs: inner_deferred,
+                                debug,
+                            },
                             &mut nested_tasks,
                         );
                     }
 
                     let mut map = JsonMap::new();
                     let rt_named = NamedType::new_unchecked(&runtime_type_owned);
+                    let empty_intro = JsonMap::new();
                     for field in &fields {
                         execute_single_field_into_map(
-                            &schema_owned,
-                            &doc_owned,
-                            &rt_named,
-                            &runtime_type_owned,
-                            field,
-                            &parent_owned,
-                            &variables_owned,
-                            &JsonMap::new(),
-                            &context_owned,
-                            &path_owned,
-                            &error_pool,
-                            None,
-                            None,
-                            #[cfg(feature = "database")]
-                            batch_registry.as_ref(),
-                            Some(&mut nested_tasks),
-                            None,
-                            None,
-                            debug,
+                            SingleFieldExecParams {
+                                schema: &schema_owned,
+                                doc: &doc_owned,
+                                parent_selection_ty: &rt_named,
+                                runtime_type: &runtime_type_owned,
+                                field,
+                                parent: &parent_owned,
+                                variables: &variables_owned,
+                                introspection_root_fields: &empty_intro,
+                                context: &context_owned,
+                                path: &path_owned,
+                                error_pool: &error_pool,
+                                cache_control: None,
+                                type_max_age: None,
+                                #[cfg(feature = "database")]
+                                batch_registry: batch_registry.as_ref(),
+                                deferred_tasks: Some(&mut nested_tasks),
+                                broadcast_root: None,
+                                trace: None,
+                                debug,
+                            },
                             &mut map,
                         )
                         .await;
@@ -455,23 +478,25 @@ pub async fn execute_queued_async_mutation(
         .effective_batchload_relations()
         .then(crate::orm::BatchLoaderRegistry::new);
 
-    execute_resolved_field_pipeline(
+    let empty_vars = JsonMap::new();
+    execute_resolved_field_pipeline(FieldPipelineParams {
         schema,
-        &rt_named,
-        &job.parent_type,
-        &field_node,
-        &parent_value,
-        &JsonMap::new(),
-        arg_set,
-        args_map,
-        QueryAuthContext::default(),
-        None,
-        &context,
-        &path,
+        parent_selection_ty: &rt_named,
+        runtime_type: &job.parent_type,
+        field: &field_node,
+        parent: &parent_value,
+        variables: &empty_vars,
+        argument_set: arg_set,
+        args: args_map,
+        query_auth: QueryAuthContext::default(),
+        pre_auth_user: None,
+        context: &context,
+        field_path: &path,
         #[cfg(feature = "database")]
-        batch_registry.as_ref(),
-        None,
-    )
+        batch_registry: batch_registry.as_ref(),
+        broadcast_root: None,
+        debug: true,
+    })
     .await
 }
 
@@ -553,19 +578,34 @@ fn resolved_value_to_broadcast_json(
     }
 }
 
+/// Parameters for [`execute_subscription_handshake`].
+#[cfg(feature = "subscriptions")]
+pub(crate) struct SubscriptionHandshakeParams<'a> {
+    pub(crate) schema: &'a ExecutableSchema,
+    pub(crate) doc: &'a Valid<ExecutableDocument>,
+    pub(crate) operation: &'a Operation,
+    pub(crate) query: &'a str,
+    pub(crate) operation_name: Option<&'a str>,
+    pub(crate) variables: &'a JsonMap<String, JsonValue>,
+    pub(crate) context: &'a Arc<dyn GraphQLContext>,
+    pub(crate) debug: bool,
+}
+
 /// Handles a GraphQL `subscription { ... }` handshake operation.
 #[cfg(feature = "subscriptions")]
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_subscription_handshake(
-    schema: &ExecutableSchema,
-    doc: &Valid<ExecutableDocument>,
-    operation: &Operation,
-    query: &str,
-    operation_name: Option<&str>,
-    variables: &JsonMap<String, JsonValue>,
-    context: &Arc<dyn GraphQLContext>,
-    debug: bool,
+    params: SubscriptionHandshakeParams<'_>,
 ) -> SingleResponse {
+    let SubscriptionHandshakeParams {
+        schema,
+        doc,
+        operation,
+        query,
+        operation_name,
+        variables,
+        context,
+        debug,
+    } = params;
     let sub_type_name = operation.object_type().as_str();
     let mut fields = Vec::new();
     collect_fields_ignoring_defer(
@@ -715,14 +755,4 @@ pub async fn execute_subscription_broadcast(
     )
     .await;
     Ok(response.into_single().to_json())
-}
-
-/// Keeps helper imports cleanly referenced when optional features are disabled.
-#[allow(dead_code)]
-fn _keep_shared_imports() {
-    let _ = ResolvedValue::Null;
-    #[cfg(any(feature = "defer", feature = "subscriptions"))]
-    let _ = ast_value_to_json;
-    #[cfg(feature = "subscriptions")]
-    let _ = OperationType::Subscription;
 }

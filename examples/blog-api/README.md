@@ -1,6 +1,6 @@
 # `blog-api` Example
 
-A complete, standalone Blog GraphQL API built with [`lighthouse-rust`](../../README.md) and [`laravel-rust`](https://crates.io/crates/laravel-rust) (`0.1.4`) on SQLite and Laravel Reverb.
+A complete, standalone Blog GraphQL API built with [`lighthouse-rust`](../../README.md) and [`laravel-rust`](https://crates.io/crates/laravel-rust) (`0.2.0`) on SQLite and Laravel Reverb.
 
 ## What It Demonstrates
 

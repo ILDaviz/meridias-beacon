@@ -14,14 +14,14 @@
 <a name="introduction"></a>
 ## Introduction
 
-`lighthouse-rust` is an SDL-first GraphQL server framework built on top of [`laravel-rust`](https://crates.io/crates/laravel-rust) (`0.1.4`). Instead of defining your GraphQL types imperatively in Rust code, you write standard GraphQL Schema Definition Language (`.graphql`) files annotated with Lighthouse directives (`@all`, `@paginate`, `@create`, `@guard`, `@rules`, `@whereConditions`, `@subscription`, and more).
+`lighthouse-rust` is an SDL-first GraphQL server framework built on top of [`laravel-rust`](https://crates.io/crates/laravel-rust) (`0.2.0`). Instead of defining your GraphQL types imperatively in Rust code, you write standard GraphQL Schema Definition Language (`.graphql`) files annotated with Lighthouse directives (`@all`, `@paginate`, `@create`, `@guard`, `@rules`, `@whereConditions`, `@subscription`, and more).
 
 During application boot, `LighthouseServiceProvider` loads and validates your schema, runs AST manipulators to generate pagination/filtering/federation types, wires auto-discovered models, policies, resolvers, scalars, and validators, and mounts the `POST` and `GET` GraphQL endpoints on Laravel's router.
 
 <a name="installation"></a>
 ## Installation
 
-Add `lighthouse` and `laravel-rust` to your application's `Cargo.toml`. In accordance with `laravel-rust` package conventions, depend on `laravel-rust = "0.1.4"` with `default-features = false` and enable only the features your application needs:
+Add `lighthouse` and `laravel-rust` to your application's `Cargo.toml`. In accordance with `laravel-rust` package conventions, depend on `laravel-rust = "0.2.0"` with `default-features = false` and enable only the features your application needs:
 
 ```toml
 [package]
@@ -31,7 +31,7 @@ edition = "2024"
 rust-version = "1.99"
 
 [dependencies]
-laravel-rust = { version = "0.1.4", default-features = false, features = ["database-sqlite"] }
+laravel-rust = { version = "0.2.0", default-features = false, features = ["database-sqlite"] }
 lighthouse = { version = "0.1.0", default-features = false, features = ["database-sqlite"] }
 serde_json = "1"
 ```

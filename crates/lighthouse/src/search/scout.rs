@@ -422,11 +422,31 @@ impl SearchEngineAdapter for InMemorySearchEngine {
 }
 
 /// Consolidated registry for `@search` engines and `@scoutBuilder` enhancers.
-#[derive(Clone, Default)]
+///
+/// By default, [`SearchRegistry::new`] allows falling back to an in-memory scan of
+/// [`ModelRegistry`] rows when no explicit [`SearchEngineAdapter`] is registered for a
+/// model/index (preserving zero-config test ergonomics). Call [`Self::strict_production`]
+/// to require an explicit search engine adapter and reject unindexed ORM fallback scans
+/// unless [`Self::allow_in_memory_fallback`] is explicitly enabled.
+#[derive(Clone)]
 pub struct SearchRegistry {
     engines: BTreeMap<String, Arc<dyn SearchEngineAdapter>>,
     default_engine: Option<Arc<dyn SearchEngineAdapter>>,
     builders: BTreeMap<String, Arc<dyn ScoutEnhancer>>,
+    strict_production: bool,
+    allow_in_memory_fallback: bool,
+}
+
+impl Default for SearchRegistry {
+    fn default() -> Self {
+        Self {
+            engines: BTreeMap::new(),
+            default_engine: None,
+            builders: BTreeMap::new(),
+            strict_production: false,
+            allow_in_memory_fallback: true,
+        }
+    }
 }
 
 impl fmt::Debug for SearchRegistry {
@@ -435,6 +455,8 @@ impl fmt::Debug for SearchRegistry {
             .field("engines", &self.engines.keys().collect::<Vec<_>>())
             .field("has_default_engine", &self.default_engine.is_some())
             .field("builders", &self.builders.keys().collect::<Vec<_>>())
+            .field("strict_production", &self.strict_production)
+            .field("allow_in_memory_fallback", &self.allow_in_memory_fallback)
             .finish()
     }
 }
@@ -444,6 +466,58 @@ impl SearchRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a [`SearchRegistry`] explicitly backed by an [`InMemorySearchEngine`]
+    /// as its default test engine.
+    #[must_use]
+    pub fn with_in_memory_engine(engine: Arc<InMemorySearchEngine>) -> Self {
+        let mut reg = Self::new();
+        reg.set_default_engine(engine);
+        reg
+    }
+
+    /// Enables strict production guardrails: requires an explicit [`SearchEngineAdapter`]
+    /// (per-index, per-model, or default) and refuses unindexed ORM table scans unless
+    /// [`Self::allow_in_memory_fallback`] is explicitly set to `true`.
+    #[must_use]
+    pub const fn strict_production(mut self) -> Self {
+        self.strict_production = true;
+        self.allow_in_memory_fallback = false;
+        self
+    }
+
+    /// Toggles strict production guardrails at runtime.
+    pub fn set_strict_production(&mut self, strict: bool) {
+        self.strict_production = strict;
+        if strict {
+            self.allow_in_memory_fallback = false;
+        }
+    }
+
+    /// Explicitly allows or disallows falling back to an in-memory `ModelRegistry` scan
+    /// when no [`SearchEngineAdapter`] is registered.
+    #[must_use]
+    pub const fn allow_in_memory_fallback(mut self, allow: bool) -> Self {
+        self.allow_in_memory_fallback = allow;
+        self
+    }
+
+    /// Sets whether falling back to an in-memory `ModelRegistry` scan is permitted.
+    pub fn set_allow_in_memory_fallback(&mut self, allow: bool) {
+        self.allow_in_memory_fallback = allow;
+    }
+
+    /// Returns `true` when strict production guardrails are active.
+    #[must_use]
+    pub const fn is_strict_production(&self) -> bool {
+        self.strict_production
+    }
+
+    /// Returns `true` when in-memory ORM fallback scanning is allowed.
+    #[must_use]
+    pub const fn allows_in_memory_fallback(&self) -> bool {
+        self.allow_in_memory_fallback
     }
 
     /// Registers a [`SearchEngineAdapter`] for a specific model or index name.
@@ -505,7 +579,7 @@ impl SearchRegistry {
     }
 
     /// Executes `query` using the registered engine for `query.effective_index()` / `query.model`,
-    /// falling back to `default_engine`, and finally to `ModelRegistry` full-text database filtering.
+    /// falling back to `default_engine`, and (when allowed) to `ModelRegistry` full-text database filtering.
     pub async fn search(
         &self,
         query: &SearchQuery,
@@ -518,6 +592,13 @@ impl SearchRegistry {
             .or(self.default_engine.as_ref())
         {
             return engine.search(query).await;
+        }
+
+        if self.strict_production && !self.allow_in_memory_fallback {
+            return Err(LighthouseError::Execution(format!(
+                "No search engine registered for `@search` on `{}` in strict production mode (refusing unindexed ORM fallback without explicit `allow_in_memory_fallback(true)`).",
+                query.effective_index()
+            )));
         }
 
         if let Some(model_registry) = models
@@ -650,5 +731,27 @@ fn compare_json_values(a: &JsonValue, b: &JsonValue) -> Option<std::cmp::Orderin
         (JsonValue::String(sa), JsonValue::String(sb)) => Some(sa.cmp(sb)),
         (JsonValue::Bool(ba), JsonValue::Bool(bb)) => Some(ba.cmp(bb)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn search_registry_strict_production_requires_explicit_engine() {
+        let registry = SearchRegistry::new().strict_production();
+        assert!(registry.is_strict_production());
+        assert!(!registry.allows_in_memory_fallback());
+
+        let query = SearchQuery::new("Article", "rust");
+        let err = registry.search(&query, None).await.unwrap_err();
+        assert!(err.to_string().contains("strict production"));
+
+        let engine = Arc::new(InMemorySearchEngine::new());
+        engine.index_document("Article", serde_json::json!({ "title": "Rust Guide" }));
+        let explicit = SearchRegistry::with_in_memory_engine(engine).strict_production();
+        let hits = explicit.search(&query, None).await.unwrap();
+        assert_eq!(hits.total, 1);
     }
 }

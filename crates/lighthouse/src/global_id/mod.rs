@@ -5,6 +5,9 @@ pub mod node;
 
 use std::fmt;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+
 use crate::error::{LighthouseError, Result};
 
 pub use directives::{
@@ -89,29 +92,7 @@ impl GlobalId for Base64GlobalId {
 /// Encodes raw bytes using standard RFC 4648 base64 with `=` padding.
 #[must_use]
 pub fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i < input.len() {
-        let b0 = input[i];
-        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
-        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
-
-        out.push(TABLE[(b0 >> 2) as usize] as char);
-        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if i + 1 < input.len() {
-            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if i + 2 < input.len() {
-            out.push(TABLE[(b2 & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        i += 3;
-    }
-    out
+    STANDARD.encode(input)
 }
 
 /// Decodes RFC 4648 base64 (standard or URL-safe, padded or unpadded).
@@ -121,57 +102,27 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
     if trimmed.is_empty() {
         return None;
     }
-    let mut vals = Vec::with_capacity(trimmed.len());
-    let mut padding = 0usize;
-    for byte in trimmed.bytes() {
-        if byte == b'=' {
-            padding += 1;
-            continue;
-        }
-        if padding > 0 {
-            return None;
-        }
-        let val = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => return None,
-        };
-        vals.push(val);
-    }
-    if padding > 2 || vals.len() % 4 == 1 {
-        return None;
-    }
+    STANDARD
+        .decode(trimmed)
+        .or_else(|_| STANDARD_NO_PAD.decode(trimmed))
+        .or_else(|_| URL_SAFE.decode(trimmed))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed))
+        .ok()
+}
 
-    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
-    let mut i = 0;
-    while i + 3 < vals.len() {
-        let a = vals[i];
-        let b = vals[i + 1];
-        let c = vals[i + 2];
-        let d = vals[i + 3];
-        out.push((a << 2) | (b >> 4));
-        out.push((b << 4) | (c >> 2));
-        out.push((c << 6) | d);
-        i += 4;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_codec_handles_standard_and_urlsafe_padded_and_unpadded() {
+        let raw = b"User:42\xfb\xff";
+        let std_enc = encode_base64(raw);
+        assert_eq!(decode_base64(&std_enc).as_deref(), Some(raw.as_slice()));
+        let unpadded = std_enc.trim_end_matches('=');
+        assert_eq!(decode_base64(unpadded).as_deref(), Some(raw.as_slice()));
+        let url_safe = unpadded.replace('+', "-").replace('/', "_");
+        assert_eq!(decode_base64(&url_safe).as_deref(), Some(raw.as_slice()));
+        assert_eq!(decode_base64("   "), None);
     }
-    match vals.len() - i {
-        0 => {}
-        2 => {
-            let a = vals[i];
-            let b = vals[i + 1];
-            out.push((a << 2) | (b >> 4));
-        }
-        3 => {
-            let a = vals[i];
-            let b = vals[i + 1];
-            let c = vals[i + 2];
-            out.push((a << 2) | (b >> 4));
-            out.push((b << 4) | (c >> 2));
-        }
-        _ => return None,
-    }
-    Some(out)
 }

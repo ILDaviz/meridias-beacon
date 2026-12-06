@@ -12,8 +12,9 @@ use laravel::Application;
 use laravel::time::ToSpan;
 use lighthouse::ast::DocumentAST;
 use lighthouse::cache::{
-    CacheClearIdSource, CacheDirective, CacheKeyAndTags, CacheKeyAndTagsGenerator,
-    ClearCacheDirective, QueryCache, extract_parent_cache_key, find_cache_key_field,
+    CacheClearIdSource, CacheDirective, CacheFallbackMode, CacheKeyAndTags,
+    CacheKeyAndTagsGenerator, CacheKeyParams, ClearCacheDirective, QueryCache,
+    extract_parent_cache_key, find_cache_key_field,
 };
 use lighthouse::cache_control::{CacheControl, CacheControlDirective, CacheControlScope};
 use lighthouse::config::QueryCacheConfig;
@@ -74,98 +75,98 @@ fn cache_key_generator_isolates_private_users_and_canonicalizes_args_and_selecti
     assert_eq!(sel_a, sel_b);
 
     // Public keys ignore user_id so different users share the same public entry.
-    let pub_u1 = generator.key(
-        Some("1"),
-        false,
-        "Post",
-        Some("42"),
-        "comments",
-        &args_a,
-        Some(&sel_a),
-    );
-    let pub_u2 = generator.key(
-        Some("2"),
-        false,
-        "Post",
-        Some("42"),
-        "comments",
-        &args_b,
-        Some(&sel_b),
-    );
+    let pub_u1 = generator.key(&CacheKeyParams {
+        user_id: Some("1"),
+        is_private: false,
+        parent_type: "Post",
+        parent_id: Some("42"),
+        field_name: "comments",
+        args: &args_a,
+        selection_fingerprint: Some(&sel_a),
+    });
+    let pub_u2 = generator.key(&CacheKeyParams {
+        user_id: Some("2"),
+        is_private: false,
+        parent_type: "Post",
+        parent_id: Some("42"),
+        field_name: "comments",
+        args: &args_b,
+        selection_fingerprint: Some(&sel_b),
+    });
     assert_eq!(pub_u1, pub_u2);
 
     // Private keys strictly isolate per user and separate guest vs public.
-    let priv_u1 = generator.key(
-        Some("1"),
-        true,
-        "Post",
-        Some("42"),
-        "comments",
-        &args_a,
-        Some(&sel_a),
-    );
-    let priv_u2 = generator.key(
-        Some("2"),
-        true,
-        "Post",
-        Some("42"),
-        "comments",
-        &args_a,
-        Some(&sel_a),
-    );
-    let priv_guest = generator.key(
-        None,
-        true,
-        "Post",
-        Some("42"),
-        "comments",
-        &args_a,
-        Some(&sel_a),
-    );
+    let priv_u1 = generator.key(&CacheKeyParams {
+        user_id: Some("1"),
+        is_private: true,
+        parent_type: "Post",
+        parent_id: Some("42"),
+        field_name: "comments",
+        args: &args_a,
+        selection_fingerprint: Some(&sel_a),
+    });
+    let priv_u2 = generator.key(&CacheKeyParams {
+        user_id: Some("2"),
+        is_private: true,
+        parent_type: "Post",
+        parent_id: Some("42"),
+        field_name: "comments",
+        args: &args_a,
+        selection_fingerprint: Some(&sel_a),
+    });
+    let priv_guest = generator.key(&CacheKeyParams {
+        user_id: None,
+        is_private: true,
+        parent_type: "Post",
+        parent_id: Some("42"),
+        field_name: "comments",
+        args: &args_a,
+        selection_fingerprint: Some(&sel_a),
+    });
     assert_ne!(priv_u1, pub_u1);
     assert_ne!(priv_u1, priv_u2);
     assert_ne!(priv_u1, priv_guest);
     assert_ne!(priv_u2, priv_guest);
 
     // Changing parent_id, field_name, args, or selection changes the key.
-    let diff_parent = generator.key(
-        Some("1"),
-        false,
-        "Post",
-        Some("99"),
-        "comments",
-        &args_a,
-        Some(&sel_a),
-    );
-    let diff_field = generator.key(
-        Some("1"),
-        false,
-        "Post",
-        Some("42"),
-        "likes",
-        &args_a,
-        Some(&sel_a),
-    );
+    let diff_parent = generator.key(&CacheKeyParams {
+        user_id: Some("1"),
+        is_private: false,
+        parent_type: "Post",
+        parent_id: Some("99"),
+        field_name: "comments",
+        args: &args_a,
+        selection_fingerprint: Some(&sel_a),
+    });
+    let diff_field = generator.key(&CacheKeyParams {
+        user_id: Some("1"),
+        is_private: false,
+        parent_type: "Post",
+        parent_id: Some("42"),
+        field_name: "likes",
+        args: &args_a,
+        selection_fingerprint: Some(&sel_a),
+    });
     let mut diff_args_map = args_a.clone();
     diff_args_map.insert("limit".to_owned(), json!(20));
-    let diff_args = generator.key(
-        Some("1"),
-        false,
-        "Post",
-        Some("42"),
-        "comments",
-        &diff_args_map,
-        Some(&sel_a),
-    );
-    let diff_sel = generator.key(
-        Some("1"),
-        false,
-        "Post",
-        Some("42"),
-        "comments",
-        &args_a,
-        Some("id,body"),
-    );
+    let diff_args = generator.key(&CacheKeyParams {
+        user_id: Some("1"),
+        is_private: false,
+        parent_type: "Post",
+        parent_id: Some("42"),
+        field_name: "comments",
+        args: &diff_args_map,
+        selection_fingerprint: Some(&sel_a),
+    });
+    let diff_sel = generator.key(&CacheKeyParams {
+        user_id: Some("1"),
+        is_private: false,
+        parent_type: "Post",
+        parent_id: Some("42"),
+        field_name: "comments",
+        args: &args_a,
+        selection_fingerprint: Some("id,body"),
+    });
 
     assert_ne!(pub_u1, diff_parent);
     assert_ne!(pub_u1, diff_field);
@@ -233,9 +234,34 @@ async fn query_cache_fallback_handles_hit_miss_ttl_tag_invalidation_and_document
 
     // Field result cache: put/get/has/forget/flush_tags/clear.
     let generator = CacheKeyAndTagsGenerator::new();
-    let k1 = generator.key(None, false, "Post", Some("1"), "comments", &BTreeMap::new(), None);
-    let k2 = generator.key(None, false, "Post", Some("2"), "comments", &BTreeMap::new(), None);
-    let k_other = generator.key(None, false, "User", Some("1"), "profile", &BTreeMap::new(), None);
+    let empty_args = BTreeMap::new();
+    let k1 = generator.key(&CacheKeyParams {
+        user_id: None,
+        is_private: false,
+        parent_type: "Post",
+        parent_id: Some("1"),
+        field_name: "comments",
+        args: &empty_args,
+        selection_fingerprint: None,
+    });
+    let k2 = generator.key(&CacheKeyParams {
+        user_id: None,
+        is_private: false,
+        parent_type: "Post",
+        parent_id: Some("2"),
+        field_name: "comments",
+        args: &empty_args,
+        selection_fingerprint: None,
+    });
+    let k_other = generator.key(&CacheKeyParams {
+        user_id: None,
+        is_private: false,
+        parent_type: "User",
+        parent_id: Some("1"),
+        field_name: "profile",
+        args: &empty_args,
+        selection_fingerprint: None,
+    });
 
     cache
         .put(
@@ -324,8 +350,25 @@ async fn query_cache_integrates_with_laravel_cache_ttl_and_tag_invalidation(app:
         ttl: Some(30),
     });
     let generator = CacheKeyAndTagsGenerator::new();
-    let key_a = generator.key(Some("10"), true, "Query", None, "secret", &BTreeMap::new(), None);
-    let key_b = generator.key(Some("20"), true, "Query", None, "secret", &BTreeMap::new(), None);
+    let empty_args = BTreeMap::new();
+    let key_a = generator.key(&CacheKeyParams {
+        user_id: Some("10"),
+        is_private: true,
+        parent_type: "Query",
+        parent_id: None,
+        field_name: "secret",
+        args: &empty_args,
+        selection_fingerprint: None,
+    });
+    let key_b = generator.key(&CacheKeyParams {
+        user_id: Some("20"),
+        is_private: true,
+        parent_type: "Query",
+        parent_id: None,
+        field_name: "secret",
+        args: &empty_args,
+        selection_fingerprint: None,
+    });
 
     let mut tags_a = generator.tags("Query", None, "secret");
     tags_a.push("custom:ten".to_owned());
@@ -462,13 +505,35 @@ async fn cache_directives_cache_key_and_clear_cache_work_end_to_end() {
 
     let cache = QueryCache::default();
     let generator = CacheKeyAndTagsGenerator::new();
+    let empty_args = BTreeMap::new();
 
-    let key_post_1_comments =
-        generator.key(Some("5"), true, "Post", Some("1"), "comments", &BTreeMap::new(), None);
-    let key_post_2_comments =
-        generator.key(Some("5"), true, "Post", Some("2"), "comments", &BTreeMap::new(), None);
-    let key_query_posts =
-        generator.key(None, false, "Query", None, "posts", &BTreeMap::new(), None);
+    let key_post_1_comments = generator.key(&CacheKeyParams {
+        user_id: Some("5"),
+        is_private: true,
+        parent_type: "Post",
+        parent_id: Some("1"),
+        field_name: "comments",
+        args: &empty_args,
+        selection_fingerprint: None,
+    });
+    let key_post_2_comments = generator.key(&CacheKeyParams {
+        user_id: Some("5"),
+        is_private: true,
+        parent_type: "Post",
+        parent_id: Some("2"),
+        field_name: "comments",
+        args: &empty_args,
+        selection_fingerprint: None,
+    });
+    let key_query_posts = generator.key(&CacheKeyParams {
+        user_id: None,
+        is_private: false,
+        parent_type: "Query",
+        parent_id: None,
+        field_name: "posts",
+        args: &empty_args,
+        selection_fingerprint: None,
+    });
 
     cache
         .put(
@@ -700,4 +765,31 @@ async fn cache_control_collector_computes_min_max_age_strictest_scope_and_inheri
         schema.types.get("Node"),
         Some(ExtendedType::Interface(_))
     ));
+}
+
+#[tokio::test]
+async fn query_cache_strict_context_mode_rejects_missing_laravel_context() {
+    let strict_cache = QueryCache::strict(QueryCacheConfig::default());
+    assert_eq!(strict_cache.fallback_mode(), CacheFallbackMode::StrictContext);
+    assert!(strict_cache.is_strict_context());
+
+    let get_err = strict_cache.get::<JsonValue>("missing-ctx-key").await.unwrap_err();
+    assert!(get_err.to_string().contains("strict context mode"));
+
+    let put_err = strict_cache
+        .put("missing-ctx-key", &json!("val"), &[], None)
+        .await
+        .unwrap_err();
+    assert!(put_err.to_string().contains("strict context mode"));
+
+    let toggled = strict_cache.with_strict_context(false);
+    assert_eq!(toggled.fallback_mode(), CacheFallbackMode::AllowInMemoryFallback);
+    toggled
+        .put("ok-key", &json!("val"), &[], None)
+        .await
+        .expect("fallback allowed when strict mode disabled");
+    assert_eq!(
+        toggled.get::<JsonValue>("ok-key").await.unwrap(),
+        Some(json!("val"))
+    );
 }

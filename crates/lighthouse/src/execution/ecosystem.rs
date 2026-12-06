@@ -700,12 +700,3 @@ impl OperationTraceHandle {
 
     pub(crate) fn record_validation(&self, _start_offset_ns: u64, _duration_ns: u64) {}
 }
-
-/// Ensures shared helpers stay cleanly referenced across feature subsets.
-#[allow(dead_code)]
-fn _keep_ecosystem_imports() {
-    let _ = ResolvedValue::Null;
-    let _ = Arc::<ExecutableSchema>::strong_count;
-    #[cfg(any(not(feature = "global-id"), not(feature = "search")))]
-    let _ = arg_set_has_directive;
-}

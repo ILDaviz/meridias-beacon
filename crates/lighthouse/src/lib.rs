@@ -64,8 +64,9 @@ pub use auth::{
 };
 pub use cache::{
     CACHE_DIRECTIVE_SDL, CACHE_KEY_DIRECTIVE_SDL, CLEAR_CACHE_DIRECTIVE_SDL, CacheClearIdSource,
-    CacheDirective, CacheKeyAndTags, CacheKeyAndTagsGenerator, CacheKeyDirective,
-    ClearCacheDirective, QueryCache, extract_parent_cache_key, find_cache_key_field,
+    CacheDirective, CacheFallbackMode, CacheKeyAndTags, CacheKeyAndTagsGenerator, CacheKeyDirective,
+    CacheKeyParams, ClearCacheDirective, QueryCache, extract_parent_cache_key,
+    find_cache_key_field,
 };
 pub use cache_control::{
     CACHE_CONTROL_DIRECTIVE_SDL, CacheControl, CacheControlDirective, CacheControlScope,
@@ -224,9 +225,9 @@ pub mod prelude {
     };
     pub use crate::cache::{
         CACHE_DIRECTIVE_SDL, CACHE_KEY_DIRECTIVE_SDL, CLEAR_CACHE_DIRECTIVE_SDL,
-        CacheClearIdSource, CacheDirective, CacheKeyAndTags, CacheKeyAndTagsGenerator,
-        CacheKeyDirective, ClearCacheDirective, QueryCache, extract_parent_cache_key,
-        find_cache_key_field,
+        CacheClearIdSource, CacheDirective, CacheFallbackMode, CacheKeyAndTags,
+        CacheKeyAndTagsGenerator, CacheKeyDirective, CacheKeyParams, ClearCacheDirective,
+        QueryCache, extract_parent_cache_key, find_cache_key_field,
     };
     pub use crate::cache_control::{
         CACHE_CONTROL_DIRECTIVE_SDL, CacheControl, CacheControlDirective, CacheControlScope,

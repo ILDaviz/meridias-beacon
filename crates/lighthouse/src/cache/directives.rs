@@ -412,8 +412,20 @@ impl ClearCacheDirective {
         args: &BTreeMap<String, JsonValue>,
         result: &ResolvedValue,
     ) -> Result<usize> {
+        self.invalidate_with_strict(cache, generator, args, result, false)
+            .await
+    }
+
+    pub(crate) async fn invalidate_with_strict(
+        &self,
+        cache: &QueryCache,
+        generator: &dyn CacheKeyAndTags,
+        args: &BTreeMap<String, JsonValue>,
+        result: &ResolvedValue,
+        strict_override: bool,
+    ) -> Result<usize> {
         let tags = self.tags_to_flush(generator, args, result);
-        cache.flush_tags(&tags).await
+        cache.flush_tags_with_strict(&tags, strict_override).await
     }
 }
 

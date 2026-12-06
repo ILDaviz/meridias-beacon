@@ -5,6 +5,7 @@ use apollo_compiler::executable::Field;
 
 use crate::error::{LighthouseError, Result};
 
+use super::OrmResolveParams;
 use crate::execution::arguments::ArgumentSet;
 use crate::execution::context::GraphQLContext;
 use crate::execution::schema::{ArgumentMap, ExecutableSchema, QueryAuthContext};
@@ -53,37 +54,31 @@ pub(super) async fn resolve_first_directive(
     )))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_count_directive(
-    _schema: &ExecutableSchema,
-    _parent_type: &str,
-    field: &Field,
     _count_dir: &Directive,
-    _parent: &ResolvedValue,
-    _argument_set: &ArgumentSet,
-    _args: &ArgumentMap,
-    _query_auth: &QueryAuthContext,
+    params: OrmResolveParams<'_>,
 ) -> Result<ResolvedValue> {
+    let _ = (
+        params.schema,
+        params.parent_type,
+        params.parent,
+        params.argument_set,
+        params.args,
+        params.query_auth,
+    );
     Err(LighthouseError::directive(format!(
         "@count on field `{}` requires the `database` feature on `lighthouse`",
-        field.name
+        params.field.name
     )))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_aggregate_directive(
-    _schema: &ExecutableSchema,
-    _parent_type: &str,
-    field: &Field,
     _agg_dir: &Directive,
-    _parent: &ResolvedValue,
-    _argument_set: &ArgumentSet,
-    _args: &ArgumentMap,
-    _query_auth: &QueryAuthContext,
+    params: OrmResolveParams<'_>,
 ) -> Result<ResolvedValue> {
     Err(LighthouseError::directive(format!(
         "@aggregate on field `{}` requires the `database` feature on `lighthouse`",
-        field.name
+        params.field.name
     )))
 }
 
@@ -130,17 +125,10 @@ pub(super) async fn try_resolve_mutation_directive(
     Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn try_resolve_relation_directive(
-    _schema: &ExecutableSchema,
-    _parent_type: &str,
-    field: &Field,
-    _parent: &ResolvedValue,
-    _argument_set: &ArgumentSet,
-    _args: &ArgumentMap,
-    _query_auth: &QueryAuthContext,
+    params: OrmResolveParams<'_>,
 ) -> Result<Option<ResolvedValue>> {
-    if let Some(rel_dir) = field.definition.directives.iter().find(|d| {
+    if let Some(rel_dir) = params.field.definition.directives.iter().find(|d| {
         matches!(
             d.name.as_str(),
             "belongsTo"
@@ -158,7 +146,7 @@ pub(super) async fn try_resolve_relation_directive(
     }) {
         return Err(LighthouseError::directive(format!(
             "@{} on field `{}` requires the `database` feature on `lighthouse`",
-            rel_dir.name, field.name
+            rel_dir.name, params.field.name
         )));
     }
     Ok(None)

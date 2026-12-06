@@ -1,4 +1,4 @@
-//! ORM bridge and adapters over `laravel::model` (`laravel-rust 0.1.4`).
+//! ORM bridge and adapters over `laravel::model` (`laravel-rust 0.2.0`).
 //!
 //! Provides:
 //! - Enriched [`GraphQLModel`] trait (table, primary key, connection, columns, writable columns,
@@ -10,6 +10,7 @@
 //! - [`bind`] implementing `@bind` (`BindDirective`, `BindDefinition`, `ModelBinding`,
 //!   `PendingBinding`, and `bind::validation`).
 
+pub mod adapter;
 pub mod batch_loader;
 pub mod bind;
 pub mod filters;
@@ -20,7 +21,9 @@ pub mod nested;
 pub mod registry;
 pub mod relations;
 pub mod soft_deletes;
+mod writes;
 
+pub use adapter::ModelAdapter;
 pub use batch_loader::{BatchKey, BatchLoaderRegistry, RelationBatchLoader};
 pub use bind::{
     BIND_DIRECTIVE_SDL, BindDefinition, BindDirective, ModelBinding, PendingBinding,
@@ -36,7 +39,7 @@ pub use model::{
     AggregateFunction, ArgScopeFn, BoxedBuilder, BuilderFn, BuilderRegistration, ColumnDescriptor,
     ErasedBuilderCallback, ErasedBuilderFn, ErasedGlobalScopeCallback, ErasedGlobalScopeFn,
     ErasedModel, ErasedScopeCallback, ErasedScopeFn, GlobalScopeFn, GlobalScopeRegistration,
-    GraphQLModel, ModelAdapter, RelationDescriptor, RelationKind, ScopeFn, ScopeRegistration,
+    GraphQLModel, RelationDescriptor, RelationKind, ScopeFn, ScopeRegistration,
     apply_erased_arg_scope, apply_erased_builder, apply_erased_global_scope, apply_erased_scope,
     erase_builder_closure, erase_global_scope_closure, erase_scope_closure,
 };

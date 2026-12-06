@@ -21,7 +21,7 @@
 Enable the `subscriptions` feature on `lighthouse` (and `reverb` on `laravel-rust` when using Laravel Reverb):
 
 ```toml
-laravel-rust = { version = "0.1.4", default-features = false, features = ["database-sqlite", "reverb"] }
+laravel-rust = { version = "0.2.0", default-features = false, features = ["database-sqlite", "reverb"] }
 lighthouse = { version = "0.1.0", default-features = false, features = ["database-sqlite", "subscriptions"] }
 ```
 

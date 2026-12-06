@@ -9,6 +9,25 @@ use crate::execution::ResolveInfo;
 
 const DEFAULT_KEY_PREFIX: &str = "lighthouse:cache";
 
+/// Input parameters for [`CacheKeyAndTags::key`].
+#[derive(Debug, Clone, Copy)]
+pub struct CacheKeyParams<'a> {
+    /// Authenticated user identifier used to isolate private entries (`None` for guests).
+    pub user_id: Option<&'a str>,
+    /// Whether the cached field is scoped per-user (`@cache(private: true)`).
+    pub is_private: bool,
+    /// GraphQL parent type name (e.g. `"Query"` or `"Post"`).
+    pub parent_type: &'a str,
+    /// Optional parent instance identifier resolved via `@cacheKey`.
+    pub parent_id: Option<&'a str>,
+    /// GraphQL field name being cached.
+    pub field_name: &'a str,
+    /// Canonicalized coerced arguments map for the field.
+    pub args: &'a BTreeMap<String, JsonValue>,
+    /// Optional deterministic fingerprint of requested child selections.
+    pub selection_fingerprint: Option<&'a str>,
+}
+
 /// Contract for generating deterministic cache keys and invalidation tags for
 /// cached GraphQL field resolutions.
 ///
@@ -18,17 +37,7 @@ pub trait CacheKeyAndTags: Send + Sync + fmt::Debug {
     /// Generates a deterministic cache key incorporating scope (`private:<user_id>` vs `"public"`),
     /// parent type, optional parent ID (`@cacheKey`), field name, canonical arguments, and
     /// selection-set fingerprint.
-    #[allow(clippy::too_many_arguments)]
-    fn key(
-        &self,
-        user_id: Option<&str>,
-        is_private: bool,
-        parent_type: &str,
-        parent_id: Option<&str>,
-        field_name: &str,
-        args: &BTreeMap<String, JsonValue>,
-        selection_fingerprint: Option<&str>,
-    ) -> String;
+    fn key(&self, params: &CacheKeyParams<'_>) -> String;
 
     /// Generates the cache tag identifying a parent type (or specific parent instance when
     /// `parent_id` is `Some`).
@@ -140,31 +149,22 @@ impl CacheKeyAndTagsGenerator {
     ) -> String {
         let sel = Self::selection_fingerprint(&info.selection_fields);
         let sel_opt = (!sel.is_empty()).then_some(sel.as_str());
-        self.key(
-            info.context.user_id(),
+        self.key(&CacheKeyParams {
+            user_id: info.context.user_id(),
             is_private,
-            &info.parent_type,
+            parent_type: &info.parent_type,
             parent_id,
-            &info.field_name,
-            &info.args,
-            sel_opt,
-        )
+            field_name: &info.field_name,
+            args: &info.args,
+            selection_fingerprint: sel_opt,
+        })
     }
 }
 
 impl CacheKeyAndTags for CacheKeyAndTagsGenerator {
-    fn key(
-        &self,
-        user_id: Option<&str>,
-        is_private: bool,
-        parent_type: &str,
-        parent_id: Option<&str>,
-        field_name: &str,
-        args: &BTreeMap<String, JsonValue>,
-        selection_fingerprint: Option<&str>,
-    ) -> String {
-        let scope_segment = if is_private {
-            match user_id.filter(|id| !id.is_empty()) {
+    fn key(&self, params: &CacheKeyParams<'_>) -> String {
+        let scope_segment = if params.is_private {
+            match params.user_id.filter(|id| !id.is_empty()) {
                 Some(uid) => format!("private:user:{}", encode_segment(uid)),
                 None => "private:guest".to_owned(),
             }
@@ -172,15 +172,15 @@ impl CacheKeyAndTags for CacheKeyAndTagsGenerator {
             "public".to_owned()
         };
 
-        let parent_id_segment = match parent_id.filter(|id| !id.is_empty()) {
+        let parent_id_segment = match params.parent_id.filter(|id| !id.is_empty()) {
             Some(id) => format!("id:{}", encode_segment(id)),
             None => "none".to_owned(),
         };
 
-        let canonical_args = Self::canonicalize_args(args);
+        let canonical_args = Self::canonicalize_args(params.args);
         let args_hash = fnv1a_128_hex(canonical_args.as_bytes());
 
-        let selection_hash = match selection_fingerprint.filter(|s| !s.is_empty()) {
+        let selection_hash = match params.selection_fingerprint.filter(|s| !s.is_empty()) {
             Some(sel) => fnv1a_128_hex(sel.as_bytes()),
             None => "none".to_owned(),
         };
@@ -189,9 +189,9 @@ impl CacheKeyAndTags for CacheKeyAndTagsGenerator {
             "{}:{}:{}:{}:{}:{}:{}",
             self.prefix,
             scope_segment,
-            encode_segment(parent_type),
+            encode_segment(params.parent_type),
             parent_id_segment,
-            encode_segment(field_name),
+            encode_segment(params.field_name),
             args_hash,
             selection_hash,
         )

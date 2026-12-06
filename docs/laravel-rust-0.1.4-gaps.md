@@ -1,6 +1,30 @@
-# Audit API `laravel-rust = "0.1.4"` & Adapter `lighthouse::orm`
+# Audit API `laravel-rust = "0.1.4"` → `"0.2.0"` & Adapter `lighthouse::orm`
 
-> Risultato della verifica sul codice reale di `laravel-rust 0.1.4` e `laravel-rust-database 0.1.4` condotta nella **Milestone 0.5 (Vertical Slice / Spike ORM)** rispetto ai requisiti di `TODO.md` (Milestone 0.5 e Fasi 5–7).
+> Risultato della verifica sul codice reale di `laravel-rust 0.1.4` (Milestone 0.5) e aggiornamento alla verifica condotta su `laravel-rust 0.2.0` (hardening & upgrade).
+
+---
+
+## 0. Aggiornamento `laravel-rust = "0.2.0"` (Stato Gap & Cambiamenti)
+
+L'upgrade da `0.1.4` a `0.2.0` introduce miglioramenti architetturali, sicurezza sulle connessioni/input e nuove garanzie ORM, ma **mantiene invariati i gap strutturali di `#[model]`** su cui poggiano gli adapter di `lighthouse::orm`:
+
+| Area / Gap `0.1.4` | Stato in `laravel-rust 0.2.0` | Impatto su `lighthouse` |
+| :--- | :--- | :--- |
+| **`laravel::db::migrations!`** *(breaking)* | Spostata da expression macro (`migrations!("dir")`) a macro a livello di modulo (`migrations!(fn migrations = "dir");`). | Nessun impatto diretto in `lighthouse` / `blog-api` (non invocata internamente); documentato per le app utente. |
+| **Sticky connections & `first_or_create` / `update_or_create`** | `ConnectionConfig::sticky` ora ha default **`true`**; `first_or_create` e `update_or_create` fissano la lookup iniziale sulla connessione di scrittura. | Riduce il lag replica nelle mutazioni GraphQL seguite da riletture nello stesso request scope. |
+| **Relazioni `of_many` & `ModelKey::AGGREGATES`** | `of_many` usa subquery raggruppate non correlate; `ModelKey::AGGREGATES: bool` (`false` per `Uuid`). | Compatibile senza modifiche; migliora le prestazioni di `@hasOne` / `latest_of_many`. |
+| **Guard su `truncate()`** | `Builder::truncate()` ora rifiuta query con `filter`, `join`, `having`, `order`, `limit` o `offset`. | Nessun impatto su `lighthouse::orm`. |
+| **Validazione & Limiti HTTP (`InputNumber`)** | Aggiunto `InputNumber` (`InputValue::as_number()`, `RuleValue`); budget cumulativo sulle chiavi JSON (`10x LimitBody`); limite `256 KB` sui payload `ValidationError`; rimosso `laravel_http::view::json_value`. | `lighthouse::validation` e `http` non usano `json_value` né `InputNumber` direttamente (operano su `serde_json::Value`). |
+| **Zero `Decimal` con scala positiva** | `Decimal` zero preserva la scala (es. `"0.00"` invece di `"0"`). | Nessuna rottura nei test esistenti; serializzazione coerente con i tipi SQL. |
+| **Meilisearch `Null` filters (`laravel_search`)** | `Operator::Eq` / `Operator::Ne` con `Json::Null` generano `IS NULL` / `IS NOT NULL`. | Migliora la fedeltà di `@search` su driver Meilisearch. |
+| **Soft Deletes (`#[model]`, `@trashed`, `@restore`, `@forceDelete`)** | **Ancora assenti** in `#[model]` / `Builder<M>` (presente solo `Blueprint::soft_deletes()`). | `lighthouse::orm` mantiene `GraphQLModel::soft_delete_column()`, `Trashed`, `@restore` e `@forceDelete`. |
+| **Scritture dinamiche (`@create`, `@update`, `@upsert`)** | `create!` / `update!` restano macro statiche su struct literal; `Assignments<M>` resta `pub(crate)`. | `lighthouse::orm` mantiene gli adapter `Values` dinamici + reload modello. |
+| **Eager loading dinamico & Scope runtime (`Builder::with("rel")`, `@scope`)** | `Builder::with` accetta solo la funzione tipizzata; nessun registry runtime degli scope su `Meta<M>`. | `lighthouse::orm` mantiene `RelationLoader` e `ScopeRegistry` via `inventory`. |
+
+Inoltre, durante l'hardening su `0.2.0`, `lighthouse` ha sostituito le implementazioni manuali con i crate standard Rust:
+- `base64 = "0.22"` (per `orm/mutations.rs`, `pagination/cursor.rs`, `global_id/mod.rs`, `tracing/federated.rs`)
+- `sha2 = "0.10"` e `hmac = "0.12"` (feature `subscriptions`, per `ReverbBroadcaster`)
+- `prost = "0.14"` (feature `tracing`, per encoding `ftv1` protobuf `apollo.reporting.Trace`)
 
 ---
 

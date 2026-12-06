@@ -1,6 +1,6 @@
 # lighthouse-rust
 
-An SDL-first GraphQL server framework for [Laravel for Rust](https://laravel.com/rust) (`laravel-rust = "0.1.4"`), inspired by [`nuwave/lighthouse`](https://github.com/nuwave/lighthouse).
+An SDL-first GraphQL server framework for [Laravel for Rust](https://laravel.com/rust) (`laravel-rust = "0.2.0"`), inspired by [`nuwave/lighthouse`](https://github.com/nuwave/lighthouse).
 
 `lighthouse-rust` pairs a native schema-first GraphQL engine (built on `apollo-compiler` and Tokio) with Laravel Rust's `ServiceProvider`, `#[model]` ORM, `#[policy]` authorization, validation rules, Reverb broadcasting, caching, queues, and console CLI.
 
@@ -23,7 +23,7 @@ edition = "2024"
 rust-version = "1.99"
 
 [dependencies]
-laravel-rust = { version = "0.1.4", default-features = false, features = ["database-sqlite"] }
+laravel-rust = { version = "0.2.0", default-features = false, features = ["database-sqlite"] }
 lighthouse = { version = "0.1.0", default-features = false, features = ["database-sqlite"] }
 serde_json = "1"
 ```

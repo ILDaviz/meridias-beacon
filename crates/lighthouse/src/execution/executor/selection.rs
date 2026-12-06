@@ -22,7 +22,9 @@ use crate::orm::BatchLoaderRegistry;
 
 use super::BoxExecFuture;
 use super::inputs::prepare_field_arguments;
-use super::middleware::{check_throttle_and_validation, execute_resolved_field_pipeline};
+use super::middleware::{
+    FieldPipelineParams, check_throttle_and_validation, execute_resolved_field_pipeline,
+};
 use crate::execution::arguments::ast_value_to_json;
 use crate::execution::auth_cache::{
     apply_cache_control_for_cached_selection, apply_field_cache_control, apply_type_cache_control,
@@ -35,26 +37,52 @@ use crate::execution::introspection::{is_ast_element_visible, is_schema_element_
 use crate::execution::schema::{ExecutableSchema, directive_string_arg};
 use crate::execution::value::ResolvedValue;
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct SelectionExecutionParams<'a> {
+    pub(super) schema: &'a ExecutableSchema,
+    pub(super) doc: &'a Valid<ExecutableDocument>,
+    pub(super) selection_set: &'a SelectionSet,
+    pub(super) parent: &'a ResolvedValue,
+    pub(super) variables: &'a JsonMap<String, JsonValue>,
+    pub(super) introspection_root_fields: &'a JsonMap<String, JsonValue>,
+    pub(super) context: &'a Arc<dyn GraphQLContext>,
+    pub(super) path: Vec<JsonValue>,
+    pub(super) error_pool: &'a ErrorPool,
+    pub(super) cache_control: Option<&'a CacheControl>,
+    pub(super) parent_max_age: Option<u64>,
+    #[cfg(feature = "database")]
+    pub(super) batch_registry: Option<&'a BatchLoaderRegistry>,
+    #[cfg(feature = "defer")]
+    pub(super) deferred_tasks: Option<&'a mut Vec<crate::defer::DeferredTask>>,
+    pub(super) broadcast_root: Option<&'a JsonValue>,
+    pub(super) trace: Option<&'a OperationTraceHandle>,
+    pub(super) debug: bool,
+}
+
 pub(super) fn execute_selection_set<'a>(
-    schema: &'a ExecutableSchema,
-    doc: &'a Valid<ExecutableDocument>,
-    selection_set: &'a SelectionSet,
-    parent: &'a ResolvedValue,
-    variables: &'a JsonMap<String, JsonValue>,
-    introspection_root_fields: &'a JsonMap<String, JsonValue>,
-    context: &'a Arc<dyn GraphQLContext>,
-    path: Vec<JsonValue>,
-    error_pool: &'a ErrorPool,
-    cache_control: Option<&'a CacheControl>,
-    parent_max_age: Option<u64>,
-    #[cfg(feature = "database")] batch_registry: Option<&'a BatchLoaderRegistry>,
-    #[cfg(feature = "defer")] mut deferred_tasks: Option<&'a mut Vec<crate::defer::DeferredTask>>,
-    broadcast_root: Option<&'a JsonValue>,
-    trace: Option<&'a OperationTraceHandle>,
-    debug: bool,
+    params: SelectionExecutionParams<'a>,
 ) -> BoxExecFuture<'a, JsonValue> {
     Box::pin(async move {
+        let SelectionExecutionParams {
+            schema,
+            doc,
+            selection_set,
+            parent,
+            variables,
+            introspection_root_fields,
+            context,
+            path,
+            error_pool,
+            cache_control,
+            parent_max_age,
+            #[cfg(feature = "database")]
+            batch_registry,
+            #[cfg(feature = "defer")]
+            mut deferred_tasks,
+            broadcast_root,
+            trace,
+            debug,
+        } = params;
+
         let runtime_type = match resolve_runtime_type(schema, &selection_set.ty, parent).await {
             Ok(ty) => ty,
             Err(err) => {
@@ -101,15 +129,17 @@ pub(super) fn execute_selection_set<'a>(
                 && let Some(tasks_out) = deferred_tasks.as_deref_mut()
             {
                 crate::execution::async_subscriptions::schedule_deferred_specs(
-                    schema,
-                    doc,
-                    parent,
-                    &runtime_type,
-                    variables,
-                    context,
-                    &path,
-                    deferred_specs,
-                    debug,
+                    crate::execution::async_subscriptions::DeferredScheduleParams {
+                        schema,
+                        doc,
+                        parent,
+                        runtime_type: &runtime_type,
+                        variables,
+                        context,
+                        path: &path,
+                        specs: deferred_specs,
+                        debug,
+                    },
                     tasks_out,
                 );
             }
@@ -144,26 +174,28 @@ pub(super) fn execute_selection_set<'a>(
         let mut map = JsonMap::new();
         for field in &fields {
             execute_single_field_into_map(
-                schema,
-                doc,
-                &selection_set.ty,
-                &runtime_type,
-                field,
-                parent,
-                variables,
-                introspection_root_fields,
-                context,
-                &path,
-                error_pool,
-                cache_control,
-                type_max_age,
-                #[cfg(feature = "database")]
-                batch_registry,
-                #[cfg(feature = "defer")]
-                deferred_tasks.as_deref_mut(),
-                broadcast_root,
-                trace,
-                debug,
+                SingleFieldExecParams {
+                    schema,
+                    doc,
+                    parent_selection_ty: &selection_set.ty,
+                    runtime_type: &runtime_type,
+                    field,
+                    parent,
+                    variables,
+                    introspection_root_fields,
+                    context,
+                    path: &path,
+                    error_pool,
+                    cache_control,
+                    type_max_age,
+                    #[cfg(feature = "database")]
+                    batch_registry,
+                    #[cfg(feature = "defer")]
+                    deferred_tasks: deferred_tasks.as_deref_mut(),
+                    broadcast_root,
+                    trace,
+                    debug,
+                },
                 &mut map,
             )
             .await;
@@ -173,28 +205,55 @@ pub(super) fn execute_selection_set<'a>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(in crate::execution) struct SingleFieldExecParams<'a> {
+    pub(in crate::execution) schema: &'a ExecutableSchema,
+    pub(in crate::execution) doc: &'a Valid<ExecutableDocument>,
+    pub(in crate::execution) parent_selection_ty: &'a NamedType,
+    pub(in crate::execution) runtime_type: &'a str,
+    pub(in crate::execution) field: &'a Field,
+    pub(in crate::execution) parent: &'a ResolvedValue,
+    pub(in crate::execution) variables: &'a JsonMap<String, JsonValue>,
+    pub(in crate::execution) introspection_root_fields: &'a JsonMap<String, JsonValue>,
+    pub(in crate::execution) context: &'a Arc<dyn GraphQLContext>,
+    pub(in crate::execution) path: &'a [JsonValue],
+    pub(in crate::execution) error_pool: &'a ErrorPool,
+    pub(in crate::execution) cache_control: Option<&'a CacheControl>,
+    pub(in crate::execution) type_max_age: Option<u64>,
+    #[cfg(feature = "database")]
+    pub(in crate::execution) batch_registry: Option<&'a BatchLoaderRegistry>,
+    #[cfg(feature = "defer")]
+    pub(in crate::execution) deferred_tasks: Option<&'a mut Vec<crate::defer::DeferredTask>>,
+    pub(in crate::execution) broadcast_root: Option<&'a JsonValue>,
+    pub(in crate::execution) trace: Option<&'a OperationTraceHandle>,
+    pub(in crate::execution) debug: bool,
+}
+
 pub(in crate::execution) async fn execute_single_field_into_map(
-    schema: &ExecutableSchema,
-    doc: &Valid<ExecutableDocument>,
-    parent_selection_ty: &NamedType,
-    runtime_type: &str,
-    field: &Field,
-    parent: &ResolvedValue,
-    variables: &JsonMap<String, JsonValue>,
-    introspection_root_fields: &JsonMap<String, JsonValue>,
-    context: &Arc<dyn GraphQLContext>,
-    path: &[JsonValue],
-    error_pool: &ErrorPool,
-    cache_control: Option<&CacheControl>,
-    type_max_age: Option<u64>,
-    #[cfg(feature = "database")] batch_registry: Option<&BatchLoaderRegistry>,
-    #[cfg(feature = "defer")] deferred_tasks: Option<&mut Vec<crate::defer::DeferredTask>>,
-    broadcast_root: Option<&JsonValue>,
-    trace: Option<&OperationTraceHandle>,
-    debug: bool,
+    params: SingleFieldExecParams<'_>,
     map: &mut JsonMap<String, JsonValue>,
 ) {
+    let SingleFieldExecParams {
+        schema,
+        doc,
+        parent_selection_ty,
+        runtime_type,
+        field,
+        parent,
+        variables,
+        introspection_root_fields,
+        context,
+        path,
+        error_pool,
+        cache_control,
+        type_max_age,
+        #[cfg(feature = "database")]
+        batch_registry,
+        #[cfg(feature = "defer")]
+        deferred_tasks,
+        broadcast_root,
+        trace,
+        debug,
+    } = params;
     let response_key = field.response_key().as_str().to_owned();
     let mut field_path = path.to_vec();
     field_path.push(JsonValue::String(response_key.clone()));
@@ -310,7 +369,11 @@ pub(in crate::execution) async fn execute_single_field_into_map(
     };
 
     if let Some(ref cache_entry) = prepared_cache {
-        match schema.query_cache().get::<JsonValue>(&cache_entry.key).await {
+        match schema
+            .query_cache()
+            .get_with_strict::<JsonValue>(&cache_entry.key, !debug)
+            .await
+        {
             Ok(Some(cached_json)) => {
                 if !field.selection_set.selections.is_empty() {
                     apply_cache_control_for_cached_selection(
@@ -335,7 +398,7 @@ pub(in crate::execution) async fn execute_single_field_into_map(
         }
     }
 
-    let resolve_fut = execute_resolved_field_pipeline(
+    let resolve_fut = execute_resolved_field_pipeline(FieldPipelineParams {
         schema,
         parent_selection_ty,
         runtime_type,
@@ -344,14 +407,15 @@ pub(in crate::execution) async fn execute_single_field_into_map(
         variables,
         argument_set,
         args,
-        pre_auth.query_auth,
-        pre_auth.auth_user.as_ref(),
+        query_auth: pre_auth.query_auth,
+        pre_auth_user: pre_auth.auth_user.as_ref(),
         context,
-        &field_path,
+        field_path: &field_path,
         #[cfg(feature = "database")]
         batch_registry,
         broadcast_root,
-    );
+        debug,
+    });
 
     #[cfg(feature = "tracing")]
     let resolved_res = {
@@ -447,15 +511,15 @@ pub(in crate::execution) async fn execute_single_field_into_map(
     }
 
     let err_before = error_pool.len();
-    let completed = complete_value(
+    let completed = complete_value(CompleteValueParams {
         schema,
         doc,
-        runtime_type,
+        parent_type: runtime_type,
         field,
-        &resolved,
+        value: &resolved,
         variables,
         context,
-        field_path.clone(),
+        path: field_path.clone(),
         error_pool,
         cache_control,
         field_max_age,
@@ -466,7 +530,7 @@ pub(in crate::execution) async fn execute_single_field_into_map(
         broadcast_root,
         trace,
         debug,
-    )
+    })
     .await;
 
     if let Some(ref cache_entry) = prepared_cache
@@ -478,6 +542,7 @@ pub(in crate::execution) async fn execute_single_field_into_map(
             cache_entry,
             &resolved,
             &completed,
+            !debug,
         )
         .await
     {
@@ -489,8 +554,7 @@ pub(in crate::execution) async fn execute_single_field_into_map(
     map.insert(response_key, completed);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn complete_value<'a>(
+struct CompleteValueParams<'a> {
     schema: &'a ExecutableSchema,
     doc: &'a Valid<ExecutableDocument>,
     parent_type: &'a str,
@@ -502,13 +566,38 @@ fn complete_value<'a>(
     error_pool: &'a ErrorPool,
     cache_control: Option<&'a CacheControl>,
     field_max_age: Option<u64>,
-    #[cfg(feature = "database")] batch_registry: Option<&'a BatchLoaderRegistry>,
-    #[cfg(feature = "defer")] mut deferred_tasks: Option<&'a mut Vec<crate::defer::DeferredTask>>,
+    #[cfg(feature = "database")]
+    batch_registry: Option<&'a BatchLoaderRegistry>,
+    #[cfg(feature = "defer")]
+    deferred_tasks: Option<&'a mut Vec<crate::defer::DeferredTask>>,
     broadcast_root: Option<&'a JsonValue>,
     trace: Option<&'a OperationTraceHandle>,
     debug: bool,
-) -> BoxExecFuture<'a, JsonValue> {
+}
+
+fn complete_value<'a>(params: CompleteValueParams<'a>) -> BoxExecFuture<'a, JsonValue> {
     Box::pin(async move {
+        let CompleteValueParams {
+            schema,
+            doc,
+            parent_type,
+            field,
+            value,
+            variables,
+            context,
+            path,
+            error_pool,
+            cache_control,
+            field_max_age,
+            #[cfg(feature = "database")]
+            batch_registry,
+            #[cfg(feature = "defer")]
+            mut deferred_tasks,
+            broadcast_root,
+            trace,
+            debug,
+        } = params;
+
         match value {
             ResolvedValue::Null => JsonValue::Null,
             ResolvedValue::List(items) => {
@@ -516,26 +605,26 @@ fn complete_value<'a>(
                 for (idx, item) in items.iter().enumerate() {
                     let mut item_path = path.clone();
                     item_path.push(JsonValue::from(idx));
-                    let completed = complete_value(
+                    let completed = complete_value(CompleteValueParams {
                         schema,
                         doc,
                         parent_type,
                         field,
-                        item,
+                        value: item,
                         variables,
                         context,
-                        item_path,
+                        path: item_path,
                         error_pool,
                         cache_control,
                         field_max_age,
                         #[cfg(feature = "database")]
                         batch_registry,
                         #[cfg(feature = "defer")]
-                        deferred_tasks.as_deref_mut(),
+                        deferred_tasks: deferred_tasks.as_deref_mut(),
                         broadcast_root,
                         trace,
                         debug,
-                    )
+                    })
                     .await;
                     out.push(completed);
                 }
@@ -545,18 +634,18 @@ fn complete_value<'a>(
                 if !field.selection_set.selections.is_empty() =>
             {
                 let empty_intro = JsonMap::new();
-                execute_selection_set(
+                execute_selection_set(SelectionExecutionParams {
                     schema,
                     doc,
-                    &field.selection_set,
-                    value,
+                    selection_set: &field.selection_set,
+                    parent: value,
                     variables,
-                    &empty_intro,
+                    introspection_root_fields: &empty_intro,
                     context,
                     path,
                     error_pool,
                     cache_control,
-                    field_max_age,
+                    parent_max_age: field_max_age,
                     #[cfg(feature = "database")]
                     batch_registry,
                     #[cfg(feature = "defer")]
@@ -564,34 +653,45 @@ fn complete_value<'a>(
                     broadcast_root,
                     trace,
                     debug,
-                )
+                })
                 .await
             }
-            leaf => serialize_leaf_value(
+            leaf => serialize_leaf_value(LeafSerializeParams {
                 schema,
                 parent_type,
                 field,
-                leaf,
+                value: leaf,
                 path,
                 doc,
                 error_pool,
                 debug,
-            ),
+            }),
         }
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn serialize_leaf_value(
-    schema: &ExecutableSchema,
-    parent_type: &str,
-    field: &Field,
-    value: &ResolvedValue,
+struct LeafSerializeParams<'a> {
+    schema: &'a ExecutableSchema,
+    parent_type: &'a str,
+    field: &'a Field,
+    value: &'a ResolvedValue,
     path: Vec<JsonValue>,
-    doc: &ExecutableDocument,
-    error_pool: &ErrorPool,
+    doc: &'a ExecutableDocument,
+    error_pool: &'a ErrorPool,
     debug: bool,
-) -> JsonValue {
+}
+
+fn serialize_leaf_value(params: LeafSerializeParams<'_>) -> JsonValue {
+    let LeafSerializeParams {
+        schema,
+        parent_type,
+        field,
+        value,
+        path,
+        doc,
+        error_pool,
+        debug,
+    } = params;
     let inner_type_name = field.ty().inner_named_type().as_str();
     let raw_json = match schema.schema().types.get(inner_type_name) {
         Some(ExtendedType::Scalar(_)) => {

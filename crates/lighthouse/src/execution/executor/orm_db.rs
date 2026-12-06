@@ -10,11 +10,15 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::error::{LighthouseError, Result};
 use crate::orm::{
-    AggregateFunction, BatchLoaderRegistry, ErasedModel, ExistenceAction,
-    ModifyModelExistenceDirective, ResolveNested, TransactionalMutations,
+    AggregateFunction, ErasedModel, ExistenceAction, ModifyModelExistenceDirective, ResolveNested,
+    TransactionalMutations,
 };
 
+use super::OrmResolveParams;
 use crate::execution::arguments::ArgumentSet;
+use crate::execution::batching::{
+    RelationAggregateParams, RelationCountParams, RelationResolveParams,
+};
 use crate::execution::context::GraphQLContext;
 use crate::execution::schema::{
     ArgumentMap, ExecutableSchema, QueryAuthContext, directive_bool_arg,
@@ -144,31 +148,35 @@ pub(super) async fn resolve_first_directive(
     Ok(row.map_or(ResolvedValue::Null, ResolvedValue::Object))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_count_directive(
-    schema: &ExecutableSchema,
-    parent_type: &str,
-    field: &Field,
     count_dir: &Directive,
-    parent: &ResolvedValue,
-    argument_set: &ArgumentSet,
-    args: &ArgumentMap,
-    query_auth: &QueryAuthContext,
-    batch_registry: Option<&BatchLoaderRegistry>,
+    params: OrmResolveParams<'_>,
 ) -> Result<ResolvedValue> {
+    let OrmResolveParams {
+        schema,
+        parent_type,
+        field,
+        parent,
+        argument_set,
+        args,
+        query_auth,
+        batch_registry,
+    } = params;
     if let Some(relation_name) = directive_string_arg(count_dir, "relation")
         && directive_string_arg(count_dir, "model").is_none()
     {
         return crate::execution::batching::resolve_relation_count_directive(
-            schema,
-            parent_type,
-            field,
-            &relation_name,
-            parent,
-            argument_set,
-            args,
-            batch_registry,
-            Some(query_auth),
+            RelationCountParams {
+                schema,
+                graphql_parent_type: parent_type,
+                field,
+                relation_name: &relation_name,
+                parent,
+                argument_set,
+                args,
+                batch_registry,
+                query_auth: Some(query_auth),
+            },
         )
         .await;
     }
@@ -186,18 +194,20 @@ pub(super) async fn resolve_count_directive(
     Ok(ResolvedValue::from_json(JsonValue::from(count)))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_aggregate_directive(
-    schema: &ExecutableSchema,
-    parent_type: &str,
-    field: &Field,
     agg_dir: &Directive,
-    parent: &ResolvedValue,
-    argument_set: &ArgumentSet,
-    args: &ArgumentMap,
-    query_auth: &QueryAuthContext,
-    batch_registry: Option<&BatchLoaderRegistry>,
+    params: OrmResolveParams<'_>,
 ) -> Result<ResolvedValue> {
+    let OrmResolveParams {
+        schema,
+        parent_type,
+        field,
+        parent,
+        argument_set,
+        args,
+        query_auth,
+        batch_registry,
+    } = params;
     let column = directive_string_arg(agg_dir, "column").ok_or_else(|| {
         LighthouseError::directive(format!(
             "@aggregate on field `{}` requires a `column` argument",
@@ -216,17 +226,19 @@ pub(super) async fn resolve_aggregate_directive(
         && directive_string_arg(agg_dir, "model").is_none()
     {
         return crate::execution::batching::resolve_relation_aggregate_directive(
-            schema,
-            parent_type,
-            field,
-            &relation_name,
-            function,
-            &column,
-            parent,
-            argument_set,
-            args,
-            batch_registry,
-            Some(query_auth),
+            RelationAggregateParams {
+                schema,
+                graphql_parent_type: parent_type,
+                field,
+                relation_name: &relation_name,
+                function,
+                column: &column,
+                parent,
+                argument_set,
+                args,
+                batch_registry,
+                query_auth: Some(query_auth),
+            },
         )
         .await;
     }
@@ -373,34 +385,36 @@ pub(super) async fn try_resolve_mutation_directive(
     Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn try_resolve_relation_directive(
-    schema: &ExecutableSchema,
-    parent_type: &str,
-    field: &Field,
-    parent: &ResolvedValue,
-    argument_set: &ArgumentSet,
-    args: &ArgumentMap,
-    batch_registry: Option<&BatchLoaderRegistry>,
-    query_auth: &QueryAuthContext,
+    params: OrmResolveParams<'_>,
 ) -> Result<Option<ResolvedValue>> {
+    let OrmResolveParams {
+        schema,
+        parent_type,
+        field,
+        parent,
+        argument_set,
+        args,
+        query_auth,
+        batch_registry,
+    } = params;
     let Some((rel_dir, rel_kind)) =
         crate::execution::batching::find_relation_directive(&field.definition.directives)
     else {
         return Ok(None);
     };
-    crate::execution::batching::resolve_relation_directive(
+    crate::execution::batching::resolve_relation_directive(RelationResolveParams {
         schema,
-        parent_type,
+        graphql_parent_type: parent_type,
         field,
         rel_dir,
-        rel_kind,
+        kind: rel_kind,
         parent,
         argument_set,
         args,
         batch_registry,
-        Some(query_auth),
-    )
+        query_auth: Some(query_auth),
+    })
     .await
     .map(Some)
 }

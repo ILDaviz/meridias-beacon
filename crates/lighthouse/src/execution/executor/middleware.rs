@@ -23,8 +23,7 @@ use crate::error::{LighthouseError, Result};
 use crate::orm::{BatchLoaderRegistry, ModelBinding, resolve_bindings};
 use crate::validation::{ThrottleContext, ThrottleDirective};
 
-use super::BoxExecFuture;
-use super::orm_resolvers;
+use super::{BoxExecFuture, OrmResolveParams, orm_resolvers};
 use crate::execution::arguments::ArgumentSet;
 use crate::execution::auth_cache::{
     enforce_can_resolved, invalidate_clear_cache, resolve_auth_directive,
@@ -36,23 +35,93 @@ use crate::execution::schema::{
 };
 use crate::execution::value::{Resolved, ResolvedValue};
 
-#[allow(clippy::too_many_arguments)]
-pub(in crate::execution) async fn execute_resolved_field_pipeline(
-    schema: &ExecutableSchema,
-    parent_selection_ty: &NamedType,
-    runtime_type: &str,
-    field: &Field,
-    parent: &ResolvedValue,
-    variables: &JsonMap<String, JsonValue>,
+pub(in crate::execution) struct FieldPipelineParams<'a> {
+    pub(in crate::execution) schema: &'a ExecutableSchema,
+    pub(in crate::execution) parent_selection_ty: &'a NamedType,
+    pub(in crate::execution) runtime_type: &'a str,
+    pub(in crate::execution) field: &'a Field,
+    pub(in crate::execution) parent: &'a ResolvedValue,
+    pub(in crate::execution) variables: &'a JsonMap<String, JsonValue>,
+    pub(in crate::execution) argument_set: ArgumentSet,
+    pub(in crate::execution) args: ArgumentMap,
+    pub(in crate::execution) query_auth: QueryAuthContext,
+    pub(in crate::execution) pre_auth_user: Option<&'a crate::auth::AuthenticatedUser>,
+    pub(in crate::execution) context: &'a Arc<dyn GraphQLContext>,
+    pub(in crate::execution) field_path: &'a [JsonValue],
+    #[cfg(feature = "database")]
+    pub(in crate::execution) batch_registry: Option<&'a BatchLoaderRegistry>,
+    pub(in crate::execution) broadcast_root: Option<&'a JsonValue>,
+    pub(in crate::execution) debug: bool,
+}
+
+struct MiddlewareCallParams<'a> {
+    schema: &'a ExecutableSchema,
+    parent_type: &'a NamedType,
+    field: &'a Field,
+    parent: &'a ResolvedValue,
+    variables: &'a JsonMap<String, JsonValue>,
     argument_set: ArgumentSet,
     args: ArgumentMap,
     query_auth: QueryAuthContext,
-    pre_auth_user: Option<&crate::auth::AuthenticatedUser>,
-    context: &Arc<dyn GraphQLContext>,
-    field_path: &[JsonValue],
-    #[cfg(feature = "database")] batch_registry: Option<&BatchLoaderRegistry>,
-    broadcast_root: Option<&JsonValue>,
+    context: &'a Arc<dyn GraphQLContext>,
+    path: &'a [JsonValue],
+    #[cfg(feature = "database")]
+    batch_registry: Option<&'a BatchLoaderRegistry>,
+    broadcast_root: Option<&'a JsonValue>,
+}
+
+struct MiddlewareChainState<'a> {
+    schema: &'a ExecutableSchema,
+    parent_type: &'a NamedType,
+    field: &'a Field,
+    info_template: ResolveInfo,
+    query_auth: QueryAuthContext,
+    #[cfg(feature = "database")]
+    batch_registry: Option<&'a BatchLoaderRegistry>,
+    broadcast_root: Option<&'a JsonValue>,
+}
+
+struct TerminalResolveParams<'a> {
+    schema: &'a ExecutableSchema,
+    parent_type: &'a NamedType,
+    field: &'a Field,
+    parent: &'a ResolvedValue,
+    argument_set: ArgumentSet,
+    args: ArgumentMap,
+    variables: &'a JsonMap<String, JsonValue>,
+    client_directives: Vec<crate::directives::types::ClientDirective>,
+    query_auth: QueryAuthContext,
+    #[cfg(feature = "database")]
+    bound_models: BTreeMap<String, ModelBinding>,
+    #[cfg(feature = "database")]
+    batch_registry: Option<&'a BatchLoaderRegistry>,
+    context: &'a Arc<dyn GraphQLContext>,
+    path: &'a [JsonValue],
+    broadcast_root: Option<&'a JsonValue>,
+}
+
+pub(in crate::execution) async fn execute_resolved_field_pipeline(
+    params: FieldPipelineParams<'_>,
 ) -> Result<ResolvedValue> {
+    let FieldPipelineParams {
+        schema,
+        parent_selection_ty,
+        runtime_type,
+        field,
+        parent,
+        variables,
+        argument_set,
+        args,
+        query_auth,
+        pre_auth_user,
+        context,
+        field_path,
+        #[cfg(feature = "database")]
+        batch_registry,
+        broadcast_root,
+        debug,
+    } = params;
+
     if field.definition.directives.has("async") {
         #[cfg(feature = "async-mutations")]
         if let Some(dispatched) =
@@ -77,21 +146,21 @@ pub(in crate::execution) async fn execute_resolved_field_pipeline(
         }
     }
 
-    let resolved = resolve_field_with_middleware(
+    let resolved = resolve_field_with_middleware(MiddlewareCallParams {
         schema,
-        parent_selection_ty,
+        parent_type: parent_selection_ty,
         field,
         parent,
         variables,
         argument_set,
-        args.clone(),
+        args: args.clone(),
         query_auth,
         context,
-        field_path,
+        path: field_path,
         #[cfg(feature = "database")]
         batch_registry,
         broadcast_root,
-    )
+    })
     .await?;
 
     let resolved_user;
@@ -118,7 +187,7 @@ pub(in crate::execution) async fn execute_resolved_field_pipeline(
     .await?;
 
     dispatch_field_events(schema, runtime_type, field, &resolved, &args).await?;
-    invalidate_clear_cache(schema, field, &args, &resolved).await?;
+    invalidate_clear_cache(schema, field, &args, &resolved, !debug).await?;
 
     if field.definition.directives.has("broadcast") {
         #[cfg(feature = "subscriptions")]
@@ -173,21 +242,23 @@ pub(super) async fn check_throttle_and_validation(
         .await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn resolve_field_with_middleware(
-    schema: &ExecutableSchema,
-    parent_type: &NamedType,
-    field: &Field,
-    parent: &ResolvedValue,
-    variables: &JsonMap<String, JsonValue>,
-    argument_set: ArgumentSet,
-    args: ArgumentMap,
-    query_auth: QueryAuthContext,
-    context: &Arc<dyn GraphQLContext>,
-    path: &[JsonValue],
-    #[cfg(feature = "database")] batch_registry: Option<&BatchLoaderRegistry>,
-    broadcast_root: Option<&JsonValue>,
-) -> Result<ResolvedValue> {
+async fn resolve_field_with_middleware(params: MiddlewareCallParams<'_>) -> Result<ResolvedValue> {
+    let MiddlewareCallParams {
+        schema,
+        parent_type,
+        field,
+        parent,
+        variables,
+        argument_set,
+        args,
+        query_auth,
+        context,
+        path,
+        #[cfg(feature = "database")]
+        batch_registry,
+        broadcast_root,
+    } = params;
+
     #[cfg(feature = "database")]
     let bound_models = if !field.definition.directives.has("mock") {
         resolve_bindings(&field.definition.directives, &argument_set, schema.models()).await?
@@ -223,7 +294,7 @@ async fn resolve_field_with_middleware(
     }
 
     if middlewares.is_empty() {
-        resolve_terminal_field(
+        resolve_terminal_field(TerminalResolveParams {
             schema,
             parent_type,
             field,
@@ -240,7 +311,7 @@ async fn resolve_field_with_middleware(
             context,
             path,
             broadcast_root,
-        )
+        })
         .await
         .resolve()
         .await
@@ -279,68 +350,50 @@ async fn resolve_field_with_middleware(
         run_middleware_chain(
             &middlewares,
             field_value,
-            schema,
-            parent_type,
-            field,
-            info_template,
-            query_auth,
-            #[cfg(feature = "database")]
-            batch_registry,
-            broadcast_root,
+            MiddlewareChainState {
+                schema,
+                parent_type,
+                field,
+                info_template,
+                query_auth,
+                #[cfg(feature = "database")]
+                batch_registry,
+                broadcast_root,
+            },
         )
         .await
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_middleware_chain<'a>(
     middlewares: &'a [Arc<dyn FieldMiddleware>],
     field_value: FieldValue,
-    schema: &'a ExecutableSchema,
-    parent_type: &'a NamedType,
-    field: &'a Field,
-    mut info_template: ResolveInfo,
-    query_auth: QueryAuthContext,
-    #[cfg(feature = "database")] batch_registry: Option<&'a BatchLoaderRegistry>,
-    broadcast_root: Option<&'a JsonValue>,
+    mut state: MiddlewareChainState<'a>,
 ) -> BoxExecFuture<'a, Result<ResolvedValue>> {
     Box::pin(async move {
         if let Some((first, rest)) = middlewares.split_first() {
-            let next = NextField::new(move |fv| {
-                run_middleware_chain(
-                    rest,
-                    fv,
-                    schema,
-                    parent_type,
-                    field,
-                    info_template,
-                    query_auth,
-                    #[cfg(feature = "database")]
-                    batch_registry,
-                    broadcast_root,
-                )
-            });
+            let next = NextField::new(move |fv| run_middleware_chain(rest, fv, state));
             first.handle_field(field_value, next).await
         } else {
-            info_template.args = field_value.args.clone();
-            resolve_terminal_field(
-                schema,
-                parent_type,
-                field,
-                &field_value.root,
-                info_template.argument_set.clone(),
-                field_value.args,
-                &info_template.variable_values,
-                info_template.client_directives.clone(),
-                query_auth,
+            state.info_template.args = field_value.args.clone();
+            resolve_terminal_field(TerminalResolveParams {
+                schema: state.schema,
+                parent_type: state.parent_type,
+                field: state.field,
+                parent: &field_value.root,
+                argument_set: state.info_template.argument_set.clone(),
+                args: field_value.args,
+                variables: &state.info_template.variable_values,
+                client_directives: state.info_template.client_directives.clone(),
+                query_auth: state.query_auth,
                 #[cfg(feature = "database")]
-                info_template.bound_models,
+                bound_models: state.info_template.bound_models,
                 #[cfg(feature = "database")]
-                batch_registry,
-                &info_template.context,
-                &info_template.path,
-                broadcast_root,
-            )
+                batch_registry: state.batch_registry,
+                context: &state.info_template.context,
+                path: &state.info_template.path,
+                broadcast_root: state.broadcast_root,
+            })
             .await
             .resolve()
             .await
@@ -348,23 +401,25 @@ fn run_middleware_chain<'a>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn resolve_terminal_field(
-    schema: &ExecutableSchema,
-    parent_type: &NamedType,
-    field: &Field,
-    parent: &ResolvedValue,
-    argument_set: ArgumentSet,
-    args: ArgumentMap,
-    variables: &JsonMap<String, JsonValue>,
-    client_directives: Vec<crate::directives::types::ClientDirective>,
-    query_auth: QueryAuthContext,
-    #[cfg(feature = "database")] bound_models: BTreeMap<String, ModelBinding>,
-    #[cfg(feature = "database")] batch_registry: Option<&BatchLoaderRegistry>,
-    context: &Arc<dyn GraphQLContext>,
-    path: &[JsonValue],
-    broadcast_root: Option<&JsonValue>,
-) -> Resolved {
+async fn resolve_terminal_field(params: TerminalResolveParams<'_>) -> Resolved {
+    let TerminalResolveParams {
+        schema,
+        parent_type,
+        field,
+        parent,
+        argument_set,
+        args,
+        variables,
+        client_directives,
+        query_auth,
+        #[cfg(feature = "database")]
+        bound_models,
+        #[cfg(feature = "database")]
+        batch_registry,
+        context,
+        path,
+        broadcast_root,
+    } = params;
     // 1. `@mock` directive takes precedence when present (testing support)
     if let Some(mock_dir) = field.definition.directives.get("mock") {
         let key = MockDirective::extract_key(mock_dir);
@@ -537,16 +592,18 @@ async fn resolve_terminal_field(
     if let Some(count_dir) = field.definition.directives.get("count") {
         return Resolved::sync(
             orm_resolvers::resolve_count_directive(
-                schema,
-                parent_type.as_str(),
-                field,
                 count_dir,
-                parent,
-                &argument_set,
-                &args,
-                &query_auth,
-                #[cfg(feature = "database")]
-                batch_registry,
+                OrmResolveParams {
+                    schema,
+                    parent_type: parent_type.as_str(),
+                    field,
+                    parent,
+                    argument_set: &argument_set,
+                    args: &args,
+                    query_auth: &query_auth,
+                    #[cfg(feature = "database")]
+                    batch_registry,
+                },
             )
             .await,
         );
@@ -554,16 +611,18 @@ async fn resolve_terminal_field(
     if let Some(agg_dir) = field.definition.directives.get("aggregate") {
         return Resolved::sync(
             orm_resolvers::resolve_aggregate_directive(
-                schema,
-                parent_type.as_str(),
-                field,
                 agg_dir,
-                parent,
-                &argument_set,
-                &args,
-                &query_auth,
-                #[cfg(feature = "database")]
-                batch_registry,
+                OrmResolveParams {
+                    schema,
+                    parent_type: parent_type.as_str(),
+                    field,
+                    parent,
+                    argument_set: &argument_set,
+                    args: &args,
+                    query_auth: &query_auth,
+                    #[cfg(feature = "database")]
+                    batch_registry,
+                },
             )
             .await,
         );
@@ -589,17 +648,17 @@ async fn resolve_terminal_field(
         Err(err) => return Resolved::sync(Err(err)),
     }
 
-    match orm_resolvers::try_resolve_relation_directive(
+    match orm_resolvers::try_resolve_relation_directive(OrmResolveParams {
         schema,
-        parent_type.as_str(),
+        parent_type: parent_type.as_str(),
         field,
         parent,
-        &argument_set,
-        &args,
+        argument_set: &argument_set,
+        args: &args,
+        query_auth: &query_auth,
         #[cfg(feature = "database")]
         batch_registry,
-        &query_auth,
-    )
+    })
     .await
     {
         Ok(Some(val)) => return Resolved::sync(Ok(val)),

@@ -161,22 +161,35 @@ impl AsyncMutation {
     /// Handles execution when dispatched through `laravel::queue` (including `sync` workers
     /// and persistent queue drivers).
     async fn handle(self) -> laravel::Result<()> {
-        let executor = self.queue_handle_id.and_then(|handle_id| {
-            let guard = QUEUE_EXECUTOR_REGISTRY
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let weak = guard.get(&handle_id)?.clone();
-            drop(guard);
-            let state = weak.upgrade()?;
-            let inner = state
-                .executor
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            inner.clone()
-        });
+        let (executor, strict_production) = self
+            .queue_handle_id
+            .and_then(|handle_id| {
+                let guard = QUEUE_EXECUTOR_REGISTRY
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let weak = guard.get(&handle_id)?.clone();
+                drop(guard);
+                let state = weak.upgrade()?;
+                let strict = *state
+                    .strict_production
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let inner = state
+                    .executor
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Some((inner.clone(), strict))
+            })
+            .unwrap_or((None, false));
 
         let Some(executor) = executor else {
-            tracing::debug!(
+            if strict_production {
+                return Err(laravel::Error::msg(format!(
+                    "AsyncMutation `{}` (`{}.{}`) handled in strict production mode without an attached executor",
+                    self.id, self.parent_type, self.field_name
+                )));
+            }
+            tracing::warn!(
                 target: "lighthouse::async_mutations",
                 job_id = %self.id,
                 parent_type = %self.parent_type,
@@ -392,6 +405,8 @@ pub struct AsyncMutationRecord {
 struct AsyncQueueState {
     id: u64,
     mode: RwLock<AsyncDispatchMode>,
+    strict_production: RwLock<bool>,
+    allow_in_memory_fallback: RwLock<bool>,
     pending: Mutex<VecDeque<AsyncMutation>>,
     processed: Mutex<Vec<AsyncMutationRecord>>,
     executor: RwLock<Option<AsyncMutationExecutorFn>>,
@@ -449,10 +464,24 @@ impl fmt::Debug for AsyncMutationQueue {
 }
 
 impl AsyncMutationQueue {
-    /// Creates a new in-memory [`AsyncMutationQueue`] (`AsyncDispatchMode::InMemory`).
+    /// Creates a new in-memory [`AsyncMutationQueue`] (`AsyncDispatchMode::InMemory`)
+    /// for local execution and tests.
     #[must_use]
     pub fn new() -> Self {
         Self::with_mode(AsyncDispatchMode::InMemory)
+    }
+
+    /// Explicitly creates an in-memory test [`AsyncMutationQueue`] (`AsyncDispatchMode::InMemory`).
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self::with_mode(AsyncDispatchMode::InMemory)
+    }
+
+    /// Creates a strict production [`AsyncMutationQueue`] configured with
+    /// [`AsyncDispatchMode::LaravelQueue`] and no silent in-memory fallback.
+    #[must_use]
+    pub fn production() -> Self {
+        Self::with_mode(AsyncDispatchMode::LaravelQueue).strict_production()
     }
 
     /// Creates a new [`AsyncMutationQueue`] configured with `mode`.
@@ -462,6 +491,8 @@ impl AsyncMutationQueue {
         let state = Arc::new(AsyncQueueState {
             id,
             mode: RwLock::new(mode),
+            strict_production: RwLock::new(false),
+            allow_in_memory_fallback: RwLock::new(true),
             pending: Mutex::new(VecDeque::new()),
             processed: Mutex::new(Vec::new()),
             executor: RwLock::new(None),
@@ -471,6 +502,63 @@ impl AsyncMutationQueue {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id, Arc::downgrade(&state));
         Self { state }
+    }
+
+    /// Enables strict production guardrails on this queue:
+    /// - Rejects [`AsyncDispatchMode::InMemory`] unless [`Self::allow_in_memory_fallback`] is explicitly enabled.
+    /// - Requires an active `laravel::context::Context` under [`AsyncDispatchMode::Both`] instead of silently
+    ///   skipping `laravel::queue` dispatch.
+    /// - Errors in `AsyncMutation::handle` when no executor is attached.
+    #[must_use]
+    pub fn strict_production(self) -> Self {
+        self.set_strict_production(true);
+        self.set_allow_in_memory_fallback(false);
+        self
+    }
+
+    /// Toggles strict production guardrails at runtime.
+    pub fn set_strict_production(&self, strict: bool) {
+        *self
+            .state
+            .strict_production
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = strict;
+    }
+
+    /// Explicitly opts in or out of allowing in-memory fallback when strict production mode is active.
+    #[must_use]
+    pub fn allow_in_memory_fallback(self, allow: bool) -> Self {
+        self.set_allow_in_memory_fallback(allow);
+        self
+    }
+
+    /// Sets whether falling back to the in-memory queue is permitted under strict production mode.
+    pub fn set_allow_in_memory_fallback(&self, allow: bool) {
+        *self
+            .state
+            .allow_in_memory_fallback
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = allow;
+    }
+
+    /// Returns `true` when strict production guardrails are active.
+    #[must_use]
+    pub fn is_strict_production(&self) -> bool {
+        *self
+            .state
+            .strict_production
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Returns `true` when in-memory fallback is permitted.
+    #[must_use]
+    pub fn allows_in_memory_fallback(&self) -> bool {
+        *self
+            .state
+            .allow_in_memory_fallback
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Returns the active [`AsyncDispatchMode`].
@@ -529,24 +617,49 @@ impl AsyncMutationQueue {
     /// # Errors
     ///
     /// Returns an error if `laravel::queue` dispatch fails under [`AsyncDispatchMode::LaravelQueue`]
-    /// or [`AsyncDispatchMode::Both`].
+    /// or [`AsyncDispatchMode::Both`], or if strict production mode forbids falling back to
+    /// in-memory queueing without an explicit [`Self::allow_in_memory_fallback`] opt-in.
     pub async fn dispatch(&self, mut job: AsyncMutation) -> Result<AsyncMutation> {
         if job.queue_handle_id.is_none() {
             job.queue_handle_id = Some(self.state.id);
         }
 
+        let strict = self.is_strict_production();
+        let allow_mem = self.allows_in_memory_fallback();
+
         match self.mode() {
-            AsyncDispatchMode::InMemory => Ok(self.enqueue(job)),
+            AsyncDispatchMode::InMemory => {
+                if strict && !allow_mem {
+                    return Err(LighthouseError::Execution(
+                        "AsyncMutationQueue is configured for strict production mode and cannot fall back to `AsyncDispatchMode::InMemory` without `allow_in_memory_fallback(true)`"
+                            .to_owned(),
+                    ));
+                }
+                Ok(self.enqueue(job))
+            }
             AsyncDispatchMode::LaravelQueue => {
                 job.dispatch_to_laravel().await?;
                 Ok(job)
             }
             AsyncDispatchMode::Both => {
-                let recorded = self.enqueue(job.clone());
                 if laravel::context::Context::current().is_some() {
+                    let recorded = self.enqueue(job.clone());
                     recorded.dispatch_to_laravel().await?;
+                    Ok(recorded)
+                } else if strict && !allow_mem {
+                    Err(LighthouseError::Execution(
+                        "AsyncMutationQueue::dispatch under `AsyncDispatchMode::Both` in strict production mode requires an active Laravel application context (or explicit `allow_in_memory_fallback(true)`)"
+                            .to_owned(),
+                    ))
+                } else {
+                    tracing::debug!(
+                        target: "lighthouse::async_mutations",
+                        job_id = %job.id,
+                        field_name = %job.field_name,
+                        "No active Laravel context; recording @async job in in-memory fallback queue only"
+                    );
+                    Ok(self.enqueue(job))
                 }
-                Ok(recorded)
             }
         }
     }
@@ -715,5 +828,38 @@ impl AsyncMutationQueue {
             records.push(record);
         }
         Ok(records)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn strict_production_guards_against_silent_in_memory_fallback() {
+        let job = AsyncMutation::from_serialized(
+            "Mutation",
+            "sendReport",
+            BTreeMap::new(),
+            Some("reports".to_owned()),
+            "{}",
+        );
+
+        let strict_mem = AsyncMutationQueue::in_memory().strict_production();
+        assert!(strict_mem.is_strict_production());
+        assert!(!strict_mem.allows_in_memory_fallback());
+        let err = strict_mem.dispatch(job.clone()).await.unwrap_err();
+        assert!(err.to_string().contains("strict production"));
+
+        let strict_both = AsyncMutationQueue::with_mode(AsyncDispatchMode::Both).strict_production();
+        let err_both = strict_both.dispatch(job.clone()).await.unwrap_err();
+        assert!(err_both.to_string().contains("strict production"));
+
+        let opted_in = AsyncMutationQueue::with_mode(AsyncDispatchMode::Both)
+            .strict_production()
+            .allow_in_memory_fallback(true);
+        assert!(opted_in.allows_in_memory_fallback());
+        opted_in.dispatch(job).await.unwrap();
+        assert_eq!(opted_in.len(), 1);
     }
 }

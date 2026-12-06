@@ -42,7 +42,7 @@ use super::value::ResolvedValue;
 #[cfg(any(feature = "database", feature = "subscriptions"))]
 pub(super) use inputs::prepare_field_arguments;
 #[cfg(feature = "async-mutations")]
-pub(super) use middleware::execute_resolved_field_pipeline;
+pub(super) use middleware::{FieldPipelineParams, execute_resolved_field_pipeline};
 #[cfg(feature = "subscriptions")]
 pub(super) use selection::collect_fields_ignoring_defer;
 #[cfg(not(feature = "defer"))]
@@ -52,11 +52,26 @@ pub(super) use selection::field_location;
 #[cfg(feature = "database")]
 pub(super) use selection::{is_field_visible, resolve_runtime_type};
 #[cfg(feature = "defer")]
-pub(super) use selection::{execute_single_field_into_map, should_include, type_matches_condition};
+pub(super) use selection::{
+    SingleFieldExecParams, execute_single_field_into_map, should_include, type_matches_condition,
+};
 pub(super) use selection::collect_fields;
 
 /// Boxed future used for recursive selection-set execution and middleware chains.
 type BoxExecFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Shared parameters passed to ORM directive resolvers (`@count`, `@aggregate`, relations).
+pub(super) struct OrmResolveParams<'a> {
+    pub(super) schema: &'a ExecutableSchema,
+    pub(super) parent_type: &'a str,
+    pub(super) field: &'a apollo_compiler::executable::Field,
+    pub(super) parent: &'a ResolvedValue,
+    pub(super) argument_set: &'a super::arguments::ArgumentSet,
+    pub(super) args: &'a super::schema::ArgumentMap,
+    pub(super) query_auth: &'a super::schema::QueryAuthContext,
+    #[cfg(feature = "database")]
+    pub(super) batch_registry: Option<&'a BatchLoaderRegistry>,
+}
 
 /// Normalized single GraphQL execution request payload.
 #[derive(Debug, Clone, Default)]
@@ -300,14 +315,16 @@ pub(super) async fn execute_inner_with_options(
     #[cfg(feature = "subscriptions")]
     if matches!(operation.operation_type, OperationType::Subscription) && broadcast_root.is_none() {
         let response = super::async_subscriptions::execute_subscription_handshake(
-            schema,
-            &doc,
-            operation,
-            &request.query,
-            request.operation_name.as_deref(),
-            &coerced_vars_json,
-            &context,
-            debug,
+            super::async_subscriptions::SubscriptionHandshakeParams {
+                schema,
+                doc: &doc,
+                operation,
+                query: &request.query,
+                operation_name: request.operation_name.as_deref(),
+                variables: &coerced_vars_json,
+                context: &context,
+                debug,
+            },
         )
         .await;
         let has_errors = !response.errors.is_empty();
@@ -368,26 +385,26 @@ pub(super) async fn execute_inner_with_options(
     #[cfg(feature = "defer")]
     let mut deferred_tasks = Vec::new();
 
-    let exec_fut = selection::execute_selection_set(
+    let exec_fut = selection::execute_selection_set(selection::SelectionExecutionParams {
         schema,
-        &doc,
-        &operation.selection_set,
-        &root_value,
-        &coerced_vars_json,
-        &intro.fields,
-        &context,
-        Vec::new(),
-        &error_pool,
-        active_cache_control,
-        None,
+        doc: &doc,
+        selection_set: &operation.selection_set,
+        parent: &root_value,
+        variables: &coerced_vars_json,
+        introspection_root_fields: &intro.fields,
+        context: &context,
+        path: Vec::new(),
+        error_pool: &error_pool,
+        cache_control: active_cache_control,
+        parent_max_age: None,
         #[cfg(feature = "database")]
-        batch_registry.as_ref(),
+        batch_registry: batch_registry.as_ref(),
         #[cfg(feature = "defer")]
-        Some(&mut deferred_tasks),
+        deferred_tasks: Some(&mut deferred_tasks),
         broadcast_root,
-        Some(&trace),
+        trace: Some(&trace),
         debug,
-    );
+    });
 
     #[cfg(feature = "tracing")]
     let data = {

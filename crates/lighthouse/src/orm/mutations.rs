@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use laravel::context::Context;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
@@ -108,14 +110,20 @@ impl TransactionalMutations {
 #[must_use]
 pub fn encode_global_id(type_name: &str, id: &str) -> String {
     let raw = format!("{type_name}:{id}");
-    base64_encode(raw.as_bytes())
+    BASE64_STANDARD.encode(raw.as_bytes())
 }
 
 /// Decodes a Relay base64 global ID (`base64("Type:id")`) into `(type_name, id)`.
 ///
 /// When `expected_type` is `Some(expected)`, verifies that the decoded type matches `expected`.
 pub fn decode_global_id(raw: &str, expected_type: Option<&str>) -> Result<(String, String)> {
-    let bytes = base64_decode(raw).ok_or_else(|| {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(LighthouseError::Execution(format!(
+            "Invalid Relay global ID `{raw}`."
+        )));
+    }
+    let bytes = BASE64_STANDARD.decode(trimmed).map_err(|_| {
         LighthouseError::Execution(format!("Invalid Relay global ID `{raw}`."))
     })?;
     let decoded = String::from_utf8(bytes).map_err(|_| {
@@ -538,87 +546,5 @@ impl Directive for ModifyModelExistenceDirective {
             ExistenceAction::Restore => super::soft_deletes::RESTORE_DIRECTIVE_SDL,
             ExistenceAction::ForceDelete => super::soft_deletes::FORCE_DELETE_DIRECTIVE_SDL,
         }
-    }
-}
-
-const B64_ENCODE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn base64_encode(input: &[u8]) -> String {
-    if input.is_empty() {
-        return String::new();
-    }
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            u32::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            u32::from(chunk[2])
-        } else {
-            0
-        };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64_ENCODE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(B64_ENCODE[((triple >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            B64_ENCODE[((triple >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            B64_ENCODE[(triple & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let (chunks, remainder) = trimmed.as_bytes().as_chunks::<4>();
-    if !remainder.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(chunks.len() * 3);
-    for chunk in chunks {
-        let v0 = decode_b64_byte(chunk[0])?;
-        let v1 = decode_b64_byte(chunk[1])?;
-        let pad2 = chunk[2] == b'=';
-        let pad3 = chunk[3] == b'=';
-        if pad2 && !pad3 {
-            return None;
-        }
-        let v2 = if pad2 { 0 } else { decode_b64_byte(chunk[2])? };
-        let v3 = if pad3 { 0 } else { decode_b64_byte(chunk[3])? };
-        let triple = (u32::from(v0) << 18)
-            | (u32::from(v1) << 12)
-            | (u32::from(v2) << 6)
-            | u32::from(v3);
-        out.push(((triple >> 16) & 0xFF) as u8);
-        if !pad2 {
-            out.push(((triple >> 8) & 0xFF) as u8);
-        }
-        if !pad3 {
-            out.push((triple & 0xFF) as u8);
-        }
-    }
-    Some(out)
-}
-
-const fn decode_b64_byte(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
     }
 }

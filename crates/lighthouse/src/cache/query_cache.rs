@@ -101,18 +101,42 @@ impl QueryCacheState {
     }
 }
 
+/// Controls how [`QueryCache`] handles field-result cache operations when no active
+/// `laravel::context::Context` (and no explicit [`laravel::cache::Repository`]) is present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CacheFallbackMode {
+    /// Falls back to an in-process memory store outside an active Laravel context.
+    ///
+    /// This is the default for [`QueryCache::new`] / [`QueryCache::default`] so standalone
+    /// unit tests and offline tools continue working ergonomically without an HTTP context.
+    #[default]
+    AllowInMemoryFallback,
+    /// Requires an active `laravel::context::Context` (or an explicit
+    /// [`laravel::cache::Repository`]), returning an explicit error instead of silently
+    /// masking a missing context in strict production deployments.
+    StrictContext,
+}
+
 /// Shared GraphQL query document and field-result cache.
 ///
 /// Honors [`QueryCacheConfig`] for parsed executable document caching (`enable`, `ttl`)
 /// and field-result caching (`store`, `ttl`). When executing inside a booted
-/// `laravel::Application` context, field values are stored in `laravel::cache` (so
-/// Laravel cache drivers and `app.travel(...)` mock clocks work seamlessly), while a
-/// synchronized tag index ensures deterministic tag invalidation via `@clearCache` across
-/// all drivers. Outside an application context, an in-memory fallback store is used.
+/// `laravel::Application` context (or with an explicit `laravel::cache::Repository`),
+/// field values are stored in `laravel::cache` (so Laravel cache drivers and
+/// `app.travel(...)` mock clocks work seamlessly), while a synchronized tag index ensures
+/// deterministic tag invalidation via `@clearCache` across all drivers.
+///
+/// Outside an application context, [`CacheFallbackMode::AllowInMemoryFallback`] (the
+/// default) uses an in-memory fallback store for test ergonomics; configure
+/// [`CacheFallbackMode::StrictContext`] (via [`QueryCache::strict`],
+/// [`QueryCache::with_fallback_mode`], or [`QueryCache::with_strict_context`]) or run
+/// execution in non-debug production mode (`debug = false` / `LighthouseConfig::debug == 0`)
+/// to fail explicitly rather than masking a missing `laravel::context::Context`.
 #[derive(Clone)]
 pub struct QueryCache {
     config: QueryCacheConfig,
     repository: Option<laravel::cache::Repository>,
+    fallback_mode: CacheFallbackMode,
     state: Arc<Mutex<QueryCacheState>>,
 }
 
@@ -123,6 +147,7 @@ impl fmt::Debug for QueryCache {
         f.debug_struct("QueryCache")
             .field("config", &self.config)
             .field("store_override", &self.repository.as_ref().map(|r| r.name()))
+            .field("fallback_mode", &self.fallback_mode)
             .field("cached_documents", &doc_count)
             .field("tracked_keys", &key_count)
             .finish()
@@ -136,12 +161,25 @@ impl Default for QueryCache {
 }
 
 impl QueryCache {
-    /// Creates a [`QueryCache`] configured by `config`.
+    /// Creates a [`QueryCache`] configured by `config` using [`CacheFallbackMode::AllowInMemoryFallback`].
     #[must_use]
     pub fn new(config: QueryCacheConfig) -> Self {
         Self {
             config,
             repository: None,
+            fallback_mode: CacheFallbackMode::AllowInMemoryFallback,
+            state: Arc::new(Mutex::new(QueryCacheState::default())),
+        }
+    }
+
+    /// Creates a [`QueryCache`] configured by `config` with [`CacheFallbackMode::StrictContext`]
+    /// enabled so missing `laravel::context::Context` errors are never silently masked.
+    #[must_use]
+    pub fn strict(config: QueryCacheConfig) -> Self {
+        Self {
+            config,
+            repository: None,
+            fallback_mode: CacheFallbackMode::StrictContext,
             state: Arc::new(Mutex::new(QueryCacheState::default())),
         }
     }
@@ -173,8 +211,40 @@ impl QueryCache {
         Self {
             config,
             repository: Some(repository),
+            fallback_mode: CacheFallbackMode::AllowInMemoryFallback,
             state: Arc::new(Mutex::new(QueryCacheState::default())),
         }
+    }
+
+    /// Configures the [`CacheFallbackMode`] used when no Laravel `Context` is active.
+    #[must_use]
+    pub const fn with_fallback_mode(mut self, mode: CacheFallbackMode) -> Self {
+        self.fallback_mode = mode;
+        self
+    }
+
+    /// Convenience toggle for [`CacheFallbackMode::StrictContext`] (`true`) vs
+    /// [`CacheFallbackMode::AllowInMemoryFallback`] (`false`).
+    #[must_use]
+    pub const fn with_strict_context(mut self, strict: bool) -> Self {
+        self.fallback_mode = if strict {
+            CacheFallbackMode::StrictContext
+        } else {
+            CacheFallbackMode::AllowInMemoryFallback
+        };
+        self
+    }
+
+    /// Returns the configured [`CacheFallbackMode`].
+    #[must_use]
+    pub const fn fallback_mode(&self) -> CacheFallbackMode {
+        self.fallback_mode
+    }
+
+    /// Returns `true` when [`CacheFallbackMode::StrictContext`] is enabled.
+    #[must_use]
+    pub const fn is_strict_context(&self) -> bool {
+        matches!(self.fallback_mode, CacheFallbackMode::StrictContext)
     }
 
     /// Overrides the default cache TTL in seconds (`None` caches indefinitely).
@@ -250,17 +320,17 @@ impl QueryCache {
 
     /// Returns a cached [`Valid<ExecutableDocument>`] or parses & validates `query`
     /// against `schema`, storing valid documents when `QueryCacheConfig::enable` is `true`.
-    #[allow(clippy::result_large_err)]
     pub fn get_or_parse_document(
         &self,
         schema: &Valid<Schema>,
         schema_fingerprint: &str,
         query: &str,
-    ) -> std::result::Result<Valid<ExecutableDocument>, WithErrors<ExecutableDocument>> {
+    ) -> std::result::Result<Valid<ExecutableDocument>, Box<WithErrors<ExecutableDocument>>> {
         if let Some(cached) = self.get_document(schema_fingerprint, query) {
             return Ok(cached);
         }
-        let parsed = ExecutableDocument::parse_and_validate(schema, query, "query.graphql")?;
+        let parsed = ExecutableDocument::parse_and_validate(schema, query, "query.graphql")
+            .map_err(Box::new)?;
         self.put_document(schema_fingerprint, query, parsed.clone());
         Ok(parsed)
     }
@@ -280,7 +350,17 @@ impl QueryCache {
 
     /// Reads a cached field result by `key`.
     pub async fn get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
-        if Context::current().is_some() {
+        self.get_with_strict(key, false).await
+    }
+
+    /// Reads a cached field result by `key`, optionally enforcing strict context presence
+    /// (for non-debug production execution).
+    pub(crate) async fn get_with_strict<T: DeserializeOwned>(
+        &self,
+        key: &str,
+        strict_override: bool,
+    ) -> Result<Option<T>> {
+        if self.should_use_laravel_backend("get", strict_override)? {
             return self.laravel_get(key).await;
         }
 
@@ -305,7 +385,7 @@ impl QueryCache {
 
     /// Returns `true` if `key` currently holds an unexpired cached entry.
     pub async fn has(&self, key: &str) -> Result<bool> {
-        if Context::current().is_some() {
+        if self.should_use_laravel_backend("has", false)? {
             return self.laravel_has(key).await;
         }
 
@@ -332,15 +412,28 @@ impl QueryCache {
         tags: &[String],
         ttl: Option<Duration>,
     ) -> Result<()> {
+        self.put_with_strict(key, value, tags, ttl, false).await
+    }
+
+    /// Stores a serializable field result under `key`, optionally enforcing strict context
+    /// presence (for non-debug production execution).
+    pub(crate) async fn put_with_strict<T: Serialize>(
+        &self,
+        key: &str,
+        value: &T,
+        tags: &[String],
+        ttl: Option<Duration>,
+        strict_override: bool,
+    ) -> Result<()> {
         let effective_ttl = ttl.or_else(|| self.config.ttl.map(Duration::from_secs));
         if effective_ttl.is_some_and(|d| d.is_zero()) {
-            let _ = self.forget(key).await?;
+            let _ = self.forget_with_strict(key, strict_override).await?;
             return Ok(());
         }
 
         let json = serde_json::to_string(value)?;
 
-        if Context::current().is_some() {
+        if self.should_use_laravel_backend("put", strict_override)? {
             let store_ttl = effective_ttl.unwrap_or(DEFAULT_INDEFINITE_TTL);
             self.laravel_put(key, value, store_ttl).await?;
             let mut guard = self.lock_state()?;
@@ -359,13 +452,18 @@ impl QueryCache {
 
     /// Removes a single cached key and returns `true` if it was tracked or present.
     pub async fn forget(&self, key: &str) -> Result<bool> {
+        self.forget_with_strict(key, false).await
+    }
+
+    async fn forget_with_strict(&self, key: &str, strict_override: bool) -> Result<bool> {
+        let use_laravel = self.should_use_laravel_backend("forget", strict_override)?;
         let had_in_fallback = {
             let mut guard = self.lock_state()?;
             let tracked = guard.all_keys.contains(key);
             guard.remove_key(key) || tracked
         };
 
-        if Context::current().is_some() {
+        if use_laravel {
             let removed = self.laravel_forget(key).await?;
             return Ok(removed || had_in_fallback);
         }
@@ -376,16 +474,27 @@ impl QueryCache {
     /// Invalidates all cached entries associated with any tag in `tags`, returning
     /// the number of invalidated keys.
     pub async fn flush_tags(&self, tags: &[String]) -> Result<usize> {
+        self.flush_tags_with_strict(tags, false).await
+    }
+
+    /// Invalidates all cached entries associated with any tag in `tags`, optionally
+    /// enforcing strict context presence.
+    pub(crate) async fn flush_tags_with_strict(
+        &self,
+        tags: &[String],
+        strict_override: bool,
+    ) -> Result<usize> {
         if tags.is_empty() {
             return Ok(0);
         }
+        let use_laravel = self.should_use_laravel_backend("flush_tags", strict_override)?;
 
         let keys = {
             let mut guard = self.lock_state()?;
             guard.drain_keys_for_tags(tags)
         };
 
-        if Context::current().is_some() {
+        if use_laravel {
             for key in &keys {
                 let _ = self.laravel_forget(key).await?;
             }
@@ -396,6 +505,7 @@ impl QueryCache {
 
     /// Clears all cached documents and all tracked field-result entries.
     pub async fn clear(&self) -> Result<()> {
+        let use_laravel = self.should_use_laravel_backend("clear", false)?;
         let keys = {
             let mut guard = self.lock_state()?;
             let keys: Vec<String> = guard.all_keys.iter().cloned().collect();
@@ -407,7 +517,7 @@ impl QueryCache {
             keys
         };
 
-        if Context::current().is_some() {
+        if use_laravel {
             for key in &keys {
                 let _ = self.laravel_forget(key).await?;
             }
@@ -435,6 +545,18 @@ impl QueryCache {
     #[must_use]
     pub fn entry_count(&self) -> usize {
         self.state.lock().map_or(0, |guard| guard.all_keys.len())
+    }
+
+    fn should_use_laravel_backend(&self, operation: &str, strict_override: bool) -> Result<bool> {
+        if self.repository.is_some() || Context::current().is_some() {
+            return Ok(true);
+        }
+        if self.is_strict_context() || strict_override {
+            return Err(LighthouseError::Execution(format!(
+                "QueryCache::{operation} requires an active `laravel::context::Context` (or explicit `laravel::cache::Repository`) when strict context mode is enabled"
+            )));
+        }
+        Ok(false)
     }
 
     fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, QueryCacheState>> {

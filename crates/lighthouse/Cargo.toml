@@ -15,11 +15,11 @@ database = ["laravel-rust/database"]
 database-sqlite = ["database", "laravel-rust/database-sqlite"]
 database-postgres = ["database", "laravel-rust/database-postgres"]
 database-mysql = ["database", "laravel-rust/database-mysql"]
-subscriptions = ["laravel-rust/reverb"]
+subscriptions = ["laravel-rust/reverb", "dep:sha2", "dep:hmac"]
 federation = []
 defer = []
 async-mutations = []
-tracing = []
+tracing = ["dep:prost"]
 search = ["database", "laravel-rust/search"]
 feature-flags = []
 global-id = []
@@ -41,20 +41,24 @@ full = [
 apollo-compiler.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+base64.workspace = true
 glob.workspace = true
+hmac = { workspace = true, optional = true }
 http.workspace = true
 inventory.workspace = true
 laravel-rust.workspace = true
 lighthouse-macros.workspace = true
+prost = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["async_tokio"] }
-laravel-rust = { version = "0.1.4", default-features = false, features = ["database-sqlite"] }
+laravel-rust = { version = "0.2.0", default-features = false, features = ["database-sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [[bench]]

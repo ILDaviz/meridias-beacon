@@ -400,18 +400,134 @@ fn build_batch_key(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_relation_loader(
-    schema: &ExecutableSchema,
-    graphql_parent_type: &str,
-    parent_model_name: &str,
-    field: &Field,
-    rel_dir: &Directive,
+struct RelationLoaderParams<'a> {
+    schema: &'a ExecutableSchema,
+    graphql_parent_type: &'a str,
+    parent_model_name: &'a str,
+    field: &'a Field,
+    rel_dir: &'a Directive,
     kind: RelationKind,
-    argument_set: &ArgumentSet,
-    args: &ArgumentMap,
-    query_auth: Option<&QueryAuthContext>,
+    argument_set: &'a ArgumentSet,
+    args: &'a ArgumentMap,
+    query_auth: Option<&'a QueryAuthContext>,
+}
+
+pub(crate) struct RelationResolveParams<'a> {
+    pub(crate) schema: &'a ExecutableSchema,
+    pub(crate) graphql_parent_type: &'a str,
+    pub(crate) field: &'a Field,
+    pub(crate) rel_dir: &'a Directive,
+    pub(crate) kind: RelationKind,
+    pub(crate) parent: &'a ResolvedValue,
+    pub(crate) argument_set: &'a ArgumentSet,
+    pub(crate) args: &'a ArgumentMap,
+    pub(crate) batch_registry: Option<&'a BatchLoaderRegistry>,
+    pub(crate) query_auth: Option<&'a QueryAuthContext>,
+}
+
+pub(crate) struct RelationCountParams<'a> {
+    pub(crate) schema: &'a ExecutableSchema,
+    pub(crate) graphql_parent_type: &'a str,
+    pub(crate) field: &'a Field,
+    pub(crate) relation_name: &'a str,
+    pub(crate) parent: &'a ResolvedValue,
+    pub(crate) argument_set: &'a ArgumentSet,
+    pub(crate) args: &'a ArgumentMap,
+    pub(crate) batch_registry: Option<&'a BatchLoaderRegistry>,
+    pub(crate) query_auth: Option<&'a QueryAuthContext>,
+}
+
+pub(crate) struct RelationAggregateParams<'a> {
+    pub(crate) schema: &'a ExecutableSchema,
+    pub(crate) graphql_parent_type: &'a str,
+    pub(crate) field: &'a Field,
+    pub(crate) relation_name: &'a str,
+    pub(crate) function: AggregateFunction,
+    pub(crate) column: &'a str,
+    pub(crate) parent: &'a ResolvedValue,
+    pub(crate) argument_set: &'a ArgumentSet,
+    pub(crate) args: &'a ArgumentMap,
+    pub(crate) batch_registry: Option<&'a BatchLoaderRegistry>,
+    pub(crate) query_auth: Option<&'a QueryAuthContext>,
+}
+
+struct RelationLoaderDispatch<'a> {
+    schema: &'a ExecutableSchema,
+    graphql_parent_type: &'a str,
+    field: &'a Field,
+    relation_name: &'a str,
+    parent_obj: &'a Arc<dyn GraphQLObject>,
+    parent_pk: &'a str,
+    args: &'a ArgumentMap,
+    loader_tag: &'a str,
+    loader: Arc<dyn ModelsLoader>,
+    batch_registry: Option<&'a BatchLoaderRegistry>,
+}
+
+async fn dispatch_relation_loader(
+    dispatch: RelationLoaderDispatch<'_>,
+    empty_err: &str,
+) -> Result<ResolvedValue> {
+    if let Some(reg) = dispatch.batch_registry {
+        let key = build_batch_key(
+            dispatch.graphql_parent_type,
+            dispatch.field.response_key().as_str(),
+            dispatch.relation_name,
+            dispatch.args,
+            dispatch.loader_tag,
+        );
+        let batch_loader = reg.instance(key, || dispatch.loader);
+        let loaded = batch_loader
+            .load_one(
+                Arc::clone(dispatch.parent_obj),
+                dispatch.parent_pk,
+                dispatch.schema.models(),
+            )
+            .await?;
+        Ok(loaded.into_resolved_value())
+    } else {
+        let mut results = dispatch
+            .loader
+            .load(
+                std::slice::from_ref(dispatch.parent_obj),
+                dispatch.schema.models(),
+            )
+            .await?;
+        let loaded = results
+            .pop()
+            .ok_or_else(|| LighthouseError::Execution(empty_err.to_owned()))?;
+        Ok(loaded.into_resolved_value())
+    }
+}
+
+fn resolve_parent_model_and_pk<'a>(
+    schema: &'a ExecutableSchema,
+    graphql_parent_type: &str,
+    parent_obj: &dyn GraphQLObject,
+) -> (String, &'a str) {
+    let parent_model_name = resolve_object_model_name(schema, graphql_parent_type, parent_obj);
+    let parent_pk = schema
+        .models()
+        .get(&parent_model_name)
+        .map(|m| m.primary_key())
+        .unwrap_or("id");
+    (parent_model_name, parent_pk)
+}
+
+fn build_relation_loader(
+    params: RelationLoaderParams<'_>,
 ) -> Result<(String, Arc<dyn ModelsLoader>, String)> {
+    let RelationLoaderParams {
+        schema,
+        graphql_parent_type,
+        parent_model_name,
+        field,
+        rel_dir,
+        kind,
+        argument_set,
+        args,
+        query_auth,
+    } = params;
     let relation_name =
         directive_string_arg(rel_dir, "relation").unwrap_or_else(|| field.name.as_str().to_owned());
     let spec = resolve_relation_spec(schema, parent_model_name, field, &relation_name, kind);
@@ -489,19 +605,21 @@ fn try_preloaded_relation(
 
 /// Resolves any of the 11 relation directives (`@belongsTo` .. `@morphedByMany`) using the
 /// per-request [`BatchLoaderRegistry`] when enabled, or falling back to single-parent loading.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_relation_directive(
-    schema: &ExecutableSchema,
-    graphql_parent_type: &str,
-    field: &Field,
-    rel_dir: &Directive,
-    kind: RelationKind,
-    parent: &ResolvedValue,
-    argument_set: &ArgumentSet,
-    args: &ArgumentMap,
-    batch_registry: Option<&BatchLoaderRegistry>,
-    query_auth: Option<&QueryAuthContext>,
+    params: RelationResolveParams<'_>,
 ) -> Result<ResolvedValue> {
+    let RelationResolveParams {
+        schema,
+        graphql_parent_type,
+        field,
+        rel_dir,
+        kind,
+        parent,
+        argument_set,
+        args,
+        batch_registry,
+        query_auth,
+    } = params;
     let ResolvedValue::Object(parent_obj) = parent else {
         return Err(LighthouseError::Execution(format!(
             "@{} on `{graphql_parent_type}.{}` requires a GraphQLObject parent",
@@ -509,25 +627,20 @@ pub(crate) async fn resolve_relation_directive(
         )));
     };
 
-    let parent_model_name =
-        resolve_object_model_name(schema, graphql_parent_type, parent_obj.as_ref());
-    let parent_pk = schema
-        .models()
-        .get(&parent_model_name)
-        .map(|m| m.primary_key())
-        .unwrap_or("id");
+    let (parent_model_name, parent_pk) =
+        resolve_parent_model_and_pk(schema, graphql_parent_type, parent_obj.as_ref());
 
-    let (relation_name, loader, loader_tag) = build_relation_loader(
+    let (relation_name, loader, loader_tag) = build_relation_loader(RelationLoaderParams {
         schema,
         graphql_parent_type,
-        &parent_model_name,
+        parent_model_name: &parent_model_name,
         field,
         rel_dir,
         kind,
         argument_set,
         args,
         query_auth,
-    )?;
+    })?;
 
     if let Some(preloaded) =
         try_preloaded_relation(parent_obj.as_ref(), &relation_name, field, rel_dir, args)
@@ -535,44 +648,40 @@ pub(crate) async fn resolve_relation_directive(
         return Ok(preloaded);
     }
 
-    if let Some(reg) = batch_registry {
-        let key = build_batch_key(
+    dispatch_relation_loader(
+        RelationLoaderDispatch {
+            schema,
             graphql_parent_type,
-            field.response_key().as_str(),
-            &relation_name,
+            field,
+            relation_name: &relation_name,
+            parent_obj,
+            parent_pk,
             args,
-            &loader_tag,
-        );
-        let batch_loader = reg.instance(key, || loader);
-        let loaded = batch_loader
-            .load_one(Arc::clone(parent_obj), parent_pk, schema.models())
-            .await?;
-        Ok(loaded.into_resolved_value())
-    } else {
-        let mut results = loader
-            .load(std::slice::from_ref(parent_obj), schema.models())
-            .await?;
-        let loaded = results.pop().ok_or_else(|| {
-            LighthouseError::Execution("Relation loader returned empty result list".to_owned())
-        })?;
-        Ok(loaded.into_resolved_value())
-    }
+            loader_tag: &loader_tag,
+            loader,
+            batch_registry,
+        },
+        "Relation loader returned empty result list",
+    )
+    .await
 }
 
 /// Resolves `@count(relation: "...")` on an object parent using [`CountModelsLoader`] and
 /// [`BatchLoaderRegistry`].
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_relation_count_directive(
-    schema: &ExecutableSchema,
-    graphql_parent_type: &str,
-    field: &Field,
-    relation_name: &str,
-    parent: &ResolvedValue,
-    argument_set: &ArgumentSet,
-    args: &ArgumentMap,
-    batch_registry: Option<&BatchLoaderRegistry>,
-    query_auth: Option<&QueryAuthContext>,
+    params: RelationCountParams<'_>,
 ) -> Result<ResolvedValue> {
+    let RelationCountParams {
+        schema,
+        graphql_parent_type,
+        field,
+        relation_name,
+        parent,
+        argument_set,
+        args,
+        batch_registry,
+        query_auth,
+    } = params;
     let ResolvedValue::Object(parent_obj) = parent else {
         return Err(LighthouseError::Execution(format!(
             "@count(relation: \"{relation_name}\") on `{graphql_parent_type}.{}` requires a GraphQLObject parent",
@@ -580,13 +689,8 @@ pub(crate) async fn resolve_relation_count_directive(
         )));
     };
 
-    let parent_model_name =
-        resolve_object_model_name(schema, graphql_parent_type, parent_obj.as_ref());
-    let parent_pk = schema
-        .models()
-        .get(&parent_model_name)
-        .map(|m| m.primary_key())
-        .unwrap_or("id");
+    let (parent_model_name, parent_pk) =
+        resolve_parent_model_and_pk(schema, graphql_parent_type, parent_obj.as_ref());
     let spec = resolve_named_relation_spec(schema.models(), &parent_model_name, relation_name)?;
     let target_model = schema.models().get(&spec.target);
     let query_spec = build_query_spec_with_auth(
@@ -601,48 +705,43 @@ pub(crate) async fn resolve_relation_count_directive(
 
     let loader: Arc<dyn ModelsLoader> =
         Arc::new(CountModelsLoader::new(&parent_model_name, spec, query_spec));
-    let loader_tag = "count".to_owned();
 
-    if let Some(reg) = batch_registry {
-        let key = build_batch_key(
+    dispatch_relation_loader(
+        RelationLoaderDispatch {
+            schema,
             graphql_parent_type,
-            field.response_key().as_str(),
+            field,
             relation_name,
+            parent_obj,
+            parent_pk,
             args,
-            &loader_tag,
-        );
-        let batch_loader = reg.instance(key, || loader);
-        let loaded = batch_loader
-            .load_one(Arc::clone(parent_obj), parent_pk, schema.models())
-            .await?;
-        Ok(loaded.into_resolved_value())
-    } else {
-        let mut results = loader
-            .load(std::slice::from_ref(parent_obj), schema.models())
-            .await?;
-        let loaded = results.pop().ok_or_else(|| {
-            LighthouseError::Execution("CountModelsLoader returned empty result".to_owned())
-        })?;
-        Ok(loaded.into_resolved_value())
-    }
+            loader_tag: "count",
+            loader,
+            batch_registry,
+        },
+        "CountModelsLoader returned empty result",
+    )
+    .await
 }
 
 /// Resolves `@aggregate(relation: "...")` on an object parent using [`AggregateModelsLoader`] and
 /// [`BatchLoaderRegistry`].
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_relation_aggregate_directive(
-    schema: &ExecutableSchema,
-    graphql_parent_type: &str,
-    field: &Field,
-    relation_name: &str,
-    function: AggregateFunction,
-    column: &str,
-    parent: &ResolvedValue,
-    argument_set: &ArgumentSet,
-    args: &ArgumentMap,
-    batch_registry: Option<&BatchLoaderRegistry>,
-    query_auth: Option<&QueryAuthContext>,
+    params: RelationAggregateParams<'_>,
 ) -> Result<ResolvedValue> {
+    let RelationAggregateParams {
+        schema,
+        graphql_parent_type,
+        field,
+        relation_name,
+        function,
+        column,
+        parent,
+        argument_set,
+        args,
+        batch_registry,
+        query_auth,
+    } = params;
     let ResolvedValue::Object(parent_obj) = parent else {
         return Err(LighthouseError::Execution(format!(
             "@aggregate(relation: \"{relation_name}\") on `{graphql_parent_type}.{}` requires a GraphQLObject parent",
@@ -650,13 +749,8 @@ pub(crate) async fn resolve_relation_aggregate_directive(
         )));
     };
 
-    let parent_model_name =
-        resolve_object_model_name(schema, graphql_parent_type, parent_obj.as_ref());
-    let parent_pk = schema
-        .models()
-        .get(&parent_model_name)
-        .map(|m| m.primary_key())
-        .unwrap_or("id");
+    let (parent_model_name, parent_pk) =
+        resolve_parent_model_and_pk(schema, graphql_parent_type, parent_obj.as_ref());
     let spec = resolve_named_relation_spec(schema.models(), &parent_model_name, relation_name)?;
     let target_model = schema.models().get(&spec.target);
     let query_spec = build_query_spec_with_auth(
@@ -678,28 +772,22 @@ pub(crate) async fn resolve_relation_aggregate_directive(
     ));
     let loader_tag = format!("aggregate:{function:?}:{column}");
 
-    if let Some(reg) = batch_registry {
-        let key = build_batch_key(
+    dispatch_relation_loader(
+        RelationLoaderDispatch {
+            schema,
             graphql_parent_type,
-            field.response_key().as_str(),
+            field,
             relation_name,
+            parent_obj,
+            parent_pk,
             args,
-            &loader_tag,
-        );
-        let batch_loader = reg.instance(key, || loader);
-        let loaded = batch_loader
-            .load_one(Arc::clone(parent_obj), parent_pk, schema.models())
-            .await?;
-        Ok(loaded.into_resolved_value())
-    } else {
-        let mut results = loader
-            .load(std::slice::from_ref(parent_obj), schema.models())
-            .await?;
-        let loaded = results.pop().ok_or_else(|| {
-            LighthouseError::Execution("AggregateModelsLoader returned empty result".to_owned())
-        })?;
-        Ok(loaded.into_resolved_value())
-    }
+            loader_tag: &loader_tag,
+            loader,
+            batch_registry,
+        },
+        "AggregateModelsLoader returned empty result",
+    )
+    .await
 }
 
 /// Applies `@with`, `@withCount`, `@withRelation`, and `@lazyLoad` across the entire resolved
@@ -1130,17 +1218,17 @@ fn prime_object_cohort<'a>(
                         .map(|m| m.primary_key())
                         .unwrap_or("id");
 
-                    let (rel_name, loader, loader_tag) = build_relation_loader(
+                    let (rel_name, loader, loader_tag) = build_relation_loader(RelationLoaderParams {
                         schema,
-                        &graphql_ty,
-                        &parent_model_name,
-                        sub_field,
+                        graphql_parent_type: &graphql_ty,
+                        parent_model_name: &parent_model_name,
+                        field: sub_field,
                         rel_dir,
                         kind,
-                        &arg_set,
-                        &args,
-                        None,
-                    )?;
+                        argument_set: &arg_set,
+                        args: &args,
+                        query_auth: None,
+                    })?;
 
                     // Partition cohort into parents that already have a valid preloaded value on
                     // `AnnotatedObject` (from `@with` / `@lazyLoad`) and parents that still need loading.

@@ -14,7 +14,8 @@ use crate::error::Result;
 use crate::execution::ResolvedValue;
 use crate::pagination::PaginationArgs;
 
-use super::model::{ErasedModel, GraphQLModel, ModelAdapter};
+use super::adapter::ModelAdapter;
+use super::model::{ErasedModel, GraphQLModel};
 
 /// Boxed future returned by custom `@paginate(builder: "...")` callbacks.
 pub type BoxPaginatedFuture<'a> = Pin<Box<dyn Future<Output = Result<ResolvedValue>> + Send + 'a>>;

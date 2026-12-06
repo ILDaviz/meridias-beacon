@@ -18,7 +18,8 @@ use crate::auth::{
     WhereAuthDirective, build_policy_args,
 };
 use crate::cache::{
-    CacheDirective, CacheKeyAndTagsGenerator, ClearCacheDirective, extract_parent_cache_key,
+    CacheDirective, CacheKeyAndTagsGenerator, CacheKeyParams, ClearCacheDirective,
+    extract_parent_cache_key,
 };
 use crate::cache_control::{CacheControl, CacheControlDirective};
 use crate::error::{LighthouseError, Result};
@@ -299,19 +300,19 @@ pub(crate) async fn enforce_pre_resolution_auth(
             }
             "canFind" => {
                 let parsed = CanFindDirective::from_directive(dir)?;
-                authorize_find(
+                authorize_find(AuthorizeFindParams {
                     schema,
                     parent_type,
                     field,
-                    &parsed.ability,
-                    parsed.model.as_deref(),
-                    parsed.find.as_deref(),
-                    parsed.inject_args,
-                    parsed.args.as_ref(),
+                    ability: &parsed.ability,
+                    explicit_model: parsed.model.as_deref(),
+                    find_arg: parsed.find.as_deref(),
+                    inject_args: parsed.inject_args,
+                    static_args: parsed.args.as_ref(),
                     args,
-                    state.auth_user.as_ref(),
+                    auth_user: state.auth_user.as_ref(),
                     context,
-                )
+                })
                 .await?;
             }
             "canQuery" => {
@@ -348,19 +349,19 @@ pub(crate) async fn enforce_pre_resolution_auth(
                         state.query_auth.can_query_conditions.push(cond);
                     }
                 } else if parsed.find.is_some() {
-                    authorize_find(
+                    authorize_find(AuthorizeFindParams {
                         schema,
                         parent_type,
                         field,
-                        &parsed.ability,
-                        parsed.model.as_deref(),
-                        parsed.find.as_deref(),
-                        parsed.inject_args,
-                        parsed.args.as_ref(),
+                        ability: &parsed.ability,
+                        explicit_model: parsed.model.as_deref(),
+                        find_arg: parsed.find.as_deref(),
+                        inject_args: parsed.inject_args,
+                        static_args: parsed.args.as_ref(),
                         args,
-                        state.auth_user.as_ref(),
+                        auth_user: state.auth_user.as_ref(),
                         context,
-                    )
+                    })
                     .await?;
                 } else if let ResolvedValue::Object(obj) = parent
                     && !matches!(parent_type, "Query" | "Mutation" | "Subscription")
@@ -515,15 +516,17 @@ pub(crate) async fn invalidate_clear_cache(
     field: &Field,
     args: &ArgumentMap,
     resolved: &ResolvedValue,
+    strict_context: bool,
 ) -> Result<()> {
     let directives = ClearCacheDirective::from_field(&field.definition)?;
     for dir in directives {
         let _ = dir
-            .invalidate(
+            .invalidate_with_strict(
                 schema.query_cache(),
                 schema.cache_key_generator().as_ref(),
                 args,
                 resolved,
+                strict_context,
             )
             .await?;
     }
@@ -560,15 +563,15 @@ pub(crate) fn prepare_field_cache(
         .map(|u| u.id.as_str())
         .or_else(|| context.user_id());
 
-    let key = schema.cache_key_generator().key(
+    let key = schema.cache_key_generator().key(&CacheKeyParams {
         user_id,
-        directive.private,
-        runtime_type,
-        parent_cache_key.as_deref(),
-        field.name.as_str(),
+        is_private: directive.private,
+        parent_type: runtime_type,
+        parent_id: parent_cache_key.as_deref(),
+        field_name: field.name.as_str(),
         args,
-        sel_fp.as_deref(),
-    );
+        selection_fingerprint: sel_fp.as_deref(),
+    });
 
     Ok(Some(PreparedFieldCache {
         directive,
@@ -585,6 +588,7 @@ pub(crate) async fn store_cached_field(
     prepared: &PreparedFieldCache,
     resolved: &ResolvedValue,
     completed_json: &JsonValue,
+    strict_context: bool,
 ) -> Result<()> {
     let key_gen = schema.cache_key_generator();
     let mut tags = key_gen.tags(
@@ -612,24 +616,44 @@ pub(crate) async fn store_cached_field(
 
     schema
         .query_cache()
-        .put(&prepared.key, completed_json, &tags, prepared.directive.ttl())
+        .put_with_strict(
+            &prepared.key,
+            completed_json,
+            &tags,
+            prepared.directive.ttl(),
+            strict_context,
+        )
         .await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn authorize_find(
-    schema: &ExecutableSchema,
-    parent_type: &str,
-    field: &Field,
-    ability: &str,
-    explicit_model: Option<&str>,
-    find_arg: Option<&str>,
+struct AuthorizeFindParams<'a> {
+    schema: &'a ExecutableSchema,
+    parent_type: &'a str,
+    field: &'a Field,
+    ability: &'a str,
+    explicit_model: Option<&'a str>,
+    find_arg: Option<&'a str>,
     inject_args: bool,
-    static_args: Option<&JsonValue>,
-    args: &ArgumentMap,
-    auth_user: Option<&AuthenticatedUser>,
-    context: &dyn GraphQLContext,
-) -> Result<()> {
+    static_args: Option<&'a JsonValue>,
+    args: &'a ArgumentMap,
+    auth_user: Option<&'a AuthenticatedUser>,
+    context: &'a dyn GraphQLContext,
+}
+
+async fn authorize_find(params: AuthorizeFindParams<'_>) -> Result<()> {
+    let AuthorizeFindParams {
+        schema,
+        parent_type,
+        field,
+        ability,
+        explicit_model,
+        find_arg,
+        inject_args,
+        static_args,
+        args,
+        auth_user,
+        context,
+    } = params;
     #[cfg(not(feature = "database"))]
     {
         let _ = (
