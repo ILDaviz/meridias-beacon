@@ -2,11 +2,17 @@
 #![warn(missing_docs, missing_debug_implementations)]
 //! End-to-end `#[laravel::test]` integration suite for `examples/blog-api`.
 
-use blog_api::{create_test_app, seed_sample_data, setup_database};
+use blog_api::app::create_test_app;
+use blog_api::database::seeders::SeededBlog;
 use laravel::Application;
-use laravel::testing::MakesHttpRequests;
+use laravel::testing::{MakesConsoleRequests, MakesHttpRequests};
 use lighthouse::testing::{GraphQLTestResponseExt, MakesGraphQLRequests, SubscriptionTestHelper};
 use serde_json::{Value as JsonValue, json};
+
+async fn migrate_and_seed(app: &Application) -> SeededBlog {
+    app.command("migrate --seed").await.assert_successful();
+    SeededBlog::load(app).await.expect("load seeded IDs")
+}
 
 fn json_id(value: &JsonValue) -> String {
     value
@@ -18,8 +24,7 @@ fn json_id(value: &JsonValue) -> String {
 
 #[laravel::test(app = create_test_app)]
 async fn auth_guards_where_auth_and_policies_enforce_access_control(app: Application) {
-    setup_database(&app).await.expect("setup schema");
-    let seeded = seed_sample_data(&app).await.expect("seed data");
+    let seeded = migrate_and_seed(&app).await;
 
     // 1. `@auth` returns null for guests and the authenticated user when Bearer token is sent.
     app.graphql("{ me { id name role } }")
@@ -96,8 +101,7 @@ async fn auth_guards_where_auth_and_policies_enforce_access_control(app: Applica
             createPost(input: {
                 title: "Blocked Post",
                 body: "Not allowed",
-                published: true,
-                views: 0
+                published: true
             }) { id }
         }"#,
     )
@@ -119,15 +123,16 @@ async fn auth_guards_where_auth_and_policies_enforce_access_control(app: Applica
 
 #[laravel::test(app = create_test_app)]
 async fn pagination_paginator_and_connection_with_nested_relations(app: Application) {
-    setup_database(&app).await.expect("setup schema");
-    let _seeded = seed_sample_data(&app).await.expect("seed data");
+    let _seeded = migrate_and_seed(&app).await;
 
-    // 1. `PAGINATOR` page 1 (`first: 2, page: 1`) ordered by `VIEWS DESC`
+    // 1. `PAGINATOR` page 1 (`first: 1, page: 1`) ordered by `VIEWS DESC`.
+    //    `scopes: ["published"]` hides unpublished drafts (`total` == 2, not 3),
+    //    and `@count(relation: "comments")` resolves `comments_count` in batched SQL.
     let page1 = app
         .graphql(
             r#"{
                 posts(
-                    first: 2
+                    first: 1
                     page: 1
                     orderBy: [{ column: VIEWS, order: DESC }]
                 ) {
@@ -143,6 +148,7 @@ async fn pagination_paginator_and_connection_with_nested_relations(app: Applicat
                         id
                         title
                         views
+                        comments_count
                         author { name }
                         comments { body }
                         tags {
@@ -156,22 +162,20 @@ async fn pagination_paginator_and_connection_with_nested_relations(app: Applicat
         .await;
     page1.assert_graphql_ok();
     page1
-        .assert_graphql_data_path("posts.paginatorInfo.count", 2)
+        .assert_graphql_data_path("posts.paginatorInfo.count", 1)
         .assert_graphql_data_path("posts.paginatorInfo.currentPage", 1)
         .assert_graphql_data_path("posts.paginatorInfo.hasMorePages", true)
-        .assert_graphql_data_path("posts.paginatorInfo.total", 3)
+        .assert_graphql_data_path("posts.paginatorInfo.total", 2)
         .assert_graphql_data_path("posts.data.0.title", "Reverb Subscriptions Deep Dive")
-        .assert_graphql_data_path("posts.data.0.author.name", "Alice Admin")
-        .assert_graphql_data_path("posts.data.1.title", "Rust GraphQL Guide")
-        .assert_graphql_data_path("posts.data.1.tags.0.name", "Rust")
-        .assert_graphql_data_path("posts.data.1.tags.0.pivot.featured", 1);
+        .assert_graphql_data_path("posts.data.0.comments_count", 1)
+        .assert_graphql_data_path("posts.data.0.author.name", "Alice Admin");
 
-    // 2. Relay `CONNECTION` cursor pagination (`first: 2`)
+    // 2. Relay `CONNECTION` cursor pagination (`first: 1`) also enforces `scopes: ["published"]`.
     let conn1 = app
         .graphql(
             r#"{
                 postsConnection(
-                    first: 2
+                    first: 1
                     orderBy: [{ column: ID, order: ASC }]
                 ) {
                     pageInfo {
@@ -186,6 +190,10 @@ async fn pagination_paginator_and_connection_with_nested_relations(app: Applicat
                         node {
                             id
                             title
+                            tags {
+                                name
+                                pivot { featured }
+                            }
                         }
                     }
                 }
@@ -196,8 +204,10 @@ async fn pagination_paginator_and_connection_with_nested_relations(app: Applicat
     conn1
         .assert_graphql_data_path("postsConnection.pageInfo.hasNextPage", true)
         .assert_graphql_data_path("postsConnection.pageInfo.hasPreviousPage", false)
-        .assert_graphql_data_path("postsConnection.pageInfo.total", 3)
-        .assert_graphql_data_path("postsConnection.edges.0.node.title", "Rust GraphQL Guide");
+        .assert_graphql_data_path("postsConnection.pageInfo.total", 2)
+        .assert_graphql_data_path("postsConnection.edges.0.node.title", "Rust GraphQL Guide")
+        .assert_graphql_data_path("postsConnection.edges.0.node.tags.0.name", "Rust")
+        .assert_graphql_data_path("postsConnection.edges.0.node.tags.0.pivot.featured", 1);
 
     let end_cursor = conn1.graphql_data()["postsConnection"]["pageInfo"]["endCursor"]
         .as_str()
@@ -230,28 +240,51 @@ async fn pagination_paginator_and_connection_with_nested_relations(app: Applicat
     conn2
         .assert_graphql_data_path("postsConnection.pageInfo.hasNextPage", false)
         .assert_graphql_data_path("postsConnection.pageInfo.hasPreviousPage", true)
-        .assert_graphql_data_path("postsConnection.edges.0.node.title", "Upcoming Draft");
+        .assert_graphql_data_path(
+            "postsConnection.edges.0.node.title",
+            "Reverb Subscriptions Deep Dive",
+        );
+
+    // 3. `SecurityConfig` (`max_query_depth: 7`) blocks recursive relation DoS queries.
+    app.graphql(
+        r#"{
+            posts {
+                data {
+                    comments {
+                        post {
+                            comments {
+                                post {
+                                    comments {
+                                        post {
+                                            id
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }"#,
+    )
+    .await
+    .assert_graphql_error("depth");
 }
 
 #[laravel::test(app = create_test_app)]
 async fn where_conditions_where_has_conditions_and_order_by(app: Application) {
-    setup_database(&app).await.expect("setup schema");
-    let _seeded = seed_sample_data(&app).await.expect("seed data");
+    let _seeded = migrate_and_seed(&app).await;
 
-    // 1. `@whereConditions` with `AND` / `OR` + relation `@orderBy` (`author.name ASC`)
+    // 1. `@whereConditions` (`OR`) + relation `@orderBy` (`author.name ASC`),
+    //    automatically scoped to `published = true` via `@paginate(scopes: ["published"])`.
     let filtered = app
         .graphql(
             r#"{
                 posts(
                     where: {
-                        AND: [
-                            { column: PUBLISHED, operator: EQ, value: true }
-                            {
-                                OR: [
-                                    { column: VIEWS, operator: GTE, value: 300 }
-                                    { column: TITLE, operator: LIKE, value: "%Guide%" }
-                                ]
-                            }
+                        OR: [
+                            { column: VIEWS, operator: GTE, value: 300 }
+                            { column: TITLE, operator: LIKE, value: "%Guide%" }
                         ]
                     }
                     orderBy: [
@@ -302,22 +335,18 @@ async fn where_conditions_where_has_conditions_and_order_by(app: Application) {
 
 #[laravel::test(app = create_test_app)]
 async fn nested_mutations_validation_and_reverb_subscriptions(app: Application) {
-    setup_database(&app).await.expect("setup schema");
-    let seeded = seed_sample_data(&app).await.expect("seed data");
+    let seeded = migrate_and_seed(&app).await;
     let helper = SubscriptionTestHelper::from_app(&app).await;
 
     // 1. Validation (`@rules`) rejects titles shorter than 3 chars.
-    app.graphql_with_variables(
-        r#"mutation($authorId: ID!) {
+    app.graphql(
+        r#"mutation {
             createPost(input: {
                 title: "Hi"
                 body: "Too short"
                 published: true
-                views: 0
-                author: { connect: $authorId }
             }) { id }
         }"#,
-        json!({ "authorId": seeded.editor_id.to_string() }),
     )
     .header("authorization", "Bearer tok-editor")
     .await
@@ -359,17 +388,15 @@ async fn nested_mutations_validation_and_reverb_subscriptions(app: Application) 
         auth_resp.json()
     );
 
-    // 3. Nested `@create` with BelongsTo (`connect`), HasMany (`comments.create`), and
-    //    BelongsToMany (`tags.connect` with pivot + `tags.create`) + `@broadcast`.
+    // 3. Nested `@create` with server-injected `author_id` (`@inject` from `@guard` user),
+    //    default `views: 0`, HasMany (`comments.create`), and BelongsToMany (`tags.connect` + `tags.create`) + `@broadcast`.
     let created = app
         .graphql_with_variables(
-            r#"mutation($authorId: ID!, $readerId: Int!, $rustTagId: ID!) {
+            r#"mutation($readerId: Int!, $rustTagId: ID!) {
                 createPost(input: {
                     title: "Nested Mutations Guide"
                     body: "Atomic SQLite writes with Lighthouse."
                     published: true
-                    views: 42
-                    author: { connect: $authorId }
                     comments: {
                         create: [
                             { author_id: $readerId, body: "First nested comment!" }
@@ -382,6 +409,8 @@ async fn nested_mutations_validation_and_reverb_subscriptions(app: Application) 
                 }) {
                     id
                     title
+                    views
+                    comments_count
                     author { id name }
                     comments { id body }
                     tags {
@@ -392,7 +421,6 @@ async fn nested_mutations_validation_and_reverb_subscriptions(app: Application) 
                 }
             }"#,
             json!({
-                "authorId": seeded.editor_id.to_string(),
                 "readerId": seeded.reader_id,
                 "rustTagId": seeded.rust_tag_id.to_string()
             }),
@@ -402,6 +430,8 @@ async fn nested_mutations_validation_and_reverb_subscriptions(app: Application) 
     created.assert_graphql_ok();
     created
         .assert_graphql_data_path("createPost.title", "Nested Mutations Guide")
+        .assert_graphql_data_path("createPost.views", 0)
+        .assert_graphql_data_path("createPost.comments_count", 1)
         .assert_graphql_data_path("createPost.author.name", "Bob Editor")
         .assert_graphql_data_path("createPost.comments.0.body", "First nested comment!");
 

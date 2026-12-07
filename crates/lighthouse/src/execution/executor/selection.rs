@@ -10,7 +10,9 @@ use apollo_compiler::validation::Valid;
 use apollo_compiler::{ExecutableDocument, Schema};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
+use crate::ast::ASTHelper;
 use crate::cache_control::CacheControl;
+use crate::directives::arguments::InjectDirective;
 use crate::directives::types::{
     DeprecatedDirective, DeprecatedKind, DeprecatedUsage, InterfaceDirective, UnionDirective,
 };
@@ -25,7 +27,9 @@ use super::inputs::prepare_field_arguments;
 use super::middleware::{
     FieldPipelineParams, check_throttle_and_validation, execute_resolved_field_pipeline,
 };
-use crate::execution::arguments::ast_value_to_json;
+use crate::execution::arguments::{
+    Argument, ArgumentSet, ArgumentType, NamedType as ArgNamedType, ast_value_to_json,
+};
 use crate::execution::auth_cache::{
     apply_cache_control_for_cached_selection, apply_field_cache_control, apply_type_cache_control,
     enforce_pre_resolution_auth, prepare_field_cache, store_cached_field,
@@ -34,7 +38,7 @@ use crate::execution::context::GraphQLContext;
 use crate::execution::ecosystem::OperationTraceHandle;
 use crate::execution::error_handler::{ErrorPool, GraphQLLocation};
 use crate::execution::introspection::{is_ast_element_visible, is_schema_element_visible};
-use crate::execution::schema::{ExecutableSchema, directive_string_arg};
+use crate::execution::schema::{ArgumentMap, ExecutableSchema, directive_string_arg};
 use crate::execution::value::ResolvedValue;
 
 pub(super) struct SelectionExecutionParams<'a> {
@@ -306,7 +310,7 @@ pub(in crate::execution) async fn execute_single_field_into_map(
             }
         };
 
-    let argument_set =
+    let mut argument_set =
         match prepare_field_arguments(schema, runtime_type, field, variables, context.as_ref()).await
         {
             Ok(s) => s,
@@ -316,7 +320,7 @@ pub(in crate::execution) async fn execute_single_field_into_map(
                 return;
             }
         };
-    let args = argument_set.to_value_map();
+    let mut args = argument_set.to_value_map();
 
     if let Err(err) = check_throttle_and_validation(
         schema,
@@ -350,6 +354,10 @@ pub(in crate::execution) async fn execute_single_field_into_map(
             return;
         }
     };
+
+    if let Some(ref auth_user) = pre_auth.auth_user {
+        inject_authenticated_user_args(field, &auth_user.id, &mut argument_set, &mut args);
+    }
 
     let prepared_cache = match prepare_field_cache(
         schema,
@@ -825,6 +833,43 @@ pub(in crate::execution) async fn resolve_runtime_type(
         _ => {}
     }
     Ok(parent_type_name(parent, ty_name).to_owned())
+}
+
+fn inject_authenticated_user_args(
+    field: &Field,
+    user_id: &str,
+    argument_set: &mut ArgumentSet,
+    args: &mut ArgumentMap,
+) {
+    for dir in ASTHelper::find_directives(&field.definition.directives, "inject") {
+        let Some(inject) = InjectDirective::from_directive(dir) else {
+            continue;
+        };
+        if !matches!(inject.context_path.as_str(), "user.id" | "user_id") {
+            continue;
+        }
+        let target = inject.target_name();
+        if args.get(target).is_some_and(|v| !v.is_null()) {
+            continue;
+        }
+        let value = JsonValue::String(user_id.to_owned());
+        args.insert(target.to_owned(), value.clone());
+        if let Some(existing) = argument_set.arguments.get_mut(target) {
+            existing.value = value;
+        } else {
+            argument_set.arguments.insert(
+                target.to_owned(),
+                Argument::simple(
+                    target,
+                    value,
+                    ArgumentType::Named(ArgNamedType {
+                        name: "String".to_owned(),
+                        non_null: false,
+                    }),
+                ),
+            );
+        }
+    }
 }
 
 fn find_concrete_type_for_object(
