@@ -6,7 +6,7 @@ use blog_api::app::create_test_app;
 use blog_api::database::seeders::SeededBlog;
 use laravel::Application;
 use laravel::testing::{MakesConsoleRequests, MakesHttpRequests};
-use lighthouse::testing::{GraphQLTestResponseExt, MakesGraphQLRequests, SubscriptionTestHelper};
+use meridias_beacon::testing::{GraphQLTestResponseExt, MakesGraphQLRequests, SubscriptionTestHelper};
 use serde_json::{Value as JsonValue, json};
 
 async fn migrate_and_seed(app: &Application) -> SeededBlog {

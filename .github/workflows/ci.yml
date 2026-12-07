@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Test, Clippy & Docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test (--no-default-features)
+        run: cargo test --no-default-features
+
+      - name: Test (--all-features)
+        run: cargo test --all-features
+
+      - name: Clippy (--all-targets --all-features)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Docs (--no-deps --all-features)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --all-features
+
+      - name: Package meridias-beacon-macros
+        run: cargo package --manifest-path crates/meridias-beacon-macros/Cargo.toml --locked
+
+      - name: Example blog-api tests & clippy
+        run: |
+          cargo test --manifest-path examples/blog-api/Cargo.toml
+          cargo clippy --manifest-path examples/blog-api/Cargo.toml --all-targets -- -D warnings

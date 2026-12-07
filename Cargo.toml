@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/lighthouse",
-    "crates/lighthouse-macros",
+    "crates/meridias-beacon",
+    "crates/meridias-beacon-macros",
 ]
 exclude = ["examples/blog-api"]
 
@@ -10,6 +10,8 @@ exclude = ["examples/blog-api"]
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
+repository = "https://github.com/ILDaviz/meridias-beacon"
+homepage = "https://github.com/ILDaviz/meridias-beacon"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -29,7 +31,7 @@ hmac = "0.12"
 http = "1"
 inventory = "0.3"
 laravel-rust = { version = "0.2.0", default-features = false }
-lighthouse-macros = { path = "crates/lighthouse-macros" }
+meridias-beacon-macros = { version = "0.1.0", path = "crates/meridias-beacon-macros" }
 proc-macro2 = "1"
 prost = "0.14"
 quote = "1"

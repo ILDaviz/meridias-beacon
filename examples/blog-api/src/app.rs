@@ -5,12 +5,12 @@ use laravel::foundation::ApplicationBuilder;
 
 laravel::db::migrations!(fn migrations = "database/migrations");
 
-/// Configures the Blog API application with embedded migrations, seeders, and `LighthouseServiceProvider`.
+/// Configures the Blog API application with embedded migrations, seeders, and `MeridiasBeaconServiceProvider`.
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
         .with_migrations(migrations())
         .with_providers(|providers| {
-            providers.add(crate::graphql::blog_lighthouse_provider());
+            providers.add(crate::graphql::blog_beacon_provider());
         })
         .with_seeders(|seeders, _| {
             seeders.discover(env!("CARGO_CRATE_NAME"));

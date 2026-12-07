@@ -19,7 +19,7 @@
 <a name="crud-mutations"></a>
 ## CRUD Mutations
 
-`lighthouse-rust` provides zero-boilerplate ORM mutation directives backed by `GraphQLModel` and `ResolveNested`.
+`meridias-beacon` provides zero-boilerplate ORM mutation directives backed by `GraphQLModel` and `ResolveNested`.
 
 <a name="creating-models-create--createmany"></a>
 ### Creating models (`@create` & `@createMany`)
@@ -92,14 +92,14 @@ type Mutation {
 <a name="transactional-mutations"></a>
 ## Transactional Mutations
 
-By default (`LighthouseConfig::transactional_mutations = true`), every ORM mutation—including all nested relationship writes—executes inside a database transaction (`TransactionalMutations`). If any nested step or validation fails, the entire mutation rolls back cleanly with zero partial rows committed.
+By default (`MeridiasBeaconConfig::transactional_mutations = true`), every ORM mutation—including all nested relationship writes—executes inside a database transaction (`TransactionalMutations`). If any nested step or validation fails, the entire mutation rolls back cleanly with zero partial rows committed.
 
-You can toggle this globally via `.env` (`LIGHTHOUSE_TRANSACTIONAL_MUTATIONS=false`) or on `LighthouseServiceProvider::new().transactional_mutations(false)`.
+You can toggle this globally via `.env` (`BEACON_TRANSACTIONAL_MUTATIONS=false`) or on `MeridiasBeaconServiceProvider::new().transactional_mutations(false)`.
 
 <a name="nested-mutations"></a>
 ## Nested Mutations
 
-When an input field matches a relationship defined on the `#[lighthouse::model]`, `ResolveNested` delegates pre-save and post-save operations to the matching nested handler (`NestedBelongsTo`, `NestedOneToOne`, `NestedOneToMany`, `NestedManyToMany`, `NestedMorphTo`).
+When an input field matches a relationship defined on the `#[meridias_beacon::model]`, `ResolveNested` delegates pre-save and post-save operations to the matching nested handler (`NestedBelongsTo`, `NestedOneToOne`, `NestedOneToMany`, `NestedManyToMany`, `NestedMorphTo`).
 
 <a name="belongsto-create-update-upsert-connect-disconnect-delete"></a>
 ### BelongsTo (`create`, `update`, `upsert`, `connect`, `disconnect`, `delete`)
@@ -170,7 +170,7 @@ input TagsRelationInput {
 }
 ```
 
-Declare pivot columns in Rust using `#[lighthouse(relation(pivot_columns = ["featured"]))]`. Both flat (`{ id: "1", featured: true }`) and nested (`{ id: "1", pivot: { featured: true } }`) pivot payloads are supported.
+Declare pivot columns in Rust using `#[meridias_beacon(relation(pivot_columns = ["featured"]))]`. Both flat (`{ id: "1", featured: true }`) and nested (`{ id: "1", pivot: { featured: true } }`) pivot payloads are supported.
 
 <a name="morphto-connect--disconnect"></a>
 ### MorphTo (`connect` & `disconnect`)
@@ -187,7 +187,7 @@ input CommentableMorphInput {
 }
 ```
 
-Register morph aliases via `#[model(morph = "post")]` or `LighthouseServiceProvider::register_morph_type("post", "Post")`.
+Register morph aliases via `#[model(morph = "post")]` or `MeridiasBeaconServiceProvider::register_morph_type("post", "Post")`.
 
 <a name="input-field-arg-directives-create-update-delete"></a>
 ### Input-field arg directives (`@create`, `@update`, `@delete`)
@@ -204,7 +204,7 @@ input CreatePostDirectInput {
 <a name="soft-deletes"></a>
 ## Soft Deletes
 
-Mark a model with `#[lighthouse::model(soft_deletes)]` (defaults to `"deleted_at"`, or pass `soft_deletes = "archived_at"`).
+Mark a model with `#[meridias_beacon::model(soft_deletes)]` (defaults to `"deleted_at"`, or pass `soft_deletes = "archived_at"`).
 
 - `@softDeletes` on query/relation fields automatically injects `trashed: Trashed` (`WITHOUT`, `WITH`, `ONLY`) and filters out deleted records by default (`WITHOUT`).
 - `@trashed` marks an explicit `Trashed` argument.

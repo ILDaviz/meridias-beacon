@@ -17,7 +17,7 @@
 Enable the `federation` feature on `lighthouse`:
 
 ```toml
-lighthouse = { version = "0.1.0", default-features = false, features = ["federation", "database-sqlite"] }
+meridias-beacon = { version = "0.1.0", default-features = false, features = ["federation", "database-sqlite"] }
 ```
 
 <a name="federated-sdl--directives"></a>
@@ -46,14 +46,14 @@ When federated types are present, `ASTManipulator` automatically injects `_Any`,
 <a name="entity-resolvers--batching-batchedentityresolver"></a>
 ### Entity resolvers & batching (`BatchedEntityResolver`)
 
-Register single or batched entity resolvers on `LighthouseServiceProvider`:
+Register single or batched entity resolvers on `MeridiasBeaconServiceProvider`:
 
 ```rust
-use lighthouse::execution::ResolvedValue;
-use lighthouse::LighthouseServiceProvider;
+use meridias_beacon::execution::ResolvedValue;
+use meridias_beacon::MeridiasBeaconServiceProvider;
 use serde_json::{Value as JsonValue, json};
 
-let provider = LighthouseServiceProvider::new()
+let provider = MeridiasBeaconServiceProvider::new()
     .schema_sdl(sdl)
     .register_batched_entity_resolver_fn("Product", |reps, _ctx| {
         Box::pin(async move {
@@ -74,12 +74,12 @@ let provider = LighthouseServiceProvider::new()
     });
 ```
 
-`EntityResolverProvider` groups interleaved `_entities` representations by `__typename` into a single batched call per type while preserving the exact input order. For ORM models (`#[lighthouse::model]`), if no custom entity resolver is registered, `EntityResolverProvider` automatically falls back to querying the registered `ModelRegistry` by key fields.
+`EntityResolverProvider` groups interleaved `_entities` representations by `__typename` into a single batched call per type while preserving the exact input order. For ORM models (`#[meridias_beacon::model]`), if no custom entity resolver is registered, `EntityResolverProvider` automatically falls back to querying the registered `ModelRegistry` by key fields.
 
 <a name="subgraph-sdl-printing-federationprinter"></a>
 ### Subgraph SDL printing (`FederationPrinter`)
 
-`Query._service { sdl }` (and `lighthouse:print-schema --federation`) uses `FederationPrinter` to emit clean subgraph SDL preserving `@link` and Federation directives while stripping internal directives and boilerplate (`_Service`, `_Any`, `_Entity`).
+`Query._service { sdl }` (and `beacon:print-schema --federation`) uses `FederationPrinter` to emit clean subgraph SDL preserving `@link` and Federation directives while stripping internal directives and boilerplate (`_Service`, `_Any`, `_Entity`).
 
 <a name="relay-global-object-identification-global-id"></a>
 ## Relay Global Object Identification (`global-id`)
@@ -109,7 +109,7 @@ type Query {
 <a name="node-and-querynodeid-id"></a>
 ### `@node` and `Query.node(id: ID!)`
 
-`NodeManipulator` injects `interface Node { id: ID! }` and `Query.node(id: ID!): Node` whenever any type has `@node`. Register custom lookup callbacks via `LighthouseServiceProvider::register_node_resolver("Account", |id, ctx| ...)`—or let `NodeRegistry` fall back automatically to `ModelRegistry` for `#[lighthouse::model]` types!
+`NodeManipulator` injects `interface Node { id: ID! }` and `Query.node(id: ID!): Node` whenever any type has `@node`. Register custom lookup callbacks via `MeridiasBeaconServiceProvider::register_node_resolver("Account", |id, ctx| ...)`—or let `NodeRegistry` fall back automatically to `ModelRegistry` for `#[meridias_beacon::model]` types!
 
 <a name="full-text-search-search"></a>
 ## Full-Text Search (`search`)
@@ -125,7 +125,7 @@ type Query {
 }
 ```
 
-Register a `SearchEngineAdapter` (`InMemorySearchEngine` for tests or `LaravelSearchableAdapter` for `laravel::search`) and `ScoutEnhancer` callbacks on `LighthouseServiceProvider` via `register_search_engine`, `with_default_search_engine`, and `register_scout_builder_fn`. `@search` composes seamlessly with `@all` and `@paginate` (`PAGINATOR`, `SIMPLE`, `CONNECTION`).
+Register a `SearchEngineAdapter` (`InMemorySearchEngine` for tests or `LaravelSearchableAdapter` for `laravel::search`) and `ScoutEnhancer` callbacks on `MeridiasBeaconServiceProvider` via `register_search_engine`, `with_default_search_engine`, and `register_scout_builder_fn`. `@search` composes seamlessly with `@all` and `@paginate` (`PAGINATOR`, `SIMPLE`, `CONNECTION`).
 
 <a name="feature-flags-feature-flags"></a>
 ## Feature Flags (`feature-flags`)
@@ -138,10 +138,10 @@ type Query {
 }
 ```
 
-Register static or context-aware async flags on `LighthouseServiceProvider`:
+Register static or context-aware async flags on `MeridiasBeaconServiceProvider`:
 
 ```rust
-let provider = LighthouseServiceProvider::new()
+let provider = MeridiasBeaconServiceProvider::new()
     .register_feature_flag("search_v2", true)
     .register_feature_flag_fn("admin_beta", |ctx| async move {
         Ok(ctx.user_id() == Some("1"))

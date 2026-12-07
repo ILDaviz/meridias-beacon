@@ -3,7 +3,7 @@
 - [Declarative Validation (`@rules` & `@rulesForArray`)](#declarative-validation-rules--rulesforarray)
   - [Validating nested inputs (`@validate` & `WithReferenceRule`)](#validating-nested-inputs-validate--withreferencerule)
   - [Custom messages & attribute labels](#custom-messages--attribute-labels)
-- [Validator Classes (`#[lighthouse::validator]` & `@validator`)](#validator-classes-lighthousevalidator--validator)
+- [Validator Classes (`#[meridias_beacon::validator]` & `@validator`)](#validator-classes-lighthousevalidator--validator)
   - [Async validation rules (`AsyncValidationRule` & `LaravelRuleAdapter`)](#async-validation-rules-asyncvalidationrule--laravelruleadapter)
 - [Validation Error Format](#validation-error-format)
 - [Rate Limiting (`@throttle`)](#rate-limiting-throttle)
@@ -49,17 +49,17 @@ Both `@rules` and `@rulesForArray` support:
 - `attribute: "friendly label"`
 
 <a name="validator-classes-lighthousevalidator--validator"></a>
-## Validator Classes (`#[lighthouse::validator]` & `@validator`)
+## Validator Classes (`#[meridias_beacon::validator]` & `@validator`)
 
-For complex or reusable validation logic, implement `lighthouse::validation::Validator` and annotate the struct with `#[lighthouse::validator]`:
+For complex or reusable validation logic, implement `meridias_beacon::validation::Validator` and annotate the struct with `#[meridias_beacon::validator]`:
 
 ```rust
 use std::collections::BTreeMap;
 use serde_json::Value as JsonValue;
-use lighthouse::validation::Validator;
+use meridias_beacon::validation::Validator;
 
 #[derive(Debug, Default)]
-#[lighthouse::validator]
+#[meridias_beacon::validator]
 pub struct MutationRegisterAccountValidator;
 
 impl Validator for MutationRegisterAccountValidator {
@@ -99,7 +99,7 @@ type Mutation {
 <a name="async-validation-rules-asyncvalidationrule--laravelruleadapter"></a>
 ### Async validation rules (`AsyncValidationRule` & `LaravelRuleAdapter`)
 
-Inside `Validator::async_rules()` (or globally via `LighthouseServiceProvider::register_async_validation_rule`), attach custom async rules—or adapt any `laravel::validation::ValidationRule` using `LaravelRuleAdapter::new("rule_name", MyRule)`.
+Inside `Validator::async_rules()` (or globally via `MeridiasBeaconServiceProvider::register_async_validation_rule`), attach custom async rules—or adapt any `laravel::validation::ValidationRule` using `LaravelRuleAdapter::new("rule_name", MyRule)`.
 
 <a name="validation-error-format"></a>
 ## Validation Error Format
@@ -128,10 +128,10 @@ Inside `Validator::async_rules()` (or globally via `LighthouseServiceProvider::r
 Protect fields from abuse with `@throttle`:
 
 - **Inline window**: `@throttle(maxAttempts: 5, decayMinutes: 1.0, prefix: "auth")`
-- **Named limiter**: `@throttle(name: "strict-export")` backed by `LighthouseServiceProvider::register_fixed_rate_limiter` or `register_rate_limiter`
+- **Named limiter**: `@throttle(name: "strict-export")` backed by `MeridiasBeaconServiceProvider::register_fixed_rate_limiter` or `register_rate_limiter`
 
 ```rust
-let provider = LighthouseServiceProvider::new()
+let provider = MeridiasBeaconServiceProvider::new()
     .register_fixed_rate_limiter("strict-export", 10, 60);
 ```
 
@@ -140,12 +140,12 @@ When exceeded, `@throttle` returns a `RateLimitException` (`extensions.category 
 <a name="query-security-complexity-depth--introspection"></a>
 ## Query Security (`@complexity`, Depth & Introspection)
 
-Configure global query security limits via `SecurityConfig` (or `LIGHTHOUSE_SECURITY_*` environment variables):
+Configure global query security limits via `SecurityConfig` (or `BEACON_SECURITY_*` environment variables):
 
 ```rust
-use lighthouse::config::SecurityConfig;
+use meridias_beacon::config::SecurityConfig;
 
-let provider = LighthouseServiceProvider::new().security(SecurityConfig {
+let provider = MeridiasBeaconServiceProvider::new().security(SecurityConfig {
     max_query_complexity: 250,
     max_query_depth: 10,
     disable_introspection: true,
@@ -153,5 +153,5 @@ let provider = LighthouseServiceProvider::new().security(SecurityConfig {
 ```
 
 - **Query Depth (`MaxQueryDepthRule`)**: Rejects queries exceeding `max_query_depth` (fragments are traversed accurately; introspection fields are excluded).
-- **Query Complexity (`MaxQueryComplexityRule` + `@complexity`)**: Assign static costs (`@complexity(cost: 15)`) or register dynamic `ComplexityResolverDirective` calculators (`@complexity(resolver: "listMultiplier")` via `LighthouseServiceProvider::register_complexity_resolver`).
+- **Query Complexity (`MaxQueryComplexityRule` + `@complexity`)**: Assign static costs (`@complexity(cost: 15)`) or register dynamic `ComplexityResolverDirective` calculators (`@complexity(resolver: "listMultiplier")` via `MeridiasBeaconServiceProvider::register_complexity_resolver`).
 - **Introspection (`DisableIntrospectionRule`)**: Blocks `__schema` and `__type` when `disable_introspection` is `true`.

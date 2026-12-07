@@ -1,6 +1,6 @@
 # `blog-api` Example
 
-A complete, standalone Blog GraphQL API built with [`lighthouse-rust`](../../README.md) and [`laravel-rust`](https://crates.io/crates/laravel-rust) (`0.2.0`) on SQLite and Laravel Reverb, following Laravel Rust's canonical directory layout.
+A complete, standalone Blog GraphQL API built with [`meridias-beacon`](../../README.md) and [`laravel-rust`](https://crates.io/crates/laravel-rust) (`0.2.0`) on SQLite and Laravel Reverb, following Laravel Rust's canonical directory layout.
 
 ## Directory Structure
 
@@ -23,22 +23,22 @@ examples/blog-api/
 │   ├── lib.rs                      # Crate module exports
 │   ├── main.rs                     # Binary & Artisan CLI entrypoint
 │   ├── models/                     # `User`, `Post` (`#[scopes]`), `Comment`, `Tag`
-│   ├── policies/                   # `PostPolicy` (`#[lighthouse::policy]` + `#[laravel_policy]`)
+│   ├── policies/                   # `PostPolicy` (`#[meridias_beacon::policy]` + `#[laravel_policy]`)
 │   └── graphql/
-│       ├── mod.rs                  # `LighthouseServiceProvider` & Bearer guard
+│       ├── mod.rs                  # `MeridiasBeaconServiceProvider` & Bearer guard
 │       └── subscriptions/
-│           └── post_published.rs   # `#[lighthouse::subscription]` (Reverb v2)
+│           └── post_published.rs   # `#[meridias_beacon::subscription]` (Reverb v2)
 └── tests/
     └── blog_api.rs                 # `#[laravel::test]` suite using `.refresh_database().seed(...)`
 ```
 
 ## What It Demonstrates
 
-1. **Authentication & Authorization** (`@guard`, `@auth`, `@whereAuth`, server-side `@inject(context: "user_id", name: "author_id")`, `#[lighthouse::policy]` + `@canModel`, `@canFind`, `@canResolved`, `@canRoot`)
+1. **Authentication & Authorization** (`@guard`, `@auth`, `@whereAuth`, server-side `@inject(context: "user_id", name: "author_id")`, `#[meridias_beacon::policy]` + `@canModel`, `@canFind`, `@canResolved`, `@canRoot`)
 2. **Pagination & Query Security** (`@paginate` with `PAGINATOR` + `CONNECTION`, `scopes: ["published"]`, `@count(relation: "comments")`, `SecurityConfig` depth & complexity limits)
 3. **Nested Mutations** (`@create`, `@update`, `@delete` across `HasMany` and `BelongsToMany` with pivot columns)
 4. **Dynamic Filtering & Sorting** (`@whereConditions` with `OR`, `@whereHasConditions`, and `@orderBy` across columns and relations)
-5. **Real-Time Subscriptions over Laravel Reverb** (`@subscription`, `@broadcast`, `#[lighthouse::subscription]`, signed Reverb channel auth)
+5. **Real-Time Subscriptions over Laravel Reverb** (`@subscription`, `@broadcast`, `#[meridias_beacon::subscription]`, signed Reverb channel auth)
 6. **Validation & Exact Name Mapping** (`@rules`, `@spread`, and `@rename`)
 
 ## Running Tests & Clippy
@@ -54,7 +54,7 @@ cargo clippy --manifest-path examples/blog-api/Cargo.toml --all-targets -- -D wa
 cd examples/blog-api
 cp .env.example .env
 cargo run -- migrate --seed
-cargo run -- lighthouse:validate-schema
+cargo run -- beacon:validate-schema
 cargo run -- serve
 ```
 

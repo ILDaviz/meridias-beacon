@@ -1,21 +1,21 @@
-# lighthouse-rust
+# meridias-beacon
 
 An SDL-first GraphQL server framework for [Laravel for Rust](https://laravel.com/rust) (`laravel-rust = "0.2.0"`), inspired by [`nuwave/lighthouse`](https://github.com/nuwave/lighthouse).
 
-`lighthouse-rust` pairs a native schema-first GraphQL engine (built on `apollo-compiler` and Tokio) with Laravel Rust's `ServiceProvider`, `#[model]` ORM, `#[policy]` authorization, validation rules, Reverb broadcasting, caching, queues, and console CLI.
+`meridias-beacon` pairs a native schema-first GraphQL engine (built on `apollo-compiler` and Tokio) with Laravel Rust's `ServiceProvider`, `#[model]` ORM, `#[policy]` authorization, validation rules, Reverb broadcasting, caching, queues, and console CLI.
 
 ## Highlights
 
 - **SDL-First Native Engine**: Your `.graphql` schema is the single source of truth. Built-in AST manipulators rewrite `@paginate`, `@whereConditions`, `@orderBy`, `@softDeletes`, `@node`, and Apollo Federation types automatically.
 - **Strict Exact SDL ↔ Rust Matching**: Field and argument names match Rust structs and models 1:1 with zero implicit case conversion; use `@rename(attribute: "...")` whenever SDL names differ.
-- **Zero-Ceremony Proc-Macros + Explicit Overrides**: Auto-discover components via `#[lighthouse::model]`, `#[lighthouse::policy]`, `#[lighthouse::resolver]`, `#[lighthouse::directive]`, `#[lighthouse::scalar]`, `#[lighthouse::enum_type]`, `#[lighthouse::validator]`, `#[lighthouse::scope]`, `#[lighthouse::subscription]`, and compile-time `include_schema!("...")`, or register/override explicitly on `LighthouseServiceProvider`.
+- **Zero-Ceremony Proc-Macros + Explicit Overrides**: Auto-discover components via `#[meridias_beacon::model]`, `#[meridias_beacon::policy]`, `#[meridias_beacon::resolver]`, `#[meridias_beacon::directive]`, `#[meridias_beacon::scalar]`, `#[meridias_beacon::enum_type]`, `#[meridias_beacon::validator]`, `#[meridias_beacon::scope]`, `#[meridias_beacon::subscription]`, and compile-time `include_schema!("...")`, or register/override explicitly on `MeridiasBeaconServiceProvider`.
 - **Full ORM & Anti-N+1 Batching**: `@all`, `@find`, `@first`, `@count`, `@aggregate`, `@paginate` (`PAGINATOR`, `SIMPLE`, `CONNECTION`), all 11 relationship directives (`@belongsTo`, `@hasOne`, `@hasMany`, `@belongsToMany`, `*Through`, `Morph*`) with automatic cohort batch loading, nested mutations (`@create`, `@update`, `@upsert`, `@delete`), and soft deletes (`@softDeletes`, `@trashed`, `@restore`, `@forceDelete`).
-- **Real-Time & Enterprise Ready**: Laravel Reverb / Pusher / Echo SSE / Log subscriptions (`@subscription`, `@broadcast`), `@defer` incremental `multipart/mixed` streaming, `@async` queued mutations, Apollo Federation v1/v2, Relay `@globalId`/`@node`, `@search`, `@feature`, Apollo/Federated `ftv1` tracing & OpenTelemetry, and all 16 `lighthouse:*` console commands.
+- **Real-Time & Enterprise Ready**: Laravel Reverb / Pusher / Echo SSE / Log subscriptions (`@subscription`, `@broadcast`), `@defer` incremental `multipart/mixed` streaming, `@async` queued mutations, Apollo Federation v1/v2, Relay `@globalId`/`@node`, `@search`, `@feature`, Apollo/Federated `ftv1` tracing & OpenTelemetry, and all 16 `beacon:*` console commands.
 - **Strict Rust Safety**: `edition = "2024"`, `rust-version = "1.99"`, `#![forbid(unsafe_code)]`, `missing_docs`, `missing_debug_implementations`, and Clippy clean.
 
 ## Quickstart
 
-Add `lighthouse` and `laravel-rust` (`default-features = false`) to `Cargo.toml`:
+Add `meridias-beacon` and `laravel-rust` (`default-features = false`) to `Cargo.toml`:
 
 ```toml
 [package]
@@ -24,7 +24,7 @@ rust-version = "1.99"
 
 [dependencies]
 laravel-rust = { version = "0.2.0", default-features = false, features = ["database-sqlite"] }
-lighthouse = { version = "0.1.0", default-features = false, features = ["database-sqlite"] }
+meridias-beacon = { version = "0.1.0", default-features = false, features = ["database-sqlite"] }
 serde_json = "1"
 ```
 
@@ -44,16 +44,16 @@ type Query {
 }
 ```
 
-Define your `#[model]` + `#[lighthouse::model]` and register `LighthouseServiceProvider`:
+Define your `#[model]` + `#[meridias_beacon::model]` and register `MeridiasBeaconServiceProvider`:
 
 ```rust
 use std::process::ExitCode;
 
 use laravel::Application;
 use laravel::model::model;
-use lighthouse::LighthouseServiceProvider;
+use meridias_beacon::MeridiasBeaconServiceProvider;
 
-#[lighthouse::model]
+#[meridias_beacon::model]
 #[model(table = "posts")]
 pub struct Post {
     pub id: i64,
@@ -66,8 +66,8 @@ fn main() -> ExitCode {
     Application::configure()
         .with_providers(|providers| {
             providers.add(
-                LighthouseServiceProvider::new()
-                    .schema_sdl(lighthouse::include_schema!("graphql/schema.graphql"))
+                MeridiasBeaconServiceProvider::new()
+                    .schema_sdl(meridias_beacon::include_schema!("graphql/schema.graphql"))
                     .register_model::<Post>(),
             );
         })
@@ -75,11 +75,11 @@ fn main() -> ExitCode {
 }
 ```
 
-`LighthouseServiceProvider` automatically mounts `POST /graphql` and `GET /graphql` (configurable via `LighthouseConfig` / `LIGHTHOUSE_ROUTE_URI`), loads `.env` overrides, and registers console commands.
+`MeridiasBeaconServiceProvider` automatically mounts `POST /graphql` and `GET /graphql` (configurable via `MeridiasBeaconConfig` / `BEACON_ROUTE_URI`), loads `.env` overrides, and registers console commands.
 
 ## Cargo Feature Flags
 
-`lighthouse` enables `["database"]` by default. For application crates, follow `laravel-rust` conventions by disabling default features and enabling only what you use:
+`meridias-beacon` enables `["database"]` by default. For application crates, follow `laravel-rust` conventions by disabling default features and enabling only what you use:
 
 | Feature | Implies | Description |
 | :--- | :--- | :--- |
@@ -99,20 +99,20 @@ fn main() -> ExitCode {
 | `global-id` | — | Relay `@globalId`, `@node`, `Base64GlobalId`, `NodeRegistry`, `Query.node(id:)` |
 | `full` | All non-driver features above | Enables `database`, `subscriptions`, `federation`, `defer`, `async-mutations`, `tracing`, `search`, `feature-flags`, `global-id`, `opentelemetry` |
 
-## Console CLI (`lighthouse:*`)
+## Console CLI (`beacon:*`)
 
-`LighthouseServiceProvider` registers 16 `laravel::console` commands for schema inspection, caching, and code generation:
+`MeridiasBeaconServiceProvider` registers 16 `laravel::console` commands for schema inspection, caching, and code generation:
 
 - **Schema & Cache**:
-  - `lighthouse:validate-schema` — Stitch and validate the GraphQL schema (including Federation rules when `federation` is enabled).
-  - `lighthouse:print-schema` — Print the compiled SDL (`--federation`, `--write`).
-  - `lighthouse:cache` — Compile and warm the `ASTCache` file.
-  - `lighthouse:clear-cache` — Clear both schema AST cache and query cache.
-  - `lighthouse:clear-schema-cache` — Clear only the schema AST cache.
-  - `lighthouse:clear-query-cache` — Clear only the executable query cache.
-  - `lighthouse:ide-helper` — Generate `schema-directives.graphql` (all 119 built-in directives) and `_ide_helper.rs`.
+  - `beacon:validate-schema` — Stitch and validate the GraphQL schema (including Federation rules when `federation` is enabled).
+  - `beacon:print-schema` — Print the compiled SDL (`--federation`, `--write`).
+  - `beacon:cache` — Compile and warm the `ASTCache` file.
+  - `beacon:clear-cache` — Clear both schema AST cache and query cache.
+  - `beacon:clear-schema-cache` — Clear only the schema AST cache.
+  - `beacon:clear-query-cache` — Clear only the executable query cache.
+  - `beacon:ide-helper` — Generate `schema-directives.graphql` (all 119 built-in directives) and `_ide_helper.rs`.
 - **Generators**:
-  - `lighthouse:query`, `lighthouse:mutation`, `lighthouse:subscription`, `lighthouse:field`, `lighthouse:directive`, `lighthouse:scalar`, `lighthouse:interface`, `lighthouse:union`, `lighthouse:validator`.
+  - `beacon:query`, `beacon:mutation`, `beacon:subscription`, `beacon:field`, `beacon:directive`, `beacon:scalar`, `beacon:interface`, `beacon:union`, `beacon:validator`.
 
 ## Documentation & Examples
 

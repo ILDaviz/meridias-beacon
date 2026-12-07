@@ -2,12 +2,12 @@
 
 use laravel::db::{Builder, col};
 use laravel::model::{BelongsTo, BelongsToMany, HasMany, model};
-use lighthouse::scopes;
+use meridias_beacon::scopes;
 
 use super::{Comment, Tag, User};
 
 /// Blog post model stored in the `posts` table.
-#[lighthouse::model]
+#[meridias_beacon::model]
 #[model(table = "posts")]
 pub struct Post {
     /// Primary key.
@@ -39,7 +39,7 @@ pub struct Post {
         foreign_join_key = "post_id",
         related_join_key = "tag_id"
     )]
-    #[lighthouse(relation(pivot_columns = ["featured"]))]
+    #[meridias_beacon(relation(pivot_columns = ["featured"]))]
     pub tags: BelongsToMany<Tag>,
 }
 

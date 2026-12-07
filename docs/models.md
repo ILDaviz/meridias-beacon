@@ -2,7 +2,7 @@
 
 - [Defining Models](#defining-models)
   - [Column mapping & attributes](#column-mapping--attributes)
-  - [Scopes (`#[lighthouse::scope]` & `@builder`)](#scopes-lighthousescope--builder)
+  - [Scopes (`#[meridias_beacon::scope]` & `@builder`)](#scopes-lighthousescope--builder)
 - [Query Directives](#query-directives)
   - [Aggregates & limits](#aggregates--limits)
 - [Filter Directives](#filter-directives)
@@ -19,12 +19,12 @@
 <a name="defining-models"></a>
 ## Defining Models
 
-Annotate your `laravel::model::model` struct with `#[lighthouse::model]` (in either order) to generate `GraphQLObject`, `GraphQLModel`, and `inventory` auto-discovery:
+Annotate your `laravel::model::model` struct with `#[meridias_beacon::model]` (in either order) to generate `GraphQLObject`, `GraphQLModel`, and `inventory` auto-discovery:
 
 ```rust
 use laravel::model::{BelongsTo, BelongsToMany, HasMany, model};
 
-#[lighthouse::model]
+#[meridias_beacon::model]
 #[model(table = "posts")]
 pub struct Post {
     pub id: i64,
@@ -45,7 +45,7 @@ pub struct Post {
         foreign_join_key = "post_id",
         related_join_key = "tag_id"
     )]
-    #[lighthouse(relation(pivot_columns = ["featured"]))]
+    #[meridias_beacon(relation(pivot_columns = ["featured"]))]
     pub tags: BelongsToMany<Tag>,
 }
 ```
@@ -53,7 +53,7 @@ pub struct Post {
 <a name="column-mapping--attributes"></a>
 ### Column mapping & attributes
 
-`#[lighthouse::model(...)]` accepts optional arguments:
+`#[meridias_beacon::model(...)]` accepts optional arguments:
 
 - `name = "CustomName"`: Override the GraphQL/model name (defaults to the Rust struct name).
 - `soft_deletes` or `soft_deletes = "archived_at"`: Enable soft-delete filtering (`deleted_at` by default).
@@ -63,22 +63,22 @@ pub struct Post {
 In SDL, Lighthouse matches the GraphQL type name to the registered model name, or you can specify `@model(class: "Post")` on the object type or field directive (`@all(model: "Post")`).
 
 <a name="scopes-lighthousescope--builder"></a>
-### Scopes (`#[lighthouse::scope]` & `@builder`)
+### Scopes (`#[meridias_beacon::scope]` & `@builder`)
 
-Define reusable query scopes inside a `#[lighthouse::scopes]` inherent `impl` block or as standalone `#[lighthouse::scope(model = ...)]` functions:
+Define reusable query scopes inside a `#[meridias_beacon::scopes]` inherent `impl` block or as standalone `#[meridias_beacon::scope(model = ...)]` functions:
 
 ```rust
 use laravel::db::{Builder, col};
 use serde_json::Value as JsonValue;
 
-#[lighthouse::scopes]
+#[meridias_beacon::scopes]
 impl Post {
-    #[lighthouse::scope]
+    #[meridias_beacon::scope]
     pub fn published(query: Builder<Self>) -> Builder<Self> {
         query.filter(col("published").eq(true))
     }
 
-    #[lighthouse::scope(name = "minViews")]
+    #[meridias_beacon::scope(name = "minViews")]
     pub fn min_views(query: Builder<Self>, min: JsonValue) -> Builder<Self> {
         let threshold = min.as_i64().unwrap_or(0);
         query.filter(col("views").ge(threshold))
@@ -86,7 +86,7 @@ impl Post {
 }
 ```
 
-Apply scopes in SDL using `@all(scopes: ["published"])`, `@paginate(scopes: ["published"])`, or on arguments with `@scope(name: "minViews")`. Exclude global scopes with `@withoutGlobalScopes`, or supply a custom builder callback via `@builder(method: "...")` registered on `LighthouseServiceProvider::register_model_builder`.
+Apply scopes in SDL using `@all(scopes: ["published"])`, `@paginate(scopes: ["published"])`, or on arguments with `@scope(name: "minViews")`. Exclude global scopes with `@withoutGlobalScopes`, or supply a custom builder callback via `@builder(method: "...")` registered on `MeridiasBeaconServiceProvider::register_model_builder`.
 
 <a name="query-directives"></a>
 ## Query Directives
@@ -169,7 +169,7 @@ query {
 > [!NOTE]
 > When `columns` or `columnsEnum` is specified on `@whereConditions` / `@whereHasConditions` / `@orderBy`, `column` expects an unquoted GraphQL enum member (such as `PUBLISHED` or `VIEWS`); when omitted, `column` accepts any column name as a `String`.
 
-You can also lock allowed columns via `columnsEnum: "MyEnum"`, wrap incoming trees via `@whereConditions(handler: "...")` (`LighthouseServiceProvider::register_where_conditions_handler`), or register custom operators via `Operator` + `WhereConditionsConfig { allow_custom_operators: true }`.
+You can also lock allowed columns via `columnsEnum: "MyEnum"`, wrap incoming trees via `@whereConditions(handler: "...")` (`MeridiasBeaconServiceProvider::register_where_conditions_handler`), or register custom operators via `Operator` + `WhereConditionsConfig { allow_custom_operators: true }`.
 
 <a name="dynamic-sorting-orderby"></a>
 ## Dynamic Sorting (`@orderBy`)
@@ -208,7 +208,7 @@ query {
 <a name="relationships--anti-n1-batch-loading"></a>
 ## Relationships & Anti-N+1 Batch Loading
 
-When `LighthouseConfig::batchload_relations` is `true` (the default), `RelationBatchLoader` automatically groups sibling relation queries by cohort and executes a single batched SQL query instead of N+1 queries.
+When `MeridiasBeaconConfig::batchload_relations` is `true` (the default), `RelationBatchLoader` automatically groups sibling relation queries by cohort and executes a single batched SQL query instead of N+1 queries.
 
 <a name="supported-relationships"></a>
 ### Supported relationships
@@ -216,7 +216,7 @@ When `LighthouseConfig::batchload_relations` is `true` (the default), `RelationB
 All 11 Laravel relationship directives are supported:
 
 - `@belongsTo`, `@hasOne`, `@hasMany`
-- `@belongsToMany` (including pivot fields via `pivot: PivotType` and `#[lighthouse(relation(pivot_columns = [...]))]`)
+- `@belongsToMany` (including pivot fields via `pivot: PivotType` and `#[meridias_beacon(relation(pivot_columns = [...]))]`)
 - `@hasOneThrough`, `@hasManyThrough`
 - `@morphTo`, `@morphOne`, `@morphMany`, `@morphToMany`, `@morphedByMany` (with `#[morph]` enums and `register_morph_type`)
 

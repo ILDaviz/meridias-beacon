@@ -1,0 +1,72 @@
+[package]
+name = "meridias-beacon"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/meridias-beacon"
+readme = "../../README.md"
+keywords = ["graphql", "laravel", "axum", "orm", "apollo-federation"]
+categories = ["web-programming", "web-programming::http-server"]
+description = "An SDL-first GraphQL server framework for Laravel Rust, inspired by nuwave/lighthouse."
+
+[lints]
+workspace = true
+
+[features]
+default = ["database"]
+database = ["laravel-rust/database"]
+database-sqlite = ["database", "laravel-rust/database-sqlite"]
+database-postgres = ["database", "laravel-rust/database-postgres"]
+database-mysql = ["database", "laravel-rust/database-mysql"]
+subscriptions = ["laravel-rust/reverb", "dep:sha2", "dep:hmac"]
+federation = []
+defer = []
+async-mutations = []
+tracing = ["dep:prost"]
+search = ["database", "laravel-rust/search"]
+feature-flags = []
+global-id = []
+opentelemetry = ["tracing", "laravel-rust/opentelemetry"]
+full = [
+    "database",
+    "subscriptions",
+    "federation",
+    "defer",
+    "async-mutations",
+    "tracing",
+    "search",
+    "feature-flags",
+    "global-id",
+    "opentelemetry",
+]
+
+[dependencies]
+apollo-compiler.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+glob.workspace = true
+hmac = { workspace = true, optional = true }
+http.workspace = true
+inventory.workspace = true
+laravel-rust.workspace = true
+meridias-beacon-macros.workspace = true
+prost = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["async_tokio"] }
+laravel-rust = { version = "0.2.0", default-features = false, features = ["database-sqlite"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[[bench]]
+name = "meridias_beacon_benchmarks"
+harness = false

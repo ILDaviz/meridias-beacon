@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use laravel::config::broadcasting::Reverb as ReverbSettings;
 use laravel::db::col;
-use lighthouse::auth::AuthenticatedUser;
-use lighthouse::config::{SecurityConfig, SubscriptionsConfig};
-use lighthouse::error::LighthouseError;
-use lighthouse::execution::GraphQLContext;
-use lighthouse::provider::LighthouseServiceProvider;
-use lighthouse::subscriptions::ReverbBroadcaster;
+use meridias_beacon::auth::AuthenticatedUser;
+use meridias_beacon::config::{SecurityConfig, SubscriptionsConfig};
+use meridias_beacon::error::MeridiasBeaconError;
+use meridias_beacon::execution::GraphQLContext;
+use meridias_beacon::provider::MeridiasBeaconServiceProvider;
+use meridias_beacon::subscriptions::ReverbBroadcaster;
 
 use crate::models::{Comment, Post, Tag, User};
 use crate::policies::PostPolicy;
@@ -27,7 +27,7 @@ pub const BLOG_SCHEMA_SDL: &str = include_str!("../../graphql/schema.graphql");
 /// Authenticates a caller via the `Authorization: Bearer <token>` header against `users.api_token`.
 pub async fn authenticate_bearer_from_ctx(
     ctx: &dyn GraphQLContext,
-) -> lighthouse::Result<Option<User>> {
+) -> meridias_beacon::Result<Option<User>> {
     let Some(token) = ctx
         .request_headers()
         .and_then(|h| h.get("authorization"))
@@ -42,19 +42,19 @@ pub async fn authenticate_bearer_from_ctx(
         .filter(col("api_token").eq(token))
         .first()
         .await
-        .map_err(|e| LighthouseError::Execution(e.to_string()))
+        .map_err(|e| MeridiasBeaconError::Execution(e.to_string()))
 }
 
-/// Builds the [`LighthouseServiceProvider`] configured for the Blog API.
+/// Builds the [`MeridiasBeaconServiceProvider`] configured for the Blog API.
 #[must_use]
-pub fn blog_lighthouse_provider() -> LighthouseServiceProvider {
+pub fn blog_beacon_provider() -> MeridiasBeaconServiceProvider {
     let reverb = ReverbBroadcaster::new(ReverbSettings::new(
         "blog-app",
         "blog-reverb-key",
         "blog-reverb-secret",
     ));
 
-    LighthouseServiceProvider::new()
+    MeridiasBeaconServiceProvider::new()
         .schema_sdl(BLOG_SCHEMA_SDL)
         .guards(vec!["bearer".to_owned()])
         .security(SecurityConfig {

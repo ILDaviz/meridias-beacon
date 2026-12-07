@@ -2,7 +2,7 @@
 
 - [GraphQL Subscriptions](#graphql-subscriptions)
   - [Feature flag & configuration](#feature-flag--configuration)
-  - [Defining a subscription (`#[lighthouse::subscription]`)](#defining-a-subscription-lighthousesubscription)
+  - [Defining a subscription (`#[meridias_beacon::subscription]`)](#defining-a-subscription-lighthousesubscription)
   - [Schema directives (`@subscription` & `@broadcast`)](#schema-directives-subscription--broadcast)
   - [Broadcast drivers (Reverb, Pusher, Echo/SSE, Log)](#broadcast-drivers-reverb-pusher-echosse-log)
   - [HTTP endpoints & channel authorization](#http-endpoints--channel-authorization)
@@ -13,7 +13,7 @@
 <a name="graphql-subscriptions"></a>
 ## GraphQL Subscriptions
 
-`lighthouse-rust` provides full GraphQL subscription support with channel authorization, topic partitioning, per-subscriber filtering, and re-execution of each subscriber's GraphQL selection set.
+`meridias-beacon` provides full GraphQL subscription support with channel authorization, topic partitioning, per-subscriber filtering, and re-execution of each subscriber's GraphQL selection set.
 
 <a name="feature-flag--configuration"></a>
 ### Feature flag & configuration
@@ -22,16 +22,16 @@ Enable the `subscriptions` feature on `lighthouse` (and `reverb` on `laravel-rus
 
 ```toml
 laravel-rust = { version = "0.2.0", default-features = false, features = ["database-sqlite", "reverb"] }
-lighthouse = { version = "0.1.0", default-features = false, features = ["database-sqlite", "subscriptions"] }
+meridias-beacon = { version = "0.1.0", default-features = false, features = ["database-sqlite", "subscriptions"] }
 ```
 
-Configure `SubscriptionsConfig` on `LighthouseServiceProvider`:
+Configure `SubscriptionsConfig` on `MeridiasBeaconServiceProvider`:
 
 ```rust
-use lighthouse::config::SubscriptionsConfig;
-use lighthouse::LighthouseServiceProvider;
+use meridias_beacon::config::SubscriptionsConfig;
+use meridias_beacon::MeridiasBeaconServiceProvider;
 
-let provider = LighthouseServiceProvider::new().subscriptions(SubscriptionsConfig {
+let provider = MeridiasBeaconServiceProvider::new().subscriptions(SubscriptionsConfig {
     broadcaster: "reverb".to_owned(),
     storage: "cache".to_owned(),
     version: 2,
@@ -41,18 +41,18 @@ let provider = LighthouseServiceProvider::new().subscriptions(SubscriptionsConfi
 ```
 
 <a name="defining-a-subscription-lighthousesubscription"></a>
-### Defining a subscription (`#[lighthouse::subscription]`)
+### Defining a subscription (`#[meridias_beacon::subscription]`)
 
-Implement `GraphQLSubscription` on a `Default` struct annotated with `#[lighthouse::subscription]`:
+Implement `GraphQLSubscription` on a `Default` struct annotated with `#[meridias_beacon::subscription]`:
 
 ```rust
 use async_trait::async_trait;
-use lighthouse::execution::GraphQLContext;
-use lighthouse::subscriptions::{GraphQLSubscription, Subscriber};
+use meridias_beacon::execution::GraphQLContext;
+use meridias_beacon::subscriptions::{GraphQLSubscription, Subscriber};
 use serde_json::Value as JsonValue;
 
 #[derive(Debug, Clone, Default)]
-#[lighthouse::subscription(name = "postPublished")]
+#[meridias_beacon::subscription(name = "postPublished")]
 pub struct PostPublishedSubscription;
 
 #[async_trait]
@@ -65,7 +65,7 @@ impl GraphQLSubscription for PostPublishedSubscription {
         &self,
         _subscriber: &Subscriber,
         ctx: &dyn GraphQLContext,
-    ) -> lighthouse::Result<bool> {
+    ) -> meridias_beacon::Result<bool> {
         Ok(ctx.user_id().is_some())
     }
 
@@ -73,7 +73,7 @@ impl GraphQLSubscription for PostPublishedSubscription {
         &self,
         subscriber: &Subscriber,
         root: &JsonValue,
-    ) -> lighthouse::Result<bool> {
+    ) -> meridias_beacon::Result<bool> {
         if let Some(target_author) = subscriber.args.get("authorId").and_then(JsonValue::as_i64) {
             return Ok(root.get("author_id").and_then(JsonValue::as_i64) == Some(target_author));
         }

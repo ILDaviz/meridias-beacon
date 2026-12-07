@@ -1,4 +1,4 @@
-//! Eloquent-style `laravel::model` definitions registered with `#[lighthouse::model]`.
+//! Eloquent-style `laravel::model` definitions registered with `#[meridias_beacon::model]`.
 
 pub mod comment;
 pub mod post;

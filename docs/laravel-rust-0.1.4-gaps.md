@@ -1,4 +1,4 @@
-# Audit API `laravel-rust = "0.1.4"` → `"0.2.0"` & Adapter `lighthouse::orm`
+# Audit API `laravel-rust = "0.1.4"` → `"0.2.0"` & Adapter `meridias_beacon::orm`
 
 > Risultato della verifica sul codice reale di `laravel-rust 0.1.4` (Milestone 0.5) e aggiornamento alla verifica condotta su `laravel-rust 0.2.0` (hardening & upgrade).
 
@@ -6,20 +6,20 @@
 
 ## 0. Aggiornamento `laravel-rust = "0.2.0"` (Stato Gap & Cambiamenti)
 
-L'upgrade da `0.1.4` a `0.2.0` introduce miglioramenti architetturali, sicurezza sulle connessioni/input e nuove garanzie ORM, ma **mantiene invariati i gap strutturali di `#[model]`** su cui poggiano gli adapter di `lighthouse::orm`:
+L'upgrade da `0.1.4` a `0.2.0` introduce miglioramenti architetturali, sicurezza sulle connessioni/input e nuove garanzie ORM, ma **mantiene invariati i gap strutturali di `#[model]`** su cui poggiano gli adapter di `meridias_beacon::orm`:
 
 | Area / Gap `0.1.4` | Stato in `laravel-rust 0.2.0` | Impatto su `lighthouse` |
 | :--- | :--- | :--- |
 | **`laravel::db::migrations!`** *(breaking)* | Spostata da expression macro (`migrations!("dir")`) a macro a livello di modulo (`migrations!(fn migrations = "dir");`). | Nessun impatto diretto in `lighthouse` / `blog-api` (non invocata internamente); documentato per le app utente. |
 | **Sticky connections & `first_or_create` / `update_or_create`** | `ConnectionConfig::sticky` ora ha default **`true`**; `first_or_create` e `update_or_create` fissano la lookup iniziale sulla connessione di scrittura. | Riduce il lag replica nelle mutazioni GraphQL seguite da riletture nello stesso request scope. |
 | **Relazioni `of_many` & `ModelKey::AGGREGATES`** | `of_many` usa subquery raggruppate non correlate; `ModelKey::AGGREGATES: bool` (`false` per `Uuid`). | Compatibile senza modifiche; migliora le prestazioni di `@hasOne` / `latest_of_many`. |
-| **Guard su `truncate()`** | `Builder::truncate()` ora rifiuta query con `filter`, `join`, `having`, `order`, `limit` o `offset`. | Nessun impatto su `lighthouse::orm`. |
-| **Validazione & Limiti HTTP (`InputNumber`)** | Aggiunto `InputNumber` (`InputValue::as_number()`, `RuleValue`); budget cumulativo sulle chiavi JSON (`10x LimitBody`); limite `256 KB` sui payload `ValidationError`; rimosso `laravel_http::view::json_value`. | `lighthouse::validation` e `http` non usano `json_value` né `InputNumber` direttamente (operano su `serde_json::Value`). |
+| **Guard su `truncate()`** | `Builder::truncate()` ora rifiuta query con `filter`, `join`, `having`, `order`, `limit` o `offset`. | Nessun impatto su `meridias_beacon::orm`. |
+| **Validazione & Limiti HTTP (`InputNumber`)** | Aggiunto `InputNumber` (`InputValue::as_number()`, `RuleValue`); budget cumulativo sulle chiavi JSON (`10x LimitBody`); limite `256 KB` sui payload `ValidationError`; rimosso `laravel_http::view::json_value`. | `meridias_beacon::validation` e `http` non usano `json_value` né `InputNumber` direttamente (operano su `serde_json::Value`). |
 | **Zero `Decimal` con scala positiva** | `Decimal` zero preserva la scala (es. `"0.00"` invece di `"0"`). | Nessuna rottura nei test esistenti; serializzazione coerente con i tipi SQL. |
 | **Meilisearch `Null` filters (`laravel_search`)** | `Operator::Eq` / `Operator::Ne` con `Json::Null` generano `IS NULL` / `IS NOT NULL`. | Migliora la fedeltà di `@search` su driver Meilisearch. |
-| **Soft Deletes (`#[model]`, `@trashed`, `@restore`, `@forceDelete`)** | **Ancora assenti** in `#[model]` / `Builder<M>` (presente solo `Blueprint::soft_deletes()`). | `lighthouse::orm` mantiene `GraphQLModel::soft_delete_column()`, `Trashed`, `@restore` e `@forceDelete`. |
-| **Scritture dinamiche (`@create`, `@update`, `@upsert`)** | `create!` / `update!` restano macro statiche su struct literal; `Assignments<M>` resta `pub(crate)`. | `lighthouse::orm` mantiene gli adapter `Values` dinamici + reload modello. |
-| **Eager loading dinamico & Scope runtime (`Builder::with("rel")`, `@scope`)** | `Builder::with` accetta solo la funzione tipizzata; nessun registry runtime degli scope su `Meta<M>`. | `lighthouse::orm` mantiene `RelationLoader` e `ScopeRegistry` via `inventory`. |
+| **Soft Deletes (`#[model]`, `@trashed`, `@restore`, `@forceDelete`)** | **Ancora assenti** in `#[model]` / `Builder<M>` (presente solo `Blueprint::soft_deletes()`). | `meridias_beacon::orm` mantiene `GraphQLModel::soft_delete_column()`, `Trashed`, `@restore` e `@forceDelete`. |
+| **Scritture dinamiche (`@create`, `@update`, `@upsert`)** | `create!` / `update!` restano macro statiche su struct literal; `Assignments<M>` resta `pub(crate)`. | `meridias_beacon::orm` mantiene gli adapter `Values` dinamici + reload modello. |
+| **Eager loading dinamico & Scope runtime (`Builder::with("rel")`, `@scope`)** | `Builder::with` accetta solo la funzione tipizzata; nessun registry runtime degli scope su `Meta<M>`. | `meridias_beacon::orm` mantiene `RelationLoader` e `ScopeRegistry` via `inventory`. |
 
 Inoltre, durante l'hardening su `0.2.0`, `lighthouse` ha sostituito le implementazioni manuali con i crate standard Rust:
 - `base64 = "0.22"` (per `orm/mutations.rs`, `pagination/cursor.rs`, `global_id/mod.rs`, `tracing/federated.rs`)
@@ -41,7 +41,7 @@ Inoltre, durante l'hardening su `0.2.0`, `lighthouse` ha sostituito le implement
   - Auto-deriva `Clone`, `Debug`, `serde::Serialize` e inietta il campo `#[serde(skip)] pub __connection: laravel::model::__Connection`.
   - `Meta<M>` espone `name`, `table`, `morph`, `connection`, `key: Column<M, M::Key>`, `route_key`, `columns: &'static [Field<M>]`.
   - Ogni `Field<M>` espone `name` (nome colonna SQL), `field` (nome campo Rust), `value: for<'a> fn(&'a M) -> laravel::db::Value<'a>`, `required`, `relations`.
-  - **Vantaggio chiave**: `M::META.columns` permette a `#[lighthouse::model]` e `lighthouse::orm::resolve_model_column` di leggere qualunque colonna tipizzata a runtime come `laravel::db::Value<'_>` senza reflection dinamica.
+  - **Vantaggio chiave**: `M::META.columns` permette a `#[meridias_beacon::model]` e `meridias_beacon::orm::resolve_model_column` di leggere qualunque colonna tipizzata a runtime come `laravel::db::Value<'_>` senza reflection dinamica.
 
 ### 1.3 Query Builder Dinamico (`laravel::db::Builder<M>`)
 - `M::query()` restituisce `laravel::db::Builder<M>` (definito in `laravel-rust-database-0.1.4/src/db/builder.rs` con metodi di esecuzione in `src/model/query.rs`).
@@ -63,17 +63,17 @@ Inoltre, durante l'hardening su `0.2.0`, `lighthouse` ha sostituito le implement
 
 ---
 
-## 2. Gap Riscontrati in `0.1.4` e Adapter Interni in `lighthouse::orm`
+## 2. Gap Riscontrati in `0.1.4` e Adapter Interni in `meridias_beacon::orm`
 
-| Area / Esigenza Lighthouse | Stato reale in `laravel-rust 0.1.4` | Adapter interno in `lighthouse::orm` |
+| Area / Esigenza Lighthouse | Stato reale in `laravel-rust 0.1.4` | Adapter interno in `meridias_beacon::orm` |
 | :--- | :--- | :--- |
-| **Tipo `Query<M>` negli scope** | Non esiste un tipo `Query<M>`: `M::query()` restituisce `laravel::db::Builder<M>`. | Alias / firma su `laravel::db::Builder<M>` (`ScopeFn<M> = fn(Builder<M>) -> Builder<M>`) e macro `#[lighthouse::scope]` (Fase 5). |
-| **Soft Deletes (`@softDeletes`, `@trashed`, `@restore`, `@forceDelete`)** | **Assenti** in `#[model]` e `Builder<M>` (solo `Blueprint::soft_deletes()` nelle migrazioni). | **Già prototipato in Milestone 0.5**: `GraphQLModel::soft_delete_column()` + `#[lighthouse::model(soft_deletes)]`; `ModelAdapter::fetch_all` applica di default `col(deleted_col).is_null()`. In Fase 7: supporto `Trashed::{ONLY, WITH, WITHOUT}`, `@restore` (`update_values` con `NULL`) e `@forceDelete` (`delete()` diretto). |
+| **Tipo `Query<M>` negli scope** | Non esiste un tipo `Query<M>`: `M::query()` restituisce `laravel::db::Builder<M>`. | Alias / firma su `laravel::db::Builder<M>` (`ScopeFn<M> = fn(Builder<M>) -> Builder<M>`) e macro `#[meridias_beacon::scope]` (Fase 5). |
+| **Soft Deletes (`@softDeletes`, `@trashed`, `@restore`, `@forceDelete`)** | **Assenti** in `#[model]` e `Builder<M>` (solo `Blueprint::soft_deletes()` nelle migrazioni). | **Già prototipato in Milestone 0.5**: `GraphQLModel::soft_delete_column()` + `#[meridias_beacon::model(soft_deletes)]`; `ModelAdapter::fetch_all` applica di default `col(deleted_col).is_null()`. In Fase 7: supporto `Trashed::{ONLY, WITH, WITHOUT}`, `@restore` (`update_values` con `NULL`) e `@forceDelete` (`delete()` diretto). |
 | **Dynamic `create` / `update` / `upsert` (`@create`, `@update`, `@upsert`)** | `create!` / `update!` sono macro statiche e i campi di `Assignments<M>` sono `pub(crate)`. | In Fase 7: conversione `ArgumentSet` → `laravel::db::Values` dinamici + `db::table(M::META.table).insert_get_id(...)` / `M::query().update_values(...)` + reload del modello `M` (e dispatch eventi lifecycle se configurato). |
-| **Eager loading dinamico per nome stringa (`Builder::with("rel")`)** | `Builder::with` richiede la funzione tipizzata generata da `#[model]` (es. `User::posts`), non accetta `&str`. | In Fase 6: `#[lighthouse::model]` genera una mappa statica `nome_relazione -> RelationLoader<M>` che invoca `Builder::with(M::rel)` / `RelationBatchLoader` per ogni campo relazionale SDL richiesto. |
-| **Scope runtime per nome (`@scope`)** | Nessun registry runtime degli scope su `Model` / `Meta`. | `ModelAdapter<M>` registra `BTreeMap<String, ScopeFn<M>>` con `.with_scope(name, fn)` e `#[lighthouse::scope]` popola il registro via `inventory` (Fase 5). |
-| **JSON containment su SQLite (`@whereJsonContains`)** | `col(...).json_contains(val)` su SQLite fallisce se `val` è un oggetto JSON o array/oggetto annidato. | In Fase 5: `lighthouse::orm` documenta il limite dialettale SQLite e, nei test cross-DB, copre oggetti JSON annidati nei test Postgres/MySQL (`#[ignore]`) mantenendo valori scalari/array piatti su SQLite. |
-| **Ordine composizione proc-macro** | `#[model]` rimuove attributi interni (`#[belongs_to]`, `#[default]`) e aggiunge `__connection`. | `#[lighthouse::model]` non altera la struct di input e legge `M::META.columns`, risultando compatibile sia sopra sia sotto `#[model]`. |
+| **Eager loading dinamico per nome stringa (`Builder::with("rel")`)** | `Builder::with` richiede la funzione tipizzata generata da `#[model]` (es. `User::posts`), non accetta `&str`. | In Fase 6: `#[meridias_beacon::model]` genera una mappa statica `nome_relazione -> RelationLoader<M>` che invoca `Builder::with(M::rel)` / `RelationBatchLoader` per ogni campo relazionale SDL richiesto. |
+| **Scope runtime per nome (`@scope`)** | Nessun registry runtime degli scope su `Model` / `Meta`. | `ModelAdapter<M>` registra `BTreeMap<String, ScopeFn<M>>` con `.with_scope(name, fn)` e `#[meridias_beacon::scope]` popola il registro via `inventory` (Fase 5). |
+| **JSON containment su SQLite (`@whereJsonContains`)** | `col(...).json_contains(val)` su SQLite fallisce se `val` è un oggetto JSON o array/oggetto annidato. | In Fase 5: `meridias_beacon::orm` documenta il limite dialettale SQLite e, nei test cross-DB, copre oggetti JSON annidati nei test Postgres/MySQL (`#[ignore]`) mantenendo valori scalari/array piatti su SQLite. |
+| **Ordine composizione proc-macro** | `#[model]` rimuove attributi interni (`#[belongs_to]`, `#[default]`) e aggiunge `__connection`. | `#[meridias_beacon::model]` non altera la struct di input e legge `M::META.columns`, risultando compatibile sia sopra sia sotto `#[model]`. |
 
 ---
 
@@ -82,4 +82,4 @@ Inoltre, durante l'hardening su `0.2.0`, `lighthouse` ha sostituito le implement
 - **Parser SDL & Query (`execution/schema.rs`, `execution/executor.rs`)**: `apollo-compiler 1.33.1` (`Schema::builder()` + `Schema::validate()`, `ExecutableDocument::parse_and_validate`, `coerce_variable_values`, `Node<T>::make_mut()` tramite `transform_schema`).
 - **Valori Ibridi & Strict Match (`execution/value.rs`)**: `ResolvedValue` (`Null | Scalar | List | Map | Object(Arc<dyn GraphQLObject>)`) con match esatto rigoroso e supporto `@rename(attribute: "...")`.
 - **Endpoint HTTP (`http/mod.rs`)**: `POST /graphql` montato via `app.routing().routes(...)` con `Inject<GraphQLService>` e `laravel::axum::Json<GraphQLRequest>`.
-- **Bridge ORM & Proc-Macro (`orm/mod.rs`, `lighthouse-macros/src/lib.rs`)**: `#[lighthouse::model]` sopra `#[model]` + `ModelRegistry` + `inventory` auto-discovery + `@all` + `@eq` + `soft_deletes` su SQLite in-memory in `crates/lighthouse/tests/vertical_slice.rs`.
+- **Bridge ORM & Proc-Macro (`orm/mod.rs`, `lighthouse-macros/src/lib.rs`)**: `#[meridias_beacon::model]` sopra `#[model]` + `ModelRegistry` + `inventory` auto-discovery + `@all` + `@eq` + `soft_deletes` su SQLite in-memory in `crates/lighthouse/tests/vertical_slice.rs`.

@@ -1,0 +1,11 @@
+//! GraphQL Field resolver `{{type_name}}.{{field_name}}` (namespace: `{{namespace}}`).
+
+use meridias_beacon::error::Result;
+use serde_json::{Value, json};
+
+/// Resolves `{{type_name}}.{{field_name}}`.
+#[meridias_beacon::resolver(name = "{{type_name}}.{{field_name}}")]
+pub async fn {{fn_name}}(args: Value) -> Result<Value> {
+    let _ = args;
+    Ok(json!(null))
+}

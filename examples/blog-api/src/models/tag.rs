@@ -5,7 +5,7 @@ use laravel::model::{BelongsToMany, model};
 use super::Post;
 
 /// Blog tag model stored in the `tags` table.
-#[lighthouse::model]
+#[meridias_beacon::model]
 #[model(table = "tags")]
 pub struct Tag {
     /// Primary key.
@@ -21,6 +21,6 @@ pub struct Tag {
         foreign_join_key = "tag_id",
         related_join_key = "post_id"
     )]
-    #[lighthouse(relation(pivot_columns = ["featured"]))]
+    #[meridias_beacon(relation(pivot_columns = ["featured"]))]
     pub posts: BelongsToMany<Post>,
 }

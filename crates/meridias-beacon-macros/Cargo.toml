@@ -1,0 +1,26 @@
+[package]
+name = "meridias-beacon-macros"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/meridias-beacon-macros"
+readme = "../../README.md"
+keywords = ["graphql", "laravel", "proc-macro", "macros", "meridias-beacon"]
+categories = ["web-programming", "development-tools::procedural-macro-helpers"]
+description = "Procedural macros for meridias-beacon, an SDL-first GraphQL server framework for Laravel Rust."
+
+[lib]
+proc-macro = true
+
+[lints]
+workspace = true
+
+[dependencies]
+apollo-compiler.workspace = true
+glob.workspace = true
+proc-macro2.workspace = true
+quote.workspace = true
+syn.workspace = true

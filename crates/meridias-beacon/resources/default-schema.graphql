@@ -1,0 +1,1052 @@
+# Default built-in GraphQL definitions for lighthouse-rust.
+# Spec built-in directives (@skip, @include, @deprecated, @specifiedBy, @oneOf)
+# are provided by the GraphQL specification and must not be redeclared here.
+
+"A date string with format `Y-m-d`, e.g. `2011-05-23`."
+scalar Date
+
+"A datetime string with format `Y-m-d H:i:s`, e.g. `2018-05-23 13:43:32`."
+scalar DateTime
+
+"A datetime and timezone string in ISO 8601 format `Y-m-dTH:i:sO`, e.g. `2020-04-20T13:53:12+02:00`."
+scalar DateTimeTz
+
+"A UTC datetime string in ISO 8601 format `Y-m-dTH:i:s.vZ`, e.g. `2020-04-20T13:53:12.000Z`."
+scalar DateTimeUtc
+
+"Can be used as an argument to upload files using https://github.com/jaydenseric/graphql-multipart-request-spec."
+scalar Upload
+
+"Loose type that allows any value. Be careful when passing in large `Int` or `Float` literals, as they may not be parsed correctly on the server side."
+scalar Mixed
+
+"The available SQL operators that are used to filter query results."
+enum SQLOperator {
+    "Equal operator (`=`)"
+    EQ
+    "Not equal operator (`!=`)"
+    NEQ
+    "Greater than operator (`>`)"
+    GT
+    "Greater than or equal operator (`>=`)"
+    GTE
+    "Less than operator (`<`)"
+    LT
+    "Less than or equal operator (`<=`)"
+    LTE
+    "Simple pattern matching (`LIKE`)"
+    LIKE
+    "Negation of simple pattern matching (`NOT LIKE`)"
+    NOT_LIKE
+    "Whether a value is within a set of values (`IN`)"
+    IN
+    "Whether a value is not within a set of values (`NOT IN`)"
+    NOT_IN
+    "Whether a value is within a range of values (`BETWEEN`)"
+    BETWEEN
+    "Whether a value is not within a range of values (`NOT BETWEEN`)"
+    NOT_BETWEEN
+    "Whether a value is null (`IS NULL`)"
+    IS_NULL
+    "Whether a value is not null (`IS NOT NULL`)"
+    IS_NOT_NULL
+}
+
+"Directions for ordering a list of records."
+enum SortOrder {
+    "Sort records in ascending order."
+    ASC
+    "Sort records in descending order."
+    DESC
+}
+
+"Specify if you want to include or exclude trashed results from a query."
+enum Trashed {
+    "Only return trashed records."
+    ONLY
+    "Return both trashed and non-trashed records."
+    WITH
+    "Only return non-trashed records."
+    WITHOUT
+}
+
+"Supported SQL aggregate functions for `@aggregate`."
+enum AggregateFunction {
+    "Count matching rows."
+    COUNT
+    "Sum numeric values in the target column."
+    SUM
+    "Average numeric values in the target column."
+    AVG
+    "Minimum value in the target column."
+    MIN
+    "Maximum value in the target column."
+    MAX
+}
+
+"Supported GraphQL pagination styles for `@paginate` and paginated relations."
+enum PaginationType {
+    "Offset-based pagination with total item/page metadata (`*Paginator`)."
+    PAGINATOR
+    "Lightweight offset pagination without total count (`*SimplePaginator`)."
+    SIMPLE
+    "Relay Cursor Connection specification (`*Connection` / `*Edge` / `PageInfo`)."
+    CONNECTION
+}
+
+"Map a GraphQL object type to a Rust model struct."
+directive @model(
+    "The Rust model name (exact match) if different from the GraphQL type name."
+    class: String
+) on OBJECT
+
+"Fetch all models from the database for a list field."
+directive @all(
+    "Specify the model name to query if it differs from the return type."
+    model: String
+    "Apply scopes to the query."
+    scopes: [String!]
+) on FIELD_DEFINITION
+
+"Find a single model based on the provided arguments."
+directive @find(
+    "Specify the model name to query if it differs from the return type."
+    model: String
+    "Apply scopes to the query."
+    scopes: [String!]
+    "Return a client-safe not-found error instead of `null` when no record matches."
+    fail: Boolean = false
+) on FIELD_DEFINITION
+
+"Get the first model matching the query."
+directive @first(
+    "Specify the model name to query if it differs from the return type."
+    model: String
+    "Apply scopes to the query."
+    scopes: [String!]
+) on FIELD_DEFINITION
+
+"Map a GraphQL field or argument to a different Rust attribute/column name."
+directive @rename(
+    "The exact Rust field, column, or argument name."
+    attribute: String!
+) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Resolve a field using a registered Rust resolver function."
+directive @field(
+    "The registered resolver name."
+    resolver: String!
+) on FIELD_DEFINITION
+
+"Filter a query where the column equals the argument value."
+directive @eq(
+    "The column name to compare against (defaults to the argument name)."
+    key: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Return a mocked value for this field during testing."
+directive @mock(
+    "Mock key used to look up the mocked resolver."
+    key: String = "default"
+) on FIELD_DEFINITION
+
+"Upload a file passed as an `Upload` scalar onto a `laravel::storage` disk and replace the argument with its stored path."
+directive @upload(
+    "Storage disk name (defaults to default disk, or `public` when `public: true`)."
+    disk: String
+    "Directory path prefix within the disk."
+    path: String = ""
+    "Store with public visibility / default to the `public` disk."
+    public: Boolean = false
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Bind a GraphQL scalar type to a registered custom scalar implementation."
+directive @scalar(
+    "The registered scalar class/struct name."
+    class: String!
+) on SCALAR
+
+"Assign an internal Rust/database value to a GraphQL enum value."
+directive @enum(
+    "The underlying internal value represented by this enum member."
+    value: String!
+) on ENUM_VALUE
+
+"Bind a custom `TypeResolver` to a GraphQL interface."
+directive @interface(
+    "The registered type resolver key or function."
+    resolveType: String!
+) on INTERFACE
+
+"Bind a custom `TypeResolver` to a GraphQL union."
+directive @union(
+    "The registered type resolver key or function."
+    resolveType: String!
+) on UNION
+
+"Resolve a field by invoking a method on the parent `GraphQLObject`."
+directive @method(
+    "The exact Rust method name to invoke on the parent object."
+    name: String!
+) on FIELD_DEFINITION
+
+"Dispatch a registered application event after the field resolves."
+directive @event(
+    "The registered event name or key to dispatch."
+    dispatch: String!
+) on FIELD_DEFINITION
+
+"Configure the resolver namespace prefix for a field or object type."
+directive @namespace(
+    "Namespace prefix for field resolvers."
+    field: String
+    "Namespace prefix for models."
+    models: String
+) on FIELD_DEFINITION | OBJECT
+
+"Indicate that resolver lookup should apply configured namespace prefixes."
+directive @namespaced on FIELD_DEFINITION | OBJECT
+
+"Hide a schema element in the listed application environments (e.g. `[\"production\"]`)."
+directive @hide(
+    "Environments in which this schema element should be hidden."
+    env: [String!]!
+) repeatable on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | FIELD_DEFINITION | OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+
+"Show a schema element only in the listed application environments (e.g. `[\"local\", \"testing\"]`)."
+directive @show(
+    "Environments in which this schema element should be visible."
+    env: [String!]!
+) repeatable on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | FIELD_DEFINITION | OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+
+"Trim leading and trailing whitespace from string arguments or input fields."
+directive @trim on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | FIELD_DEFINITION | INPUT_OBJECT
+
+"Sanitize string input values according to a named sanitization mode."
+directive @sanitize(
+    "Sanitization mode (e.g. `\"trim\"`, `\"strip_tags\"`, `\"lowercase\"`, `\"uppercase\"`)."
+    mode: String = "trim"
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | FIELD_DEFINITION | INPUT_OBJECT
+
+"Hash a string argument using `laravel::hash` (bcrypt)."
+directive @hash on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Convert empty string arguments (`\"\"`) to `null`."
+directive @convertEmptyStringsToNull on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | FIELD_DEFINITION | INPUT_OBJECT
+
+"Rename arguments on a field or input object."
+directive @renameArgs(
+    "Optional key-conversion case (`\"snake_case\"`, `\"camelCase\"`, or explicit JSON/key=value map)."
+    case: String
+    "Optional comma-separated `from:to` mapping list."
+    map: String
+) on FIELD_DEFINITION | INPUT_OBJECT
+
+"Drop this argument or input field before passing arguments to the resolver."
+directive @drop on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Drop named arguments on a field or input object before passing arguments to the resolver."
+directive @dropArgs(
+    "Argument names to drop."
+    names: [String!]
+) on FIELD_DEFINITION | INPUT_OBJECT
+
+"Spread the fields of an input object argument directly into its parent argument map."
+directive @spread on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Nest an argument under a sub-object key."
+directive @nest(
+    "Target parent key to nest into (optional; defaults to wrapping under its own key)."
+    into: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Inject a value from `GraphQLContext` into the field arguments."
+directive @inject(
+    "Context path to read (e.g. `\"user.id\"`, `\"user_id\"`, or an attribute name)."
+    context: String!
+    "Target argument name in the resolver argument map (defaults to the last segment of `context`)."
+    name: String
+) repeatable on FIELD_DEFINITION
+
+"Customize the query complexity calculation for a field."
+directive @complexity(
+    "Registered `ComplexityResolverDirective` name used to compute dynamic complexity."
+    resolver: String
+    "Static per-field complexity cost (overrides the default cost of 1)."
+    cost: Int
+) on FIELD_DEFINITION
+
+"Limit the number of requests allowed to a field within a given time window."
+directive @throttle(
+    "Name of a registered rate limiter configured on `LighthouseServiceProvider`."
+    name: String
+    "Maximum number of attempts allowed in the decay window (inline limiter)."
+    maxAttempts: Int
+    "Decay window duration in minutes (inline limiter, supports fractional minutes)."
+    decayMinutes: Float
+    "Optional key prefix to isolate throttle counters across fields."
+    prefix: String
+) on FIELD_DEFINITION
+
+"Custom validation error message mapping for `@rules` and `@rulesForArray`."
+input RulesMessage {
+    "Rule name (e.g. `\"required\"`, `\"email\"`, `\"min\"`)."
+    rule: String!
+    "Custom error message template supporting `:attribute`."
+    message: String!
+}
+
+"Validate an argument or input field value using Laravel-style validation rules."
+directive @rules(
+    "List of validation rules to apply to this value (e.g. `[\"required\", \"email\"]`)."
+    apply: [String!]!
+    "Optional custom error messages for specific rules."
+    messages: [RulesMessage!]
+    "Optional human-readable attribute label substituted for `:attribute`."
+    attribute: String
+) repeatable on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Validate a list argument or input field as a whole (e.g. `min`, `max`, `distinct`)."
+directive @rulesForArray(
+    "List of validation rules to apply to the array container itself."
+    apply: [String!]!
+    "Optional custom error messages for specific rules."
+    messages: [RulesMessage!]
+    "Optional human-readable attribute label substituted for `:attribute`."
+    attribute: String
+) repeatable on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Enable recursive validation of nested input objects and arguments on this field or input type."
+directive @validate on FIELD_DEFINITION | INPUT_OBJECT
+
+"Attach a registered `Validator` implementation to validate arguments on a field or input type."
+directive @validator(
+    "Exact registered validator name (defaults to `<ParentType><FieldName>Validator` or `<InputType>Validator`)."
+    class: String
+) on FIELD_DEFINITION | INPUT_OBJECT
+
+"Return the count of matching models (or related models)."
+directive @count(
+    "Specify the model name to count if it differs from the context."
+    model: String
+    "Optional relation name on the parent model to count."
+    relation: String
+    "Apply scopes to the count query."
+    scopes: [String!]
+) on FIELD_DEFINITION
+
+"Return an aggregate value (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`) over a column."
+directive @aggregate(
+    "Specify the model name to aggregate."
+    model: String
+    "Target database column name to aggregate."
+    column: String!
+    "Aggregate function to compute."
+    function: AggregateFunction!
+    "Optional relation name on the parent model to aggregate."
+    relation: String
+    "Apply scopes to the aggregate query."
+    scopes: [String!]
+) on FIELD_DEFINITION
+
+"Limit the maximum number of models returned by a query."
+directive @limit on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Apply a registered model query scope to the field query."
+directive @scope(
+    "Exact registered scope name (defaults to the argument name when placed on an argument)."
+    name: String
+) repeatable on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | FIELD_DEFINITION
+
+"Apply a registered custom query builder callback to the field query."
+directive @builder(
+    "Registered builder callback name."
+    method: String!
+    "Optional static string value passed to the builder callback."
+    value: String
+) repeatable on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | FIELD_DEFINITION
+
+"Exclude global scopes (all global scopes when `exclude` is omitted, or only listed names)."
+directive @withoutGlobalScopes(
+    "Specific global scope names to exclude (omit to exclude all global scopes)."
+    exclude: [String!]
+) on FIELD_DEFINITION
+
+"Bind an argument ID/key (or list of IDs) to resolved model instance(s) before field execution."
+directive @bind(
+    "Exact registered model name to load."
+    model: String
+    "Database column to query by (defaults to the model's primary key)."
+    column: String
+    "Optional named custom finder/scope key."
+    find: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | FIELD_DEFINITION
+
+"Filter a query where the column does not equal the argument value."
+directive @neq(
+    "The column name to compare against (defaults to the argument name)."
+    key: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Filter a query where the column value is contained in the list argument."
+directive @in(
+    "The column name to compare against (defaults to the argument name)."
+    key: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Filter a query where the column value is not contained in the list argument."
+directive @notIn(
+    "The column name to compare against (defaults to the argument name)."
+    key: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Filter a query using a SQL `LIKE` pattern (optionally interpolated into `template`, e.g. `\"%{}%\"`)."
+directive @like(
+    "The column name to compare against (defaults to the argument name)."
+    key: String
+    "Pattern template where `{}` is replaced by the argument value (defaults to using the value directly)."
+    template: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Filter a query using an explicit SQL comparison operator and optional static value or clause."
+directive @where(
+    "Comparison operator (`=`, `!=`, `<>`, `>`, `>=`, `<`, `<=`, `like`, `not like`, `in`, `not in`)."
+    operator: String = "="
+    "The column name to compare against (defaults to the argument name)."
+    key: String
+    "Optional clause modifier (e.g. `\"where\"`, `\"orWhere\"`, `\"whereNull\"`, `\"whereNotNull\"`, `\"whereJsonContains\"`)."
+    clause: String
+    "Optional static value (required when `@where` is placed on a `FIELD_DEFINITION`)."
+    value: String
+) repeatable on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | FIELD_DEFINITION
+
+"Filter a query matching the model's primary key against the argument value."
+directive @whereKey on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Filter a query where the column lies between `{ from, to }` inclusive (or a 2-element list)."
+directive @whereBetween(
+    "The column name to compare against (defaults to the argument name)."
+    key: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Filter a query where the column does not lie between `{ from, to }` inclusive (or a 2-element list)."
+directive @whereNotBetween(
+    "The column name to compare against (defaults to the argument name)."
+    key: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Filter a query where the column IS NULL (when argument is `true`) or IS NOT NULL (when `false`)."
+directive @whereNull(
+    "The column name to check (defaults to the argument name)."
+    key: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Filter a query where the column IS NOT NULL (when argument is `true`) or IS NULL (when `false`)."
+directive @whereNotNull(
+    "The column name to check (defaults to the argument name)."
+    key: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Filter a query where a JSON column contains the argument value."
+directive @whereJsonContains(
+    "The JSON column (or `col->path`) to check (defaults to the argument name)."
+    key: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Paginate a list of models using offset (`PAGINATOR` / `SIMPLE`) or Relay (`CONNECTION`) pagination."
+directive @paginate(
+    "Pagination style (`PAGINATOR`, `SIMPLE`, or `CONNECTION`)."
+    type: PaginationType = PAGINATOR
+    "Specify the model name to paginate if it differs from the return type."
+    model: String
+    "Apply named scopes to the paginated query."
+    scopes: [String!]
+    "Optional custom paginated builder name registered on `LighthouseServiceProvider`."
+    builder: String
+    "Default page size when `first` is omitted."
+    defaultCount: Int
+    "Maximum permitted page size."
+    maxCount: Int
+    "Optional custom edge type name for `CONNECTION` pagination."
+    edgeType: String
+) on FIELD_DEFINITION
+
+"Resolve a `BelongsTo` relation with anti-N+1 batch loading."
+directive @belongsTo(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+    "Apply named scopes to the related model query."
+    scopes: [String!]
+) on FIELD_DEFINITION
+
+"Resolve a `HasOne` relation with anti-N+1 batch loading."
+directive @hasOne(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+    "Apply named scopes to the related model query."
+    scopes: [String!]
+) on FIELD_DEFINITION
+
+"Resolve a `HasMany` relation with anti-N+1 batch loading (and optional pagination)."
+directive @hasMany(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+    "Optional pagination style (`PAGINATOR`, `SIMPLE`, or `CONNECTION`)."
+    type: PaginationType
+    "Apply named scopes to the related model query."
+    scopes: [String!]
+    "Default page size when paginated."
+    defaultCount: Int
+    "Maximum permitted page size when paginated."
+    maxCount: Int
+    "Optional custom edge type name when `type: CONNECTION`."
+    edgeType: String
+) on FIELD_DEFINITION
+
+"Resolve a `BelongsToMany` relation with pivot support and anti-N+1 batch loading."
+directive @belongsToMany(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+    "Optional pagination style (`PAGINATOR`, `SIMPLE`, or `CONNECTION`)."
+    type: PaginationType
+    "Apply named scopes to the related model query."
+    scopes: [String!]
+    "Default page size when paginated."
+    defaultCount: Int
+    "Maximum permitted page size when paginated."
+    maxCount: Int
+    "Optional custom edge type name when `type: CONNECTION`."
+    edgeType: String
+) on FIELD_DEFINITION
+
+"Resolve a `HasOneThrough` relation with anti-N+1 batch loading."
+directive @hasOneThrough(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+    "Apply named scopes to the related model query."
+    scopes: [String!]
+) on FIELD_DEFINITION
+
+"Resolve a `HasManyThrough` relation with anti-N+1 batch loading (and optional pagination)."
+directive @hasManyThrough(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+    "Optional pagination style (`PAGINATOR`, `SIMPLE`, or `CONNECTION`)."
+    type: PaginationType
+    "Apply named scopes to the related model query."
+    scopes: [String!]
+    "Default page size when paginated."
+    defaultCount: Int
+    "Maximum permitted page size when paginated."
+    maxCount: Int
+    "Optional custom edge type name when `type: CONNECTION`."
+    edgeType: String
+) on FIELD_DEFINITION
+
+"Resolve a polymorphic `MorphTo` relation with anti-N+1 batch loading."
+directive @morphTo(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+) on FIELD_DEFINITION
+
+"Resolve a polymorphic `MorphOne` relation with anti-N+1 batch loading."
+directive @morphOne(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+    "Apply named scopes to the related model query."
+    scopes: [String!]
+) on FIELD_DEFINITION
+
+"Resolve a polymorphic `MorphMany` relation with anti-N+1 batch loading (and optional pagination)."
+directive @morphMany(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+    "Optional pagination style (`PAGINATOR`, `SIMPLE`, or `CONNECTION`)."
+    type: PaginationType
+    "Apply named scopes to the related model query."
+    scopes: [String!]
+    "Default page size when paginated."
+    defaultCount: Int
+    "Maximum permitted page size when paginated."
+    maxCount: Int
+    "Optional custom edge type name when `type: CONNECTION`."
+    edgeType: String
+) on FIELD_DEFINITION
+
+"Resolve a polymorphic `MorphToMany` relation with pivot support and anti-N+1 batch loading."
+directive @morphToMany(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+    "Optional pagination style (`PAGINATOR`, `SIMPLE`, or `CONNECTION`)."
+    type: PaginationType
+    "Apply named scopes to the related model query."
+    scopes: [String!]
+    "Default page size when paginated."
+    defaultCount: Int
+    "Maximum permitted page size when paginated."
+    maxCount: Int
+    "Optional custom edge type name when `type: CONNECTION`."
+    edgeType: String
+) on FIELD_DEFINITION
+
+"Resolve an inverse polymorphic `MorphedByMany` relation with pivot support and anti-N+1 batch loading."
+directive @morphedByMany(
+    "Relation name on the parent model (defaults to the GraphQL field name)."
+    relation: String
+    "Optional pagination style (`PAGINATOR`, `SIMPLE`, or `CONNECTION`)."
+    type: PaginationType
+    "Apply named scopes to the related model query."
+    scopes: [String!]
+    "Default page size when paginated."
+    defaultCount: Int
+    "Maximum permitted page size when paginated."
+    maxCount: Int
+    "Optional custom edge type name when `type: CONNECTION`."
+    edgeType: String
+) on FIELD_DEFINITION
+
+"Eager-load a relation on resolved model(s) before returning."
+directive @with(
+    "Relation name on the resolved model."
+    relation: String!
+    "Apply named scopes to the eager-loaded relation."
+    scopes: [String!]
+) repeatable on FIELD_DEFINITION
+
+"Eager-load the count of a relation on resolved model(s) (exposed as `<relation>_count`)."
+directive @withCount(
+    "Relation name on the resolved model."
+    relation: String!
+    "Apply named scopes to the relation count query."
+    scopes: [String!]
+) repeatable on FIELD_DEFINITION
+
+"Eager-load a relation with optional scopes (alias/companion to `@with`)."
+directive @withRelation(
+    "Relation name on the resolved model."
+    relation: String!
+    "Apply named scopes to the eager-loaded relation."
+    scopes: [String!]
+) repeatable on FIELD_DEFINITION
+
+"Lazy-eager-load a list of relations on already-resolved model(s)."
+directive @lazyLoad(
+    "List of relation names to batch-load on the resolved model(s)."
+    relations: [String!]!
+) on FIELD_DEFINITION
+
+"Create a new model instance (or nested related model) from the mutation arguments."
+directive @create(
+    "Specify the model name to create if it differs from the return type."
+    model: String
+    "Optional relation name when used for nested creation."
+    relation: String
+) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Create multiple new model instances from a list input argument."
+directive @createMany(
+    "Specify the model name to create if it differs from the return type."
+    model: String
+    "Optional relation name when used for nested creation."
+    relation: String
+) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Update an existing model instance identified by its primary key."
+directive @update(
+    "Specify the model name to update if it differs from the return type."
+    model: String
+    "Optional relation name when used for nested updates."
+    relation: String
+) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Update multiple existing model instances from a list input argument."
+directive @updateMany(
+    "Specify the model name to update if it differs from the return type."
+    model: String
+    "Optional relation name when used for nested updates."
+    relation: String
+) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Create or update a model instance depending on whether an existing record matches."
+directive @upsert(
+    "Specify the model name to upsert if it differs from the return type."
+    model: String
+    "Optional relation name when used for nested upserts."
+    relation: String
+) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Create or update multiple model instances from a list input argument."
+directive @upsertMany(
+    "Specify the model name to upsert if it differs from the return type."
+    model: String
+    "Optional relation name when used for nested upserts."
+    relation: String
+) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Delete one or more models by primary key (soft-deleting when the model supports soft deletes)."
+directive @delete(
+    "Specify the model name to delete if it differs from the return type."
+    model: String
+    "Optional relation name when used for nested deletion."
+    relation: String
+    "Decode Relay global IDs (`base64(\"Type:id\")`) before deleting."
+    globalId: Boolean = false
+) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Automatically add a `trashed: Trashed` argument to filter soft-deleted models on this field."
+directive @softDeletes on FIELD_DEFINITION
+
+"Filter query results by soft-delete state (`ONLY`, `WITH`, `WITHOUT`)."
+directive @trashed on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Restore one or more soft-deleted models by primary key."
+directive @restore(
+    "Specify the model name to restore if it differs from the return type."
+    model: String
+    "Decode Relay global IDs (`base64(\"Type:id\")`) before restoring."
+    globalId: Boolean = false
+) on FIELD_DEFINITION
+
+"Permanently delete one or more models by primary key, bypassing soft deletes."
+directive @forceDelete(
+    "Specify the model name to force-delete if it differs from the return type."
+    model: String
+    "Decode Relay global IDs (`base64(\"Type:id\")`) before force-deleting."
+    globalId: Boolean = false
+) on FIELD_DEFINITION
+
+"Allow clients to filter a query using dynamic boolean condition trees (`AND`, `OR`, `HAS`)."
+directive @whereConditions(
+    "Restrict the list of columns that may be filtered."
+    columns: [String!]
+    "Reference an enum type whose members list the allowed columns."
+    columnsEnum: String
+    "Optional custom `WhereConditionsHandler` name."
+    handler: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Allow clients to filter a query by related models using dynamic condition trees (`EXISTS` / `HAS`)."
+directive @whereHasConditions(
+    "Specify the relation name if it differs from the argument name."
+    relation: String
+    "Restrict the list of columns that may be filtered on the related model."
+    columns: [String!]
+    "Reference an enum type whose members list the allowed columns on the related model."
+    columnsEnum: String
+    "Optional custom `WhereConditionsHandler` name."
+    handler: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Configuration for ordering by a related model's columns or aggregates in `@orderBy`."
+input OrderByRelation {
+    "Exact relation name on the model."
+    relation: String!
+    "Restrict the list of columns on the related model."
+    columns: [String!]
+    "Reference an enum type whose members list the allowed columns on the related model."
+    columnsEnum: String
+}
+
+"Allow clients to specify dynamic ordering (`ASC` / `DESC`) by columns, related columns, or relation aggregates."
+directive @orderBy(
+    "Restrict the list of columns that may be ordered by."
+    columns: [String!]
+    "Reference an enum type whose members list the allowed columns."
+    columnsEnum: String
+    "Allow ordering by columns or aggregates of related models."
+    relations: [OrderByRelation!]
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Require an authenticated user using one or more authentication guards."
+directive @guard(
+    "Guard names to check in order (defaults to `lighthouse.guards`)."
+    with: [String!]
+) on FIELD_DEFINITION | OBJECT
+
+"Return the currently authenticated user from the GraphQL context."
+directive @auth(
+    "Optional guard name to authenticate with."
+    guard: String
+) on FIELD_DEFINITION
+
+"Filter query results to records belonging to the currently authenticated user."
+directive @whereAuth(
+    "Optional relation name pointing to the authenticated user."
+    relation: String
+    "Optional column name holding the authenticated user's ID (defaults to `user_id`)."
+    column: String
+    "Optional guard name to authenticate with."
+    guard: String
+) on FIELD_DEFINITION
+
+"Authorize access to a field using a policy ability or gate."
+directive @can(
+    "Exact ability/method name on the policy or gate."
+    ability: String!
+    "Optional model/policy name override."
+    model: String
+    "Optional argument name holding the model primary key to look up."
+    find: String
+    "Pass the field's GraphQL arguments into the policy check."
+    injectArgs: Boolean = false
+    "Static extra arguments forwarded to the policy check."
+    args: Mixed
+    "Invoke the policy as a query filter (`@canQuery`-style)."
+    query: Boolean = false
+) repeatable on FIELD_DEFINITION
+
+"Load a model instance by ID argument and authorize it against a policy ability."
+directive @canFind(
+    "Exact ability/method name on the policy."
+    ability: String!
+    "Argument name holding the primary key (defaults to `id`)."
+    find: String
+    "Optional model/policy name override."
+    model: String
+    "Pass the field's GraphQL arguments into the policy check."
+    injectArgs: Boolean = false
+    "Static extra arguments forwarded to the policy check."
+    args: Mixed
+) repeatable on FIELD_DEFINITION
+
+"Authorize a class/model-level policy ability without loading an instance (e.g. `create`, `viewAny`)."
+directive @canModel(
+    "Exact ability/method name on the policy."
+    ability: String!
+    "Optional model/policy name override."
+    model: String
+    "Pass the field's GraphQL arguments into the policy check."
+    injectArgs: Boolean = false
+    "Static extra arguments forwarded to the policy check."
+    args: Mixed
+) repeatable on FIELD_DEFINITION
+
+"Authorize and scope a database query through a policy query filter."
+directive @canQuery(
+    "Exact ability/method name on the policy."
+    ability: String!
+    "Optional model/policy name override."
+    model: String
+    "Pass the field's GraphQL arguments into the policy check."
+    injectArgs: Boolean = false
+    "Static extra arguments forwarded to the policy check."
+    args: Mixed
+) repeatable on FIELD_DEFINITION
+
+"Authorize the resolved field value(s) after executing the resolver."
+directive @canResolved(
+    "Exact ability/method name on the policy."
+    ability: String!
+    "Optional model/policy name override."
+    model: String
+    "Pass the field's GraphQL arguments into the policy check."
+    injectArgs: Boolean = false
+    "Static extra arguments forwarded to the policy check."
+    args: Mixed
+) repeatable on FIELD_DEFINITION
+
+"Authorize against the parent `$root` object before resolving a child field."
+directive @canRoot(
+    "Exact ability/method name on the policy."
+    ability: String!
+    "Optional model/policy name override."
+    model: String
+    "Pass the field's GraphQL arguments into the policy check."
+    injectArgs: Boolean = false
+    "Static extra arguments forwarded to the policy check."
+    args: Mixed
+) repeatable on FIELD_DEFINITION
+
+"HTTP Cache-Control visibility scope for `@cacheControl`."
+enum CacheControlScope {
+    "Response may be cached by shared/public caches."
+    PUBLIC
+    "Response is private to a single authenticated user."
+    PRIVATE
+}
+
+"Identifies where `@clearCache` reads the target record ID for targeted cache invalidation."
+input CacheClearIdSource {
+    "Read the ID from a mutation input argument by name."
+    argument: String
+    "Read the ID from a field on the resolved mutation result."
+    field: String
+}
+
+"Cache the resolved value of this field in `QueryCache` / `laravel::cache`."
+directive @cache(
+    "Time-to-live in seconds (optional; indefinite if omitted)."
+    maxAge: Int
+    "Isolate cache entries per authenticated user."
+    private: Boolean = false
+    "Additional custom cache tags attached to this entry."
+    tags: [String!]
+) on FIELD_DEFINITION
+
+"Mark a field as the unique cache key identifier on its parent type."
+directive @cacheKey on FIELD_DEFINITION
+
+"Invalidate cached entries after a mutation resolves."
+directive @clearCache(
+    "GraphQL type name whose cached fields should be cleared."
+    type: String!
+    "Optional source for a specific record ID to clear."
+    idSource: CacheClearIdSource
+    "Optional specific field name on `type` to clear."
+    field: String
+    "Optional explicit cache tags to flush."
+    tags: [String!]
+) repeatable on FIELD_DEFINITION
+
+"Declare HTTP `Cache-Control` metadata on a field, object, interface, or union."
+directive @cacheControl(
+    "Maximum cache lifetime in seconds."
+    maxAge: Int
+    "Visibility scope (`PUBLIC` or `PRIVATE`)."
+    scope: CacheControlScope
+    "Inherit `maxAge` from the parent object/field when resolving."
+    inheritMaxAge: Boolean = false
+) on FIELD_DEFINITION | OBJECT | INTERFACE | UNION
+
+"Bind a `Subscription` field to a registered `GraphQLSubscription` class."
+directive @subscription(
+    "Exact registered subscription class/name (defaults to field name)."
+    class: String
+) on FIELD_DEFINITION
+
+"Broadcast the resolved mutation payload to a GraphQL subscription after execution."
+directive @broadcast(
+    "Target subscription field/name to broadcast to."
+    subscription: String!
+    "Override whether broadcasting is dispatched onto `laravel::queue`."
+    shouldQueue: Boolean
+) repeatable on FIELD_DEFINITION
+
+"Execute a mutation asynchronously on `laravel::queue` and return `true` immediately."
+directive @async(
+    "Optional queue name to dispatch the mutation job onto."
+    queue: String
+) on FIELD_DEFINITION
+
+"Defer execution of a fragment or field for GraphQL Incremental Delivery (`multipart/mixed`)."
+directive @defer(
+    "When `false`, executes eagerly as part of the initial response."
+    if: Boolean = true
+    "Optional client-supplied label attached to the incremental payload."
+    label: String
+) on FRAGMENT_SPREAD | INLINE_FRAGMENT | FIELD
+
+"Encode an output field value as a Relay global ID or decode an incoming Relay global ID argument (`\"TYPE\"`, `\"ID\"`, or `\"ARRAY\"`)."
+directive @globalId(
+    "Decoding mode for arguments/input fields: `\"TYPE\"`, `\"ID\"`, or `\"ARRAY\"` (defaults to `\"ID\"`)."
+    decode: String
+) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Register an object type as a Relay `Node` resolvable via `Query.node(id: ID!)`."
+directive @node(
+    "Optional custom resolver name for fetching this node by ID."
+    resolver: String
+    "Optional ORM model name override (defaults to the GraphQL type name)."
+    model: String
+) on OBJECT
+
+"Arbitrary import descriptor accepted by Apollo Federation v2 `@link(import: [...])` (either a string like `\"@key\"` or an object `{ name: \"@key\", as: \"@myKey\" }`)."
+scalar link__Import
+
+"Purpose of an Apollo Federation v2 `@link` specification import."
+enum link__Purpose {
+    "Features that provide metadata necessary to securely resolve fields."
+    SECURITY
+    "Features that provide metadata necessary for operation execution."
+    EXECUTION
+}
+
+"Designate an object or interface type as an Apollo Federation entity with the given primary key `FieldSet`."
+directive @key(
+    "Space-separated GraphQL FieldSet identifying the entity (e.g. `\"id\"` or `\"id org { id }\"`)."
+    fields: String!
+    "Whether this subgraph can resolve references to this entity via `_entities`."
+    resolvable: Boolean = true
+) repeatable on OBJECT | INTERFACE
+
+"Mark a field or object as owned by another Apollo Federation subgraph."
+directive @external on FIELD_DEFINITION | OBJECT
+
+"Declare external entity fields required by this subgraph to resolve the annotated field."
+directive @requires(
+    "FieldSet of `@external` fields required by this resolver."
+    fields: String!
+) on FIELD_DEFINITION
+
+"Declare nested `@external` fields that this subgraph can provide when returning the field."
+directive @provides(
+    "FieldSet of nested fields provided by this resolver."
+    fields: String!
+) on FIELD_DEFINITION
+
+"Indicate that an object or interface type extends a type owned by another subgraph (Federation v1)."
+directive @extends on OBJECT | INTERFACE
+
+"Allow multiple Apollo Federation v2 subgraphs to resolve this object or field."
+directive @shareable repeatable on OBJECT | FIELD_DEFINITION
+
+"Exclude a schema element from the composed supergraph API schema (Federation v2)."
+directive @inaccessible on FIELD_DEFINITION | OBJECT | INTERFACE | UNION | ARGUMENT_DEFINITION | SCALAR | ENUM | ENUM_VALUE | INPUT_OBJECT | INPUT_FIELD_DEFINITION
+
+"Migrate ownership of a field from another Apollo Federation v2 subgraph."
+directive @override(
+    "Name of the subgraph from which this field is being migrated."
+    from: String!
+    "Optional progressive rollout label (e.g. `\"percent(50)\"`)."
+    label: String
+) on FIELD_DEFINITION
+
+"Attach arbitrary metadata tags to schema elements for Apollo Federation v2 contracts."
+directive @tag(
+    "Tag identifier."
+    name: String!
+) repeatable on FIELD_DEFINITION | INTERFACE | OBJECT | UNION | ARGUMENT_DEFINITION | SCALAR | ENUM | ENUM_VALUE | INPUT_OBJECT | INPUT_FIELD_DEFINITION
+
+"Link an external Apollo Federation v2 specification into this subgraph schema."
+directive @link(
+    "Specification URL (e.g. `\"https://specs.apollo.dev/federation/v2.0\"`)."
+    url: String!
+    "Optional namespace alias."
+    as: String
+    "Optional link purpose (`SECURITY` or `EXECUTION`)."
+    for: link__Purpose
+    "Imported directive/type names or `{ name, as }` aliases."
+    import: [link__Import]
+) repeatable on SCHEMA
+
+"Preserve a custom directive definition in the composed Apollo Federation v2 supergraph."
+directive @composeDirective(
+    "Directive name (including leading `@`)."
+    name: String!
+) repeatable on SCHEMA
+
+"Represent an entity interface defined in another subgraph as an object type in this subgraph (Federation v2.3+)."
+directive @interfaceObject on OBJECT
+
+"Perform a full-text search via `laravel::search` using the annotated query argument."
+directive @search(
+    "Optional search index name override."
+    within: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Customize a `@search` query builder via a registered `ScoutEnhancer` / callback."
+directive @scoutBuilder(
+    "Exact registered scout builder enhancer name."
+    method: String!
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | FIELD_DEFINITION
+
+"Conditionally expose or gate a schema element based on a `laravel::feature` feature flag."
+directive @feature(
+    "Exact feature flag name."
+    name: String!
+    "Expected flag state for the element to be active (`true` by default)."
+    enabled: Boolean = true
+) repeatable on FIELD_DEFINITION | OBJECT | INTERFACE | UNION | INPUT_OBJECT | ENUM | SCALAR | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Enable performance tracing spans (`ApolloTracing` / `FederatedTracing` / OpenTelemetry) for this field or object."
+directive @tracing on FIELD_DEFINITION | OBJECT

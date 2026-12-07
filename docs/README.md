@@ -1,4 +1,4 @@
-# `lighthouse-rust` Documentation
+# `meridias-beacon` Documentation
 
 - ## Getting Started
   - [Getting Started](getting-started.md)

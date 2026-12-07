@@ -14,14 +14,14 @@
 <a name="introduction"></a>
 ## Introduction
 
-`lighthouse-rust` is an SDL-first GraphQL server framework built on top of [`laravel-rust`](https://crates.io/crates/laravel-rust) (`0.2.0`). Instead of defining your GraphQL types imperatively in Rust code, you write standard GraphQL Schema Definition Language (`.graphql`) files annotated with Lighthouse directives (`@all`, `@paginate`, `@create`, `@guard`, `@rules`, `@whereConditions`, `@subscription`, and more).
+`meridias-beacon` is an SDL-first GraphQL server framework built on top of [`laravel-rust`](https://crates.io/crates/laravel-rust) (`0.2.0`). Instead of defining your GraphQL types imperatively in Rust code, you write standard GraphQL Schema Definition Language (`.graphql`) files annotated with Lighthouse directives (`@all`, `@paginate`, `@create`, `@guard`, `@rules`, `@whereConditions`, `@subscription`, and more).
 
-During application boot, `LighthouseServiceProvider` loads and validates your schema, runs AST manipulators to generate pagination/filtering/federation types, wires auto-discovered models, policies, resolvers, scalars, and validators, and mounts the `POST` and `GET` GraphQL endpoints on Laravel's router.
+During application boot, `MeridiasBeaconServiceProvider` loads and validates your schema, runs AST manipulators to generate pagination/filtering/federation types, wires auto-discovered models, policies, resolvers, scalars, and validators, and mounts the `POST` and `GET` GraphQL endpoints on Laravel's router.
 
 <a name="installation"></a>
 ## Installation
 
-Add `lighthouse` and `laravel-rust` to your application's `Cargo.toml`. In accordance with `laravel-rust` package conventions, depend on `laravel-rust = "0.2.0"` with `default-features = false` and enable only the features your application needs:
+Add `meridias-beacon` and `laravel-rust` to your application's `Cargo.toml`. In accordance with `laravel-rust` package conventions, depend on `laravel-rust = "0.2.0"` with `default-features = false` and enable only the features your application needs:
 
 ```toml
 [package]
@@ -32,14 +32,14 @@ rust-version = "1.99"
 
 [dependencies]
 laravel-rust = { version = "0.2.0", default-features = false, features = ["database-sqlite"] }
-lighthouse = { version = "0.1.0", default-features = false, features = ["database-sqlite"] }
+meridias-beacon = { version = "0.1.0", default-features = false, features = ["database-sqlite"] }
 serde_json = "1"
 ```
 
 <a name="feature-flags"></a>
 ### Feature flags
 
-`lighthouse` enables `["database"]` by default. You can tailor compilation with Cargo features:
+`meridias-beacon` enables `["database"]` by default. You can tailor compilation with Cargo features:
 
 | Feature | Enables | Purpose |
 | :--- | :--- | :--- |
@@ -61,48 +61,48 @@ serde_json = "1"
 <a name="configuration"></a>
 ## Configuration
 
-`LighthouseConfig` is a `laravel::config::Section` with typed defaults and `.env` overrides.
+`MeridiasBeaconConfig` is a `laravel::config::Section` with typed defaults and `.env` overrides.
 
 <a name="environment-variables"></a>
 ### Environment variables
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `LIGHTHOUSE_ROUTE_URI` | `"/graphql"` | GraphQL HTTP endpoint path |
-| `LIGHTHOUSE_ROUTE_NAME` | `"graphql"` | Named route identifier |
-| `LIGHTHOUSE_ROUTE_PREFIX` | `""` | Optional route URI prefix |
-| `LIGHTHOUSE_ROUTE_DOMAIN` | `None` | Optional domain constraint |
-| `LIGHTHOUSE_ROUTE_MIDDLEWARE` | `"AcceptJson"` | Comma-separated route middleware names |
-| `LIGHTHOUSE_SCHEMA_PATH` | `"graphql/schema.graphql"` | Root `.graphql` file path |
-| `LIGHTHOUSE_SCHEMA_CACHE_ENABLE` | `false` | Enable compiled schema AST caching |
-| `LIGHTHOUSE_SCHEMA_CACHE_PATH` | `"bootstrap/cache/lighthouse-schema.graphql"` | Cached schema file path |
-| `LIGHTHOUSE_QUERY_CACHE_ENABLE` | `true` | Enable executable query document cache |
-| `LIGHTHOUSE_QUERY_CACHE_TTL` | `1800` | Query cache TTL in seconds |
-| `LIGHTHOUSE_GUARDS` | `"web"` | Comma-separated default `@guard` names |
-| `LIGHTHOUSE_BATCHLOAD_RELATIONS` | `true` | Enable anti-N+1 relation batch loading |
-| `LIGHTHOUSE_TRANSACTIONAL_MUTATIONS` | `true` | Wrap ORM mutations in DB transactions |
-| `LIGHTHOUSE_PAGINATION_DEFAULT_COUNT` | `None` | Default `@paginate` page size |
-| `LIGHTHOUSE_PAGINATION_MAX_COUNT` | `None` | Maximum `@paginate` page size |
-| `LIGHTHOUSE_SECURITY_MAX_QUERY_COMPLEXITY` | `0` | Max query complexity (`0` = unlimited) |
-| `LIGHTHOUSE_SECURITY_MAX_QUERY_DEPTH` | `0` | Max query depth (`0` = unlimited) |
-| `LIGHTHOUSE_SECURITY_DISABLE_INTROSPECTION` | `false` | Disable `__schema` / `__type` introspection |
-| `LIGHTHOUSE_BROADCASTER` | `"reverb"` | Subscription driver (`reverb`, `pusher`, `echo`, `log`) |
-| `LIGHTHOUSE_SUBSCRIPTIONS_STORAGE` | `"cache"` | Subscription storage (`cache`, `redis`) |
-| `LIGHTHOUSE_SUBSCRIPTIONS_VERSION` | `2` | Subscription extension format (`1` or `2`) |
-| `LIGHTHOUSE_TRACING_DRIVER` | `"apollo"` | Tracing driver (`apollo`, `federated`) |
-| `LIGHTHOUSE_TRACING_ENABLED` | `false` | Enable global query tracing |
-| `LIGHTHOUSE_DEBUG` | `1` | Debug level controlling internal error exposure |
+| `BEACON_ROUTE_URI` | `"/graphql"` | GraphQL HTTP endpoint path |
+| `BEACON_ROUTE_NAME` | `"graphql"` | Named route identifier |
+| `BEACON_ROUTE_PREFIX` | `""` | Optional route URI prefix |
+| `BEACON_ROUTE_DOMAIN` | `None` | Optional domain constraint |
+| `BEACON_ROUTE_MIDDLEWARE` | `"AcceptJson"` | Comma-separated route middleware names |
+| `BEACON_SCHEMA_PATH` | `"graphql/schema.graphql"` | Root `.graphql` file path |
+| `BEACON_SCHEMA_CACHE_ENABLE` | `false` | Enable compiled schema AST caching |
+| `BEACON_SCHEMA_CACHE_PATH` | `"bootstrap/cache/beacon-schema.graphql"` | Cached schema file path |
+| `BEACON_QUERY_CACHE_ENABLE` | `true` | Enable executable query document cache |
+| `BEACON_QUERY_CACHE_TTL` | `1800` | Query cache TTL in seconds |
+| `BEACON_GUARDS` | `"web"` | Comma-separated default `@guard` names |
+| `BEACON_BATCHLOAD_RELATIONS` | `true` | Enable anti-N+1 relation batch loading |
+| `BEACON_TRANSACTIONAL_MUTATIONS` | `true` | Wrap ORM mutations in DB transactions |
+| `BEACON_PAGINATION_DEFAULT_COUNT` | `None` | Default `@paginate` page size |
+| `BEACON_PAGINATION_MAX_COUNT` | `None` | Maximum `@paginate` page size |
+| `BEACON_SECURITY_MAX_QUERY_COMPLEXITY` | `0` | Max query complexity (`0` = unlimited) |
+| `BEACON_SECURITY_MAX_QUERY_DEPTH` | `0` | Max query depth (`0` = unlimited) |
+| `BEACON_SECURITY_DISABLE_INTROSPECTION` | `false` | Disable `__schema` / `__type` introspection |
+| `BEACON_BROADCASTER` | `"reverb"` | Subscription driver (`reverb`, `pusher`, `echo`, `log`) |
+| `BEACON_SUBSCRIPTIONS_STORAGE` | `"cache"` | Subscription storage (`cache`, `redis`) |
+| `BEACON_SUBSCRIPTIONS_VERSION` | `2` | Subscription extension format (`1` or `2`) |
+| `BEACON_TRACING_DRIVER` | `"apollo"` | Tracing driver (`apollo`, `federated`) |
+| `BEACON_TRACING_ENABLED` | `false` | Enable global query tracing |
+| `BEACON_DEBUG` | `1` | Debug level controlling internal error exposure |
 
 <a name="configuring-via-rust"></a>
 ### Configuring via Rust
 
-You can customize `LighthouseConfig` directly on `LighthouseServiceProvider` or via `Application::configure()`:
+You can customize `MeridiasBeaconConfig` directly on `MeridiasBeaconServiceProvider` or via `Application::configure()`:
 
 ```rust
-use lighthouse::LighthouseServiceProvider;
-use lighthouse::config::{PaginationConfig, SecurityConfig};
+use meridias_beacon::MeridiasBeaconServiceProvider;
+use meridias_beacon::config::{PaginationConfig, SecurityConfig};
 
-let provider = LighthouseServiceProvider::new()
+let provider = MeridiasBeaconServiceProvider::new()
     .schema("graphql/schema.graphql")
     .pagination(PaginationConfig {
         default_count: Some(15),
@@ -120,20 +120,20 @@ let provider = LighthouseServiceProvider::new()
 <a name="registering-the-service-provider"></a>
 ## Registering the Service Provider
 
-Register `LighthouseServiceProvider` inside `Application::configure().with_providers(...)`:
+Register `MeridiasBeaconServiceProvider` inside `Application::configure().with_providers(...)`:
 
 ```rust
 use std::process::ExitCode;
 
 use laravel::Application;
-use lighthouse::LighthouseServiceProvider;
+use meridias_beacon::MeridiasBeaconServiceProvider;
 
 fn main() -> ExitCode {
     Application::configure()
         .with_providers(|providers| {
             providers.add(
-                LighthouseServiceProvider::new()
-                    .schema_sdl(lighthouse::include_schema!("graphql/schema.graphql")),
+                MeridiasBeaconServiceProvider::new()
+                    .schema_sdl(meridias_beacon::include_schema!("graphql/schema.graphql")),
             );
         })
         .run()
@@ -143,12 +143,12 @@ fn main() -> ExitCode {
 <a name="auto-discovery-vs-explicit-registration"></a>
 ### Auto-discovery vs explicit registration
 
-By default (`auto_discovery(true)`), `LighthouseServiceProvider` collects every component annotated with `#[lighthouse::model]`, `#[lighthouse::policy]`, `#[lighthouse::resolver]`, `#[lighthouse::directive]`, `#[lighthouse::scalar]`, `#[lighthouse::enum_type]`, `#[lighthouse::validator]`, `#[lighthouse::scope]`, `#[lighthouse::scopes]`, and `#[lighthouse::subscription]` via `inventory`.
+By default (`auto_discovery(true)`), `MeridiasBeaconServiceProvider` collects every component annotated with `#[meridias_beacon::model]`, `#[meridias_beacon::policy]`, `#[meridias_beacon::resolver]`, `#[meridias_beacon::directive]`, `#[meridias_beacon::scalar]`, `#[meridias_beacon::enum_type]`, `#[meridias_beacon::validator]`, `#[meridias_beacon::scope]`, `#[meridias_beacon::scopes]`, and `#[meridias_beacon::subscription]` via `inventory`.
 
-You can always register or override components explicitly on `LighthouseServiceProvider`:
+You can always register or override components explicitly on `MeridiasBeaconServiceProvider`:
 
 ```rust
-let provider = LighthouseServiceProvider::new()
+let provider = MeridiasBeaconServiceProvider::new()
     .auto_discovery(false)
     .schema_sdl(sdl)
     .register_model::<Post>()
@@ -172,10 +172,10 @@ type Query {
 }
 ```
 
-2. Implement a `#[lighthouse::resolver]`:
+2. Implement a `#[meridias_beacon::resolver]`:
 
 ```rust
-use lighthouse::Result;
+use meridias_beacon::Result;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -183,7 +183,7 @@ struct HelloArgs {
     name: String,
 }
 
-#[lighthouse::resolver(name = "Query.hello")]
+#[meridias_beacon::resolver(name = "Query.hello")]
 pub async fn hello(args: HelloArgs) -> Result<String> {
     Ok(format!("Hello, {}!", args.name))
 }
@@ -198,20 +198,20 @@ curl -X POST http://127.0.0.1:8000/graphql \
 ```
 
 > [!NOTE]
-> `LighthouseServiceProvider` mounts both `POST /graphql` and `GET /graphql` directly on Laravel's router without `/api` prefixing or CSRF middleware.
+> `MeridiasBeaconServiceProvider` mounts both `POST /graphql` and `GET /graphql` directly on Laravel's router without `/api` prefixing or CSRF middleware.
 
 <a name="console-commands"></a>
 ## Console Commands
 
-`LighthouseServiceProvider` registers 16 `lighthouse:*` commands with `laravel::console`:
+`MeridiasBeaconServiceProvider` registers 16 `beacon:*` commands with `laravel::console`:
 
-- **Schema & caching**: `lighthouse:validate-schema`, `lighthouse:print-schema`, `lighthouse:cache`, `lighthouse:clear-cache`, `lighthouse:clear-schema-cache`, `lighthouse:clear-query-cache`, `lighthouse:ide-helper`
-- **Code generators**: `lighthouse:query`, `lighthouse:mutation`, `lighthouse:subscription`, `lighthouse:field`, `lighthouse:directive`, `lighthouse:scalar`, `lighthouse:interface`, `lighthouse:union`, `lighthouse:validator`
+- **Schema & caching**: `beacon:validate-schema`, `beacon:print-schema`, `beacon:cache`, `beacon:clear-cache`, `beacon:clear-schema-cache`, `beacon:clear-query-cache`, `beacon:ide-helper`
+- **Code generators**: `beacon:query`, `beacon:mutation`, `beacon:subscription`, `beacon:field`, `beacon:directive`, `beacon:scalar`, `beacon:interface`, `beacon:union`, `beacon:validator`
 
 For example, to validate your schema or print the compiled SDL:
 
 ```shell
-cargo run -- lighthouse:validate-schema
-cargo run -- lighthouse:print-schema --write
-cargo run -- lighthouse:ide-helper
+cargo run -- beacon:validate-schema
+cargo run -- beacon:print-schema --write
+cargo run -- beacon:ide-helper
 ```

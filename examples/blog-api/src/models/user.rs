@@ -5,7 +5,7 @@ use laravel::model::{HasMany, model};
 use super::{Comment, Post};
 
 /// Blog author/reader user model stored in the `users` table.
-#[lighthouse::model]
+#[meridias_beacon::model]
 #[model(table = "users")]
 pub struct User {
     /// Primary key.

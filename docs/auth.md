@@ -4,7 +4,7 @@
   - [Registering guards](#registering-guards)
   - [Error handling (`AuthenticationErrorHandler`)](#error-handling-authenticationerrorhandler)
 - [Query Scoping (`@whereAuth`)](#query-scoping-whereauth)
-- [Authorization Policies (`#[lighthouse::policy]`)](#authorization-policies-lighthousepolicy)
+- [Authorization Policies (`#[meridias_beacon::policy]`)](#authorization-policies-lighthousepolicy)
   - [Bridging `#[laravel::auth::policy]`](#bridging-laravelauthpolicy)
   - [All 6 `@can*` directives](#all-6-can-directives)
   - [Query-level policies (`@canQuery`)](#query-level-policies-canquery)
@@ -14,7 +14,7 @@
 <a name="authentication-guards-guard--auth"></a>
 ## Authentication Guards (`@guard` & `@auth`)
 
-- `@guard`: Rejects unauthenticated requests with an `authentication` error (`Unauthenticated.`) and `extensions.guards`. Can be placed on `FIELD_DEFINITION` or `OBJECT` types (`type SecretBox @guard { ... }`). Accepts `with: ["web", "api"]` to override `LighthouseConfig::guards`.
+- `@guard`: Rejects unauthenticated requests with an `authentication` error (`Unauthenticated.`) and `extensions.guards`. Can be placed on `FIELD_DEFINITION` or `OBJECT` types (`type SecretBox @guard { ... }`). Accepts `with: ["web", "api"]` to override `MeridiasBeaconConfig::guards`.
 - `@auth`: Returns the currently authenticated user object (`AuthenticatedUser`) or `null` for guests without failing the request. Accepts an optional `guard: "api"`.
 
 ```graphql
@@ -30,10 +30,10 @@ type Query {
 Register async `AuthGuard` implementations or closure-based guards with `register_guard_fn`:
 
 ```rust
-use lighthouse::auth::AuthenticatedUser;
-use lighthouse::LighthouseServiceProvider;
+use meridias_beacon::auth::AuthenticatedUser;
+use meridias_beacon::MeridiasBeaconServiceProvider;
 
-let provider = LighthouseServiceProvider::new()
+let provider = MeridiasBeaconServiceProvider::new()
     .guards(vec!["bearer".to_owned()])
     .register_guard_fn("bearer", |ctx| {
         let token = ctx
@@ -46,12 +46,12 @@ let provider = LighthouseServiceProvider::new()
             let Some(token) = token else {
                 return Ok(None);
             };
-            // Look up your #[lighthouse::model] User and wrap in AuthenticatedUser:
+            // Look up your #[meridias_beacon::model] User and wrap in AuthenticatedUser:
             let user: Option<User> = User::query()
                 .filter(laravel::db::col("api_token").eq(token))
                 .first()
                 .await
-                .map_err(|e| lighthouse::LighthouseError::Execution(e.to_string()))?;
+                .map_err(|e| meridias_beacon::MeridiasBeaconError::Execution(e.to_string()))?;
             Ok(user.map(|u| AuthenticatedUser::from_object(u.id.to_string(), "bearer", u)))
         })
     });
@@ -78,12 +78,12 @@ type Query {
 - `relation: "author"` applies an existential relation constraint against the user ID.
 
 <a name="authorization-policies-lighthousepolicy"></a>
-## Authorization Policies (`#[lighthouse::policy]`)
+## Authorization Policies (`#[meridias_beacon::policy]`)
 
 <a name="bridging-laravelauthpolicy"></a>
 ### Bridging `#[laravel::auth::policy]`
 
-Annotate your standard Laravel Rust `#[laravel::auth::policy]` `impl` block with `#[lighthouse::policy]` (in either order) to expose every policy ability and `before` hook to GraphQL:
+Annotate your standard Laravel Rust `#[laravel::auth::policy]` `impl` block with `#[meridias_beacon::policy]` (in either order) to expose every policy ability and `before` hook to GraphQL:
 
 ```rust
 use laravel::auth::{Access, policy as laravel_policy};
@@ -91,7 +91,7 @@ use laravel::auth::{Access, policy as laravel_policy};
 #[derive(Debug, Default)]
 pub struct PostPolicy;
 
-#[lighthouse::policy(name = "PostPolicy", model = "Post")]
+#[meridias_beacon::policy(name = "PostPolicy", model = "Post")]
 #[laravel_policy]
 impl PostPolicy {
     pub fn before(user: &User) -> Option<bool> {
@@ -141,12 +141,12 @@ Authorization denials return `extensions.category = "authorization"` with the `A
 <a name="query-level-policies-canquery"></a>
 ### Query-level policies (`@canQuery`)
 
-Return `QueryAuthorization::allow()`, `QueryAuthorization::deny("...")`, or `QueryAuthorization::allow_with_condition(WhereConditionNode::...)` from a policy method or `LighthouseServiceProvider::register_query_policy(...)` to inject row-level security conditions directly into SQL queries.
+Return `QueryAuthorization::allow()`, `QueryAuthorization::deny("...")`, or `QueryAuthorization::allow_with_condition(WhereConditionNode::...)` from a policy method or `MeridiasBeaconServiceProvider::register_query_policy(...)` to inject row-level security conditions directly into SQL queries.
 
 <a name="query--field-caching-cache-cachekey-clearcache"></a>
 ## Query & Field Caching (`@cache`, `@cacheKey`, `@clearCache`)
 
-`lighthouse-rust` supports both parsed query document caching (`QueryCacheConfig`) and field-level result caching:
+`meridias-beacon` supports both parsed query document caching (`QueryCacheConfig`) and field-level result caching:
 
 ```graphql
 type User {

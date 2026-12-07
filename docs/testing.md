@@ -14,16 +14,16 @@
 <a name="testing-overview"></a>
 ## Testing Overview
 
-`lighthouse::testing` integrates directly with `laravel::testing` (`#[laravel::test]`, `Application`, `MakesHttpRequests`) so your tests exercise the full HTTP routing, middleware, validation, authorization, and ORM pipeline without binding a TCP port.
+`meridias_beacon::testing` integrates directly with `laravel::testing` (`#[laravel::test]`, `Application`, `MakesHttpRequests`) so your tests exercise the full HTTP routing, middleware, validation, authorization, and ORM pipeline without binding a TCP port.
 
 <a name="sending-graphql-requests-makesgraphqlrequests"></a>
 ## Sending GraphQL Requests (`MakesGraphQLRequests`)
 
-Import `lighthouse::testing::{GraphQLTestResponseExt, MakesGraphQLRequests}` to call GraphQL helpers directly on `laravel::Application`:
+Import `meridias_beacon::testing::{GraphQLTestResponseExt, MakesGraphQLRequests}` to call GraphQL helpers directly on `laravel::Application`:
 
 ```rust
 use laravel::Application;
-use lighthouse::testing::{GraphQLTestResponseExt, MakesGraphQLRequests};
+use meridias_beacon::testing::{GraphQLTestResponseExt, MakesGraphQLRequests};
 use serde_json::json;
 
 #[laravel::test(app = create_test_app)]
@@ -74,7 +74,7 @@ Chain standard `TestRequest` methods like `.header("authorization", "Bearer tok-
 Spin up isolated test apps or compiled `ExecutableSchema` instances from inline SDL strings (including virtual `#import` files via `.with_file(...)`):
 
 ```rust
-use lighthouse::testing::{GraphQLTestResponseExt, MakesGraphQLRequests, UsesTestSchema};
+use meridias_beacon::testing::{GraphQLTestResponseExt, MakesGraphQLRequests, UsesTestSchema};
 
 #[laravel::test]
 async fn inline_schema_test() {
@@ -95,12 +95,12 @@ async fn inline_schema_test() {
 Annotate schema fields with `@mock(key: "...")` to stub behavior and assert call counts in tests:
 
 ```rust
-use lighthouse::testing::{GraphQLTestResponseExt, MakesGraphQLRequests, MockableResolver, MockResolverService};
+use meridias_beacon::testing::{GraphQLTestResponseExt, MakesGraphQLRequests, MockableResolver, MockResolverService};
 
 let mocks = MockResolverService::new();
 let mock = MockableResolver::on(&mocks, "stats").returns_json(serde_json::json!(42));
 
-// Pass `.with_mocks(mocks)` to LighthouseServiceProvider or UsesTestSchema::provider(...)
+// Pass `.with_mocks(mocks)` to MeridiasBeaconServiceProvider or UsesTestSchema::provider(...)
 mock.assert_called_times(1);
 ```
 
@@ -110,7 +110,7 @@ mock.assert_called_times(1);
 Use `SubscriptionTestHelper` to extract subscription channels, inspect recorded broadcasts across Reverb/Pusher/Echo/Log, and assert delivery:
 
 ```rust
-use lighthouse::testing::{GraphQLTestResponseExt, MakesGraphQLRequests, SubscriptionTestHelper};
+use meridias_beacon::testing::{GraphQLTestResponseExt, MakesGraphQLRequests, SubscriptionTestHelper};
 
 let helper = SubscriptionTestHelper::from_app(&app).await;
 
@@ -137,4 +137,4 @@ Clear file-based `ASTCache` artifacts before/after tests using `RefreshesSchemaC
 <a name="testing-with-sqlite-in-memory--querycounter"></a>
 ## Testing with SQLite In-Memory & `QueryCounter`
 
-Configure tests with `("DB_CONNECTION", "sqlite")` and `("DATABASE_URL", "sqlite::memory:")` for fast, zero-external-service test runs. When testing custom relation batching or verifying anti-N+1 behavior, inspect SQL query counts with `lighthouse::orm::QueryCounter`.
+Configure tests with `("DB_CONNECTION", "sqlite")` and `("DATABASE_URL", "sqlite::memory:")` for fast, zero-external-service test runs. When testing custom relation batching or verifying anti-N+1 behavior, inspect SQL query counts with `meridias_beacon::orm::QueryCounter`.

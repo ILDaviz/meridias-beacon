@@ -1,0 +1,18 @@
+//! Custom GraphQL directive `@{{directive_name}}` (namespace: `{{namespace}}`).
+
+use meridias_beacon::directives::Directive;
+
+/// Custom SDL directive `@{{directive_name}}`.
+#[derive(Debug, Default, Clone, Copy)]
+#[meridias_beacon::directive(name = "{{directive_name}}")]
+pub struct {{struct_name}};
+
+impl Directive for {{struct_name}} {
+    fn name(&self) -> &'static str {
+        "{{directive_name}}"
+    }
+
+    fn definition(&self) -> &'static str {
+        "directive @{{directive_name}} on FIELD_DEFINITION"
+    }
+}

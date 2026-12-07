@@ -5,7 +5,7 @@ use laravel::model::{BelongsTo, model};
 use super::{Post, User};
 
 /// Blog comment model stored in the `comments` table.
-#[lighthouse::model]
+#[meridias_beacon::model]
 #[model(table = "comments")]
 pub struct Comment {
     /// Primary key.

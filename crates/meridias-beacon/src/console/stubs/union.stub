@@ -1,0 +1,24 @@
+//! Custom GraphQL union type resolver `{{struct_name}}` (namespace: `{{namespace}}`).
+
+use meridias_beacon::directives::TypeResolver;
+use meridias_beacon::error::{MeridiasBeaconError, Result};
+use meridias_beacon::execution::{GraphQLContext, ResolvedValue};
+
+/// Resolves the concrete GraphQL object type for union `{{struct_name}}`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct {{struct_name}};
+
+impl TypeResolver for {{struct_name}} {
+    fn resolve_type(
+        &self,
+        value: &ResolvedValue,
+        _ctx: &dyn GraphQLContext,
+    ) -> Result<String> {
+        if let ResolvedValue::Object(obj) = value {
+            return Ok(obj.type_name().to_owned());
+        }
+        Err(MeridiasBeaconError::Execution(
+            "Unable to resolve concrete type for union `{{struct_name}}`.".to_owned(),
+        ))
+    }
+}

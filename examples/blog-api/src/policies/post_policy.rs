@@ -8,7 +8,7 @@ use crate::models::{Post, User};
 #[derive(Debug, Default)]
 pub struct PostPolicy;
 
-#[lighthouse::policy(name = "PostPolicy", model = "Post")]
+#[meridias_beacon::policy(name = "PostPolicy", model = "Post")]
 #[laravel_policy]
 impl PostPolicy {
     /// Admins bypass all post policy checks.
