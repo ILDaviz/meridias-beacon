@@ -140,7 +140,7 @@ pub(in crate::execution) async fn execute_resolved_field_pipeline(
         #[cfg(not(feature = "async-mutations"))]
         if !field.definition.directives.has("mock") {
             return Err(MeridiasBeaconError::directive(format!(
-                "@async on field `{}` requires the `async-mutations` feature on `lighthouse`",
+                "@async on field `{}` requires the `async-mutations` feature on `meridias-beacon`",
                 field.name
             )));
         }
@@ -196,7 +196,7 @@ pub(in crate::execution) async fn execute_resolved_field_pipeline(
         #[cfg(not(feature = "subscriptions"))]
         if !field.definition.directives.has("mock") {
             return Err(MeridiasBeaconError::directive(format!(
-                "@broadcast on field `{}` requires the `subscriptions` feature on `lighthouse`",
+                "@broadcast on field `{}` requires the `subscriptions` feature on `meridias-beacon`",
                 field.name
             )));
         }
@@ -275,7 +275,7 @@ async fn resolve_field_with_middleware(params: MiddlewareCallParams<'_>) -> Resu
                 .any(|a| a.directive("bind").is_some()))
     {
         return Err(MeridiasBeaconError::directive(format!(
-            "@bind on field `{}` requires the `database` feature on `lighthouse`",
+            "@bind on field `{}` requires the `database` feature on `meridias-beacon`",
             field.name
         )));
     }

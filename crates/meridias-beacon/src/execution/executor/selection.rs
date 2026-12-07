@@ -491,7 +491,7 @@ pub(in crate::execution) async fn execute_single_field_into_map(
         })
     {
         let err = MeridiasBeaconError::directive(format!(
-            "@{} on field `{}` requires the `database` feature on `lighthouse`",
+            "@{} on field `{}` requires the `database` feature on `meridias-beacon`",
             eager_dir.name, field.name
         ));
         error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);

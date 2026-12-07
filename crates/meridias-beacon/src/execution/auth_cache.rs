@@ -247,7 +247,7 @@ pub(crate) async fn enforce_pre_resolution_auth(
         #[cfg(not(feature = "database"))]
         if !field.definition.directives.has("mock") {
             return Err(MeridiasBeaconError::directive(format!(
-                "@whereAuth on field `{}` requires the `database` feature on `lighthouse`",
+                "@whereAuth on field `{}` requires the `database` feature on `meridias-beacon`",
                 field.name
             )));
         }
@@ -672,7 +672,7 @@ async fn authorize_find(params: AuthorizeFindParams<'_>) -> Result<()> {
             return Ok(());
         }
         Err(MeridiasBeaconError::directive(format!(
-            "@canFind on field `{}` requires the `database` feature on `lighthouse`",
+            "@canFind on field `{}` requires the `database` feature on `meridias-beacon`",
             field.name
         )))
     }

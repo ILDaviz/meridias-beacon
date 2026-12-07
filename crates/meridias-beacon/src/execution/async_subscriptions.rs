@@ -73,7 +73,7 @@ pub(crate) fn check_defer_disabled_error(
         let is_active = directive_bool_arg_with_vars(dir, "if", variables).unwrap_or(true);
         if is_active {
             return Err(MeridiasBeaconError::directive(
-                "@defer requires the `defer` feature on `lighthouse`",
+                "@defer requires the `defer` feature on `meridias-beacon`",
             ));
         }
     }

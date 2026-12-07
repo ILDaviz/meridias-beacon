@@ -233,7 +233,7 @@ pub(super) async fn execute_inner_with_options(
         let pool = ErrorPool::new();
         pool.record(
             &MeridiasBeaconError::directive(
-                "GraphQL subscriptions require the `subscriptions` feature on `lighthouse`",
+                "GraphQL subscriptions require the `subscriptions` feature on `meridias-beacon`",
             ),
             Vec::new(),
             Vec::new(),

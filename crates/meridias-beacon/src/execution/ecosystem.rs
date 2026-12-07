@@ -68,7 +68,7 @@ pub(crate) fn decode_global_id_arguments(
         let _ = schema;
         if !field.definition.directives.has("mock") && arg_set_has_directive(set, "globalId") {
             return Err(MeridiasBeaconError::directive(format!(
-                "@globalId on arguments of `{}` requires the `global-id` feature on `lighthouse`",
+                "@globalId on arguments of `{}` requires the `global-id` feature on `meridias-beacon`",
                 field.name
             )));
         }
@@ -154,7 +154,7 @@ pub(crate) fn encode_global_id_field_value(
         let _ = (schema, parent_type, dir);
         if !field.definition.directives.has("mock") {
             return Err(MeridiasBeaconError::directive(format!(
-                "@globalId on `{parent_type}.{}` requires the `global-id` feature on `lighthouse`",
+                "@globalId on `{parent_type}.{}` requires the `global-id` feature on `meridias-beacon`",
                 field.name
             )));
         }
@@ -217,7 +217,7 @@ pub(crate) async fn try_resolve_node_field(
     {
         let _ = (args, context);
         Err(MeridiasBeaconError::directive(
-            "Relay `Query.node` resolution requires the `global-id` feature on `lighthouse`",
+            "Relay `Query.node` resolution requires the `global-id` feature on `meridias-beacon`",
         ))
     }
 }
@@ -251,7 +251,7 @@ pub(crate) async fn try_resolve_federation_field(
             {
                 let _ = (args, context);
                 Err(MeridiasBeaconError::directive(
-                    "Apollo Federation `_service` requires the `federation` feature on `lighthouse`",
+                    "Apollo Federation `_service` requires the `federation` feature on `meridias-beacon`",
                 ))
             }
         }
@@ -287,7 +287,7 @@ pub(crate) async fn try_resolve_federation_field(
             {
                 let _ = (args, context);
                 Err(MeridiasBeaconError::directive(
-                    "Apollo Federation `_entities` requires the `federation` feature on `lighthouse`",
+                    "Apollo Federation `_entities` requires the `federation` feature on `meridias-beacon`",
                 ))
             }
         }
@@ -304,7 +304,7 @@ pub(crate) fn check_search_disabled(field: &Field, set: &ArgumentSet) -> Result<
             || arg_set_has_directive(set, "scoutBuilder"))
     {
         return Err(MeridiasBeaconError::directive(format!(
-            "@search / @scoutBuilder on `{}` requires the `search` feature on `lighthouse`",
+            "@search / @scoutBuilder on `{}` requires the `search` feature on `meridias-beacon`",
             field.name
         )));
     }
@@ -512,7 +512,7 @@ pub(crate) async fn enforce_field_feature_flags(
         });
         if parent_has || field.definition.directives.has("feature") || ret_has || arg_has {
             return Err(MeridiasBeaconError::directive(format!(
-                "@feature on `{parent_type}.{}` requires the `feature-flags` feature on `lighthouse`",
+                "@feature on `{parent_type}.{}` requires the `feature-flags` feature on `meridias-beacon`",
                 field.name
             )));
         }

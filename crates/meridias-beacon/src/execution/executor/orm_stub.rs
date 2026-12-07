@@ -21,7 +21,7 @@ pub(super) async fn resolve_all_directive(
     _context: &dyn GraphQLContext,
 ) -> Result<ResolvedValue> {
     Err(MeridiasBeaconError::directive(format!(
-        "@all on field `{}` requires the `database` feature on `lighthouse`",
+        "@all on field `{}` requires the `database` feature on `meridias-beacon`",
         field.name
     )))
 }
@@ -35,7 +35,7 @@ pub(super) async fn resolve_find_directive(
     _query_auth: &QueryAuthContext,
 ) -> Result<ResolvedValue> {
     Err(MeridiasBeaconError::directive(format!(
-        "@find on field `{}` requires the `database` feature on `lighthouse`",
+        "@find on field `{}` requires the `database` feature on `meridias-beacon`",
         field.name
     )))
 }
@@ -49,7 +49,7 @@ pub(super) async fn resolve_first_directive(
     _query_auth: &QueryAuthContext,
 ) -> Result<ResolvedValue> {
     Err(MeridiasBeaconError::directive(format!(
-        "@first on field `{}` requires the `database` feature on `lighthouse`",
+        "@first on field `{}` requires the `database` feature on `meridias-beacon`",
         field.name
     )))
 }
@@ -67,7 +67,7 @@ pub(super) async fn resolve_count_directive(
         params.query_auth,
     );
     Err(MeridiasBeaconError::directive(format!(
-        "@count on field `{}` requires the `database` feature on `lighthouse`",
+        "@count on field `{}` requires the `database` feature on `meridias-beacon`",
         params.field.name
     )))
 }
@@ -77,7 +77,7 @@ pub(super) async fn resolve_aggregate_directive(
     params: OrmResolveParams<'_>,
 ) -> Result<ResolvedValue> {
     Err(MeridiasBeaconError::directive(format!(
-        "@aggregate on field `{}` requires the `database` feature on `lighthouse`",
+        "@aggregate on field `{}` requires the `database` feature on `meridias-beacon`",
         params.field.name
     )))
 }
@@ -92,7 +92,7 @@ pub(super) async fn resolve_paginate_directive(
     _context: &dyn GraphQLContext,
 ) -> Result<ResolvedValue> {
     Err(MeridiasBeaconError::directive(format!(
-        "@paginate on field `{}` requires the `database` feature on `lighthouse`",
+        "@paginate on field `{}` requires the `database` feature on `meridias-beacon`",
         field.name
     )))
 }
@@ -118,7 +118,7 @@ pub(super) async fn try_resolve_mutation_directive(
         )
     }) {
         return Err(MeridiasBeaconError::directive(format!(
-            "@{} on field `{}` requires the `database` feature on `lighthouse`",
+            "@{} on field `{}` requires the `database` feature on `meridias-beacon`",
             mut_dir.name, field.name
         )));
     }
@@ -145,7 +145,7 @@ pub(super) async fn try_resolve_relation_directive(
         )
     }) {
         return Err(MeridiasBeaconError::directive(format!(
-            "@{} on field `{}` requires the `database` feature on `lighthouse`",
+            "@{} on field `{}` requires the `database` feature on `meridias-beacon`",
             rel_dir.name, params.field.name
         )));
     }
