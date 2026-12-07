@@ -24,7 +24,7 @@ use meridias_beacon::events::{
 };
 use meridias_beacon::scalars::ScalarRegistry;
 
-/// Complete 119-directive parity list from `TODO.md` Appendix (Groups 1–11).
+/// Complete 119-directive parity list (`nuwave/lighthouse` Groups 1–11).
 const ALL_119_DIRECTIVES: [&str; 119] = [
     // Group 1 — Modelli, Query Base, Conteggio, Aggregazioni & Binding (11)
     "model",

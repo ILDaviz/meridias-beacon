@@ -17,4 +17,3 @@
   - [Testing GraphQL APIs](testing.md)
 - ## Examples & Reference
   - [Blog API Example](../examples/blog-api/README.md)
-  - [Architecture Blueprint](../ARCHITECTURE.md)
