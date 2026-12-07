@@ -5,6 +5,7 @@
 pub mod assertions;
 pub mod cache;
 pub mod mocks;
+pub mod prelude;
 pub mod requests;
 pub mod schema;
 #[cfg(feature = "subscriptions")]

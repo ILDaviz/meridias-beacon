@@ -13,10 +13,11 @@ use lighthouse::directives::{Directive, FieldMiddleware, FieldValue, NextField};
 use lighthouse::error::{LighthouseError, Result};
 use lighthouse::execution::{ExecutableSchema, GraphQLContext, ResolvedValue, execute_query};
 use lighthouse::prelude::{
-    DirectiveLocator, EnumRegistration, EnumRegistry, GraphQLEnum, GraphQLScalar,
-    LighthouseServiceProvider, RegisteredDirective, RegisteredScalar, ScalarRegistry,
+    GraphQLEnum, GraphQLScalar, LighthouseServiceProvider, RegisteredDirective, RegisteredScalar,
 };
 use lighthouse::provider::{DirectiveRegistration, ResolverRegistration, ScalarRegistration};
+use lighthouse::scalars::{EnumRegistration, EnumRegistry, ScalarRegistry};
+use lighthouse::schema::DirectiveLocator;
 use lighthouse::{directive, enum_type, resolver, scalar};
 
 // ---------------------------------------------------------------------------

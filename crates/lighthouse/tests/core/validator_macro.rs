@@ -10,12 +10,10 @@ use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use lighthouse::error::{ClientSafe, LighthouseError, Result};
 use lighthouse::execution::{ExecutableSchema, execute_query};
-use lighthouse::prelude::{
-    LighthouseServiceProvider, RegisteredValidator, ValidationEngine, Validator, ValidatorRegistry,
-};
+use lighthouse::prelude::{LighthouseServiceProvider, RegisteredValidator, Validator};
 use lighthouse::provider::ValidatorRegistration;
 use lighthouse::resolver;
-use lighthouse::validation::AsyncValidationRule;
+use lighthouse::validation::{AsyncValidationRule, ValidationEngine, ValidatorRegistry};
 use lighthouse::validator;
 
 // ---------------------------------------------------------------------------
