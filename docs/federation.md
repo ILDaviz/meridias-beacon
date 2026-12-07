@@ -14,7 +14,7 @@
 <a name="apollo-federation-v1--v2-federation"></a>
 ## Apollo Federation v1 & v2 (`federation`)
 
-Enable the `federation` feature on `lighthouse`:
+Enable the `federation` feature on `meridias-beacon`:
 
 ```toml
 meridias-beacon = { version = "0.1.0", default-features = false, features = ["federation", "database-sqlite"] }

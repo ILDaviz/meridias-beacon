@@ -18,7 +18,7 @@
 <a name="feature-flag--configuration"></a>
 ### Feature flag & configuration
 
-Enable the `subscriptions` feature on `lighthouse` (and `reverb` on `laravel-rust` when using Laravel Reverb):
+Enable the `subscriptions` feature on `meridias-beacon` (and `reverb` on `laravel-rust` when using Laravel Reverb):
 
 ```toml
 laravel-rust = { version = "0.2.0", default-features = false, features = ["database-sqlite", "reverb"] }

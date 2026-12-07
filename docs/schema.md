@@ -18,7 +18,7 @@
 <a name="schema-loading"></a>
 ## Schema Loading
 
-`meridias-beacon` supports both runtime schema loading from disk (`MeridiasBeaconConfig::schema_path`) and compile-time embedding via `meridias_beacon::include_schema!`. In both modes, your user schema is automatically stitched with `meridias_beacon::DEFAULT_SCHEMA` (`crates/lighthouse/resources/default-schema.graphql`), which declares all built-in scalars, enums, and 119 directives.
+`meridias-beacon` supports both runtime schema loading from disk (`MeridiasBeaconConfig::schema_path`) and compile-time embedding via `meridias_beacon::include_schema!`. In both modes, your user schema is automatically stitched with `meridias_beacon::DEFAULT_SCHEMA` (`crates/meridias-beacon/resources/default-schema.graphql`), which declares all built-in scalars, enums, and 119 directives.
 
 <a name="multi-file-schemas-with-import"></a>
 ### Multi-file schemas with `#import`
