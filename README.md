@@ -1,4 +1,6 @@
-# meridias-beacon
+# meridias-beacon 
+
+> PRE - ALPHA
 
 An SDL-first GraphQL server framework for [Laravel for Rust](https://laravel.com/rust) (`laravel-rust = "0.2.0"`), inspired by [`nuwave/lighthouse`](https://github.com/nuwave/lighthouse).
 
