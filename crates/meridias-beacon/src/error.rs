@@ -40,6 +40,10 @@ pub enum MeridiasBeaconError {
     #[error("Directive error: {0}")]
     Directive(String),
 
+    /// Internal server or infrastructure failure (redacted when `debug == false`).
+    #[error("Internal error: {0}")]
+    Internal(String),
+
     /// Syntax error while parsing GraphQL SDL (PHP: `SchemaSyntaxError`).
     #[error("Schema syntax error{}: {message}", format_location(*.line, *.column))]
     SchemaSyntax {
@@ -122,6 +126,12 @@ impl MeridiasBeaconError {
     #[must_use]
     pub fn directive(message: impl Into<String>) -> Self {
         Self::Directive(message.into())
+    }
+
+    /// Creates a [`MeridiasBeaconError::Internal`] error that is redacted in non-debug mode.
+    #[must_use]
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::Internal(message.into())
     }
 
     /// Creates a [`MeridiasBeaconError::SchemaSyntax`].
@@ -212,7 +222,7 @@ impl ClientSafe for MeridiasBeaconError {
             Self::ClientSafeModelNotFound { .. } => "modelNotFound",
             Self::InvalidDriver(_) => "invalidDriver",
             Self::Execution(_) => "graphql",
-            Self::Io(_) | Self::Json(_) => "internal",
+            Self::Internal(_) | Self::Io(_) | Self::Json(_) => "internal",
         }
     }
 

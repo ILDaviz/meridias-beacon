@@ -51,7 +51,7 @@ impl UploadDirective {
     /// Persists `file` onto the configured storage target and returns its stored relative path.
     pub async fn store_upload(&self, file: &UploadedFile) -> Result<String> {
         let filename = generate_upload_filename(file);
-        let dir = self.path.trim_matches('/');
+        let dir = sanitize_upload_subpath(&self.path)?;
         let rel_path = if dir.is_empty() {
             filename
         } else {
@@ -114,6 +114,28 @@ fn generate_upload_filename(file: &UploadedFile) -> String {
     }
 }
 
+fn sanitize_upload_subpath(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.contains('\\') || trimmed.starts_with('/') {
+        return Err(MeridiasBeaconError::directive(
+            "@upload `path` must be a relative forward-slash path",
+        ));
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\0') {
+            return Err(MeridiasBeaconError::directive(
+                "@upload `path` contains invalid or traversal path segment",
+            ));
+        }
+        parts.push(seg);
+    }
+    Ok(parts.join("/"))
+}
+
 fn map_storage_err(err: laravel::Error) -> MeridiasBeaconError {
-    MeridiasBeaconError::Execution(format!("Storage upload failed: {err}"))
+    MeridiasBeaconError::internal(format!("Storage upload failed: {err}"))
 }

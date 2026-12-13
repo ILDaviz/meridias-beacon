@@ -76,7 +76,7 @@ impl TransactionalMutations {
         }
 
         let mut tx = laravel::db::begin().await.map_err(|err| {
-            MeridiasBeaconError::Execution(format!("Failed to begin mutation transaction: {err}"))
+            MeridiasBeaconError::internal(format!("Failed to begin mutation transaction: {err}"))
         })?;
 
         let scoped = tx
@@ -86,7 +86,7 @@ impl TransactionalMutations {
         match scoped {
             Ok(Ok(val)) => {
                 tx.commit().await.map_err(|err| {
-                    MeridiasBeaconError::Execution(format!(
+                    MeridiasBeaconError::internal(format!(
                         "Failed to commit mutation transaction: {err}"
                     ))
                 })?;
@@ -98,7 +98,7 @@ impl TransactionalMutations {
             }
             Err(db_err) => {
                 let _ = tx.rollback().await;
-                Err(MeridiasBeaconError::Execution(format!(
+                Err(MeridiasBeaconError::internal(format!(
                     "Mutation transaction failed: {db_err}"
                 )))
             }

@@ -209,6 +209,7 @@ async fn query_cache_fallback_handles_hit_miss_ttl_tag_invalidation_and_document
         enable: true,
         store: None,
         ttl: Some(60),
+        ..Default::default()
     });
     assert!(cache.is_enabled());
     assert!(cache.get_document("fp-v1", "{ hello }").is_none());
@@ -348,6 +349,7 @@ async fn query_cache_integrates_with_laravel_cache_ttl_and_tag_invalidation(app:
         enable: true,
         store: None,
         ttl: Some(30),
+        ..Default::default()
     });
     let generator = CacheKeyAndTagsGenerator::new();
     let empty_args = BTreeMap::new();

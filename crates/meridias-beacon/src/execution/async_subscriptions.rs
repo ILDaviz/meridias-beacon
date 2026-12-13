@@ -50,7 +50,7 @@ use super::response::SingleResponse;
 #[cfg(any(feature = "defer", feature = "async-mutations", feature = "subscriptions"))]
 use super::schema::ExecutableSchema;
 #[cfg(feature = "async-mutations")]
-use super::schema::{ArgumentMap, QueryAuthContext};
+use super::schema::ArgumentMap;
 #[cfg(any(feature = "defer", feature = "async-mutations", feature = "subscriptions"))]
 use super::value::ResolvedValue;
 
@@ -279,7 +279,7 @@ pub(crate) fn schedule_deferred_specs(
 
                     let rt_named = NamedType::new_unchecked(&runtime_type_owned);
                     let empty_intro = JsonMap::new();
-                    execute_single_field_into_map(
+                    let ok = execute_single_field_into_map(
                         SingleFieldExecParams {
                             schema: &schema_owned,
                             doc: &doc_owned,
@@ -306,7 +306,7 @@ pub(crate) fn schedule_deferred_specs(
                     .await;
 
                     DeferredResolution::with_data_and_errors(
-                        Some(JsonValue::Object(map)),
+                        ok.then_some(JsonValue::Object(map)),
                         error_pool.take_all(),
                     )
                     .with_nested(nested_tasks)
@@ -368,8 +368,9 @@ pub(crate) fn schedule_deferred_specs(
                     let mut map = JsonMap::new();
                     let rt_named = NamedType::new_unchecked(&runtime_type_owned);
                     let empty_intro = JsonMap::new();
+                    let mut all_ok = true;
                     for field in &fields {
-                        execute_single_field_into_map(
+                        if !execute_single_field_into_map(
                             SingleFieldExecParams {
                                 schema: &schema_owned,
                                 doc: &doc_owned,
@@ -393,11 +394,15 @@ pub(crate) fn schedule_deferred_specs(
                             },
                             &mut map,
                         )
-                        .await;
+                        .await
+                        {
+                            all_ok = false;
+                            break;
+                        }
                     }
 
                     DeferredResolution::with_data_and_errors(
-                        Some(JsonValue::Object(map)),
+                        all_ok.then_some(JsonValue::Object(map)),
                         error_pool.take_all(),
                     )
                     .with_nested(nested_tasks)
@@ -473,6 +478,16 @@ pub async fn execute_queued_async_mutation(
     let rt_named = NamedType::new_unchecked(&job.parent_type);
     let path = vec![JsonValue::String(job.field_name.clone())];
 
+    let pre_auth = super::auth_cache::enforce_pre_resolution_auth(
+        schema,
+        &job.parent_type,
+        &field_node,
+        &parent_value,
+        &args_map,
+        context.as_ref(),
+    )
+    .await?;
+
     #[cfg(feature = "database")]
     let batch_registry = schema
         .effective_batchload_relations()
@@ -488,14 +503,14 @@ pub async fn execute_queued_async_mutation(
         variables: &empty_vars,
         argument_set: arg_set,
         args: args_map,
-        query_auth: QueryAuthContext::default(),
-        pre_auth_user: None,
+        query_auth: pre_auth.query_auth,
+        pre_auth_user: pre_auth.auth_user.as_ref(),
         context: &context,
         field_path: &path,
         #[cfg(feature = "database")]
         batch_registry: batch_registry.as_ref(),
         broadcast_root: None,
-        debug: true,
+        debug: false,
     })
     .await
 }

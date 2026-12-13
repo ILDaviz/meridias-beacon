@@ -316,6 +316,7 @@ fn non_db_app(hits: Arc<AtomicUsize>) -> Application {
 
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([("BEACON_DEBUG", "1")])
         .with_providers(move |providers| {
             let users_g = Arc::clone(&users_for_bearer);
             let hits_pub = Arc::clone(&hits_pub);
@@ -330,6 +331,7 @@ fn non_db_app(hits: Arc<AtomicUsize>) -> Application {
                     enable: true,
                     store: None,
                     ttl: Some(120),
+                    ..Default::default()
                 }))
                 .register_guard_fn("bearer", move |ctx| {
                     let users_g = Arc::clone(&users_g);
@@ -893,6 +895,7 @@ mod db_tests {
                         enable: true,
                         store: None,
                         ttl: Some(120),
+                        ..Default::default()
                     }))
                     .register_guard_fn("bearer", |ctx| {
                         let token = ctx

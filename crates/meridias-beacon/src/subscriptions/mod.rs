@@ -23,7 +23,7 @@ pub mod subscription;
 pub use broadcasters::{
     BroadcastDriverManager, BroadcastRecord, EchoBroadcaster, MERIDIAS_BEACON_SUBSCRIPTION_EVENT,
     LogBroadcaster, PusherBroadcaster, PusherTransportFn, ReverbBroadcaster, SseEvent,
-    SubscriptionBroadcaster, extract_vacated_channels,
+    SubscriptionBroadcaster, extract_vacated_channels, verify_pusher_webhook_signature,
 };
 pub use directives::{
     BROADCAST_DIRECTIVE_SDL, BroadcastDirective, SUBSCRIPTION_DIRECTIVE_SDL, SubscriptionDirective,

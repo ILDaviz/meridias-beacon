@@ -49,6 +49,7 @@ fn default_schema_includes_all_phase10_directives() {
         queue_broadcasts: true,
         broadcasts_queue_name: Some("subscriptions".to_owned()),
         version: 2,
+        ..Default::default()
     });
     let reg = provider.build_registry();
     assert_eq!(reg.subscriptions_config.broadcaster, "echo");

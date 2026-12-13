@@ -453,7 +453,7 @@ impl SimpleModelsLoader {
         }
 
         let pivot_rows: Vec<DynamicRow> = pivot_query.get().await.map_err(|err| {
-            MeridiasBeaconError::Execution(format!(
+            MeridiasBeaconError::internal(format!(
                 "Failed to batch-load pivot table `{pivot_table}` for relation `{}`: {err}",
                 self.relation.name
             ))
@@ -579,7 +579,7 @@ impl SimpleModelsLoader {
             .get()
             .await
             .map_err(|err| {
-                MeridiasBeaconError::Execution(format!(
+                MeridiasBeaconError::internal(format!(
                     "Failed to batch-load through table `{through_table}` for relation `{}`: {err}",
                     self.relation.name
                 ))

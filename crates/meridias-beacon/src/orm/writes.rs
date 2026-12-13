@@ -25,7 +25,7 @@ pub(crate) async fn insert_record<M: GraphQLModel>(
     let explicit_pk = values.get(pk).filter(|v| !v.is_null()).cloned();
     let target_id = if let Some(pk_val) = explicit_pk {
         tbl.insert(row).await.map_err(|err| {
-            MeridiasBeaconError::Execution(format!(
+            MeridiasBeaconError::internal(format!(
                 "Database insert failed on `{}`: {err}",
                 M::table_name()
             ))
@@ -33,7 +33,7 @@ pub(crate) async fn insert_record<M: GraphQLModel>(
         pk_val
     } else {
         let inserted_id = tbl.insert_get_id(row, pk).await.map_err(|err| {
-            MeridiasBeaconError::Execution(format!(
+            MeridiasBeaconError::internal(format!(
                 "Database insert failed on `{}`: {err}",
                 M::table_name()
             ))
@@ -72,7 +72,7 @@ pub(crate) async fn update_record<M: GraphQLModel>(
             .update(row)
             .await
             .map_err(|err| {
-                MeridiasBeaconError::Execution(format!(
+                MeridiasBeaconError::internal(format!(
                     "Database update failed on `{}`: {err}",
                     M::table_name()
                 ))
@@ -164,7 +164,7 @@ pub(crate) async fn delete_record<M: GraphQLModel>(
             .update(row)
             .await
             .map_err(|err| {
-                MeridiasBeaconError::Execution(format!(
+                MeridiasBeaconError::internal(format!(
                     "Database soft-delete failed on `{}`: {err}",
                     M::table_name()
                 ))
@@ -187,7 +187,7 @@ pub(crate) async fn delete_record<M: GraphQLModel>(
         .delete()
         .await
         .map_err(|err| {
-            MeridiasBeaconError::Execution(format!(
+            MeridiasBeaconError::internal(format!(
                 "Database delete failed on `{}`: {err}",
                 M::table_name()
             ))
@@ -225,7 +225,7 @@ pub(crate) async fn restore_record<M: GraphQLModel>(
         .update(row)
         .await
         .map_err(|err| {
-            MeridiasBeaconError::Execution(format!(
+            MeridiasBeaconError::internal(format!(
                 "Database restore failed on `{}`: {err}",
                 M::table_name()
             ))

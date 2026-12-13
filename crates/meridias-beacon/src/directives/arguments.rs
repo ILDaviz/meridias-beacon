@@ -156,7 +156,7 @@ impl HashDirective {
                 }
                 let hashed = laravel::hash::make(&plain)
                     .await
-                    .map_err(|err| MeridiasBeaconError::Execution(format!("Hashing failed: {err}")))?;
+                    .map_err(|err| MeridiasBeaconError::internal(format!("Hashing failed: {err}")))?;
                 Ok(JsonValue::String(hashed.into_string()))
             }
             JsonValue::Array(items) => {
@@ -560,13 +560,16 @@ pub async fn apply_arg_directives(
     field_directives: &[Node<ast::Directive>],
     ctx: &ArgPipelineContext<'_>,
 ) -> Result<JsonMap<String, JsonValue>> {
-    // 1. @inject (field-level repeatable directives)
+    // 1. @inject (field-level repeatable directives) - captured and re-applied after
+    //    `@spread`/`@rename` so client arguments can never overwrite server-injected values.
+    let mut injected_entries: Vec<(String, JsonValue)> = Vec::new();
     if let Some(gql_ctx) = ctx.context {
         for dir in ASTHelper::find_directives(field_directives, "inject") {
             if let Some(inject) = InjectDirective::from_directive(dir) {
                 let target = inject.target_name().to_owned();
                 let injected = inject.resolve_from_context(gql_ctx);
-                args.insert(target, injected);
+                args.insert(target.clone(), injected.clone());
+                injected_entries.push((target, injected));
             }
         }
     }
@@ -578,7 +581,25 @@ pub async fn apply_arg_directives(
         .map(|d| (d.name.as_str(), &*d.ty, d.directives.as_slice()))
         .collect();
 
-    apply_scope_directives(args, &arg_refs, field_directives, &inherited, ctx, &ctx.variable_path_prefix).await
+    let mut transformed = apply_scope_directives(
+        args,
+        &arg_refs,
+        field_directives,
+        &inherited,
+        ctx,
+        &ctx.variable_path_prefix,
+    )
+    .await?;
+
+    for (target, value) in injected_entries {
+        if !value.is_null() {
+            transformed.insert(target, value);
+        } else {
+            transformed.entry(target).or_insert(value);
+        }
+    }
+
+    Ok(transformed)
 }
 
 async fn apply_scope_directives(

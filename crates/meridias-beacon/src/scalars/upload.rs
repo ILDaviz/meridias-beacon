@@ -99,14 +99,14 @@ impl UploadedFile {
         )))
     }
 
-    /// Returns the file extension from [`Self::filename`], if present.
+    /// Returns a sanitized ASCII alphanumeric file extension from [`Self::filename`], if present.
     #[must_use]
     pub fn extension(&self) -> Option<&str> {
         self.filename
             .as_deref()
             .and_then(|name| Path::new(name).extension())
             .and_then(|ext| ext.to_str())
-            .filter(|ext| !ext.is_empty())
+            .filter(|ext| !ext.is_empty() && ext.len() <= 16 && ext.chars().all(|c| c.is_ascii_alphanumeric()))
     }
 }
 

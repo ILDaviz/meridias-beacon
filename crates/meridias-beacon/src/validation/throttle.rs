@@ -490,7 +490,7 @@ impl RateLimiterRegistry {
             let limit = cfg.to_laravel_limit();
             let attempt = rate_limit::attempt(&bucket_key, limit)
                 .await
-                .map_err(|err| MeridiasBeaconError::Execution(format!("Rate limiter error: {err}")))?;
+                .map_err(|err| MeridiasBeaconError::internal(format!("Rate limiter error: {err}")))?;
 
             match attempt {
                 Ok(quota) => Ok(Some(ThrottleDecision {
@@ -510,7 +510,7 @@ impl RateLimiterRegistry {
             let mut guard = self
                 .fallback_buckets
                 .lock()
-                .map_err(|_| MeridiasBeaconError::Execution("rate limiter lock poisoned".to_owned()))?;
+                .map_err(|_| MeridiasBeaconError::internal("rate limiter lock poisoned"))?;
             let entries = guard.entry(bucket_key).or_default();
             entries.retain(|ts| now.saturating_duration_since(*ts) < window);
 
@@ -541,7 +541,7 @@ impl RateLimiterRegistry {
         if Context::current().is_some() {
             rate_limit::clear(key)
                 .await
-                .map_err(|err| MeridiasBeaconError::Execution(format!("Rate limiter clear error: {err}")))?;
+                .map_err(|err| MeridiasBeaconError::internal(format!("Rate limiter clear error: {err}")))?;
         }
         if let Ok(mut guard) = self.fallback_buckets.lock() {
             guard.remove(key);

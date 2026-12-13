@@ -164,6 +164,9 @@ impl NodeRegistry {
         schema: Option<&Schema>,
     ) -> Result<Option<ResolvedValue>> {
         let (type_name, id) = codec.decode(raw_global_id)?;
+        if let Some(s) = schema {
+            ensure_schema_node_type(s, &type_name)?;
+        }
         let directive = schema.and_then(|s| node_directive_on_schema(s, &type_name));
         self.resolve_node(&type_name, &id, ctx, directive.as_ref())
             .await
@@ -181,10 +184,32 @@ impl NodeRegistry {
         models: Option<&crate::orm::ModelRegistry>,
     ) -> Result<Option<ResolvedValue>> {
         let (type_name, id) = codec.decode(raw_global_id)?;
+        if let Some(s) = schema {
+            ensure_schema_node_type(s, &type_name)?;
+        }
         let directive = schema.and_then(|s| node_directive_on_schema(s, &type_name));
         self.resolve_node_with_models(&type_name, &id, ctx, directive.as_ref(), models)
             .await
     }
+}
+
+fn ensure_schema_node_type(schema: &Schema, type_name: &str) -> Result<()> {
+    let Some(ExtendedType::Object(obj)) = schema.types.get(type_name) else {
+        return Err(MeridiasBeaconError::authorization(format!(
+            "Type `{type_name}` does not implement Relay `Node`."
+        )));
+    };
+    let implements_node = obj
+        .implements_interfaces
+        .iter()
+        .any(|iface| iface.as_str() == "Node");
+    let has_node_directive = ASTHelper::has_schema_directive(&obj.directives, "node");
+    if !implements_node && !has_node_directive {
+        return Err(MeridiasBeaconError::authorization(format!(
+            "Type `{type_name}` does not implement Relay `Node`."
+        )));
+    }
+    Ok(())
 }
 
 /// Looks up a parsed [`NodeDirective`] on `type_name` inside `schema`, if present.

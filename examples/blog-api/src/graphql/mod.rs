@@ -61,6 +61,7 @@ pub fn blog_beacon_provider() -> MeridiasBeaconServiceProvider {
             max_query_complexity: 250,
             max_query_depth: 7,
             disable_introspection: false,
+            ..Default::default()
         })
         .subscriptions(SubscriptionsConfig {
             broadcaster: "reverb".to_owned(),

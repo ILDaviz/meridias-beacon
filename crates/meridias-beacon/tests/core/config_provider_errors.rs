@@ -126,9 +126,10 @@ async fn empty_service_provider_registers_and_boots(app: Application) {
     assert_eq!(config.order_by.most_recent_column, "created_at");
     assert_eq!(config.subscriptions.broadcaster, "reverb");
     assert_eq!(config.tracing.driver, "apollo");
-    assert_eq!(config.security.max_query_complexity, 0);
-    assert_eq!(config.security.max_query_depth, 0);
+    assert_eq!(config.security.max_query_complexity, 500);
+    assert_eq!(config.security.max_query_depth, 15);
     assert!(!config.security.disable_introspection);
+    assert_eq!(config.debug, 0);
 
     let registry = app.resolve::<MeridiasBeaconRegistry>().await;
     assert!(registry.models.contains_key("AutoModel"));

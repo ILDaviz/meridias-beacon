@@ -117,7 +117,7 @@ async fn strict_exact_name_matching_requires_rename_for_camel_case() {
     let sdl = r#"
         type Greeting {
             author_name: String!
-            createdAt: String!
+            createdAt: String
         }
 
         type Query {

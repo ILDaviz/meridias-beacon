@@ -92,7 +92,7 @@ impl RelationBatchLoader {
         let mut missing: Vec<(String, Arc<dyn GraphQLObject>)> = Vec::new();
         {
             let guard = self.cache.lock().map_err(|_| {
-                MeridiasBeaconError::Execution("RelationBatchLoader cache lock poisoned".to_owned())
+                MeridiasBeaconError::internal("RelationBatchLoader cache lock poisoned")
             })?;
             let mut seen_in_batch = std::collections::HashSet::new();
             for parent in parents {
@@ -112,7 +112,7 @@ impl RelationBatchLoader {
         let loaded = self.loader.load(&missing_objs, models).await?;
 
         let mut guard = self.cache.lock().map_err(|_| {
-            MeridiasBeaconError::Execution("RelationBatchLoader cache lock poisoned".to_owned())
+            MeridiasBeaconError::internal("RelationBatchLoader cache lock poisoned")
         })?;
         for ((key, _), result) in missing.into_iter().zip(loaded) {
             guard.insert(key, result);

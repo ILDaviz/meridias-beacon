@@ -7,7 +7,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use apollo_compiler::Schema;
-#[cfg(feature = "database")]
 use apollo_compiler::schema::ExtendedType;
 use async_trait::async_trait;
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -244,6 +243,13 @@ impl EntityResolverProvider {
                     "Federation representation at index {idx} is missing a string `__typename` field"
                 )));
             };
+            if let Some(s) = schema
+                && !is_federated_entity_type(s, typename)
+            {
+                return Err(MeridiasBeaconError::authorization(format!(
+                    "Type `{typename}` is not a federated entity."
+                )));
+            }
             groups
                 .entry(typename.to_owned())
                 .or_default()
@@ -309,6 +315,20 @@ impl EntityResolverProvider {
 
         Ok(results)
     }
+}
+
+fn is_federated_entity_type(schema: &Schema, typename: &str) -> bool {
+    let is_keyed_obj = matches!(
+        schema.types.get(typename),
+        Some(ExtendedType::Object(obj)) if obj.directives.has("key")
+    );
+    if is_keyed_obj {
+        return true;
+    }
+    matches!(
+        schema.types.get("_Entity"),
+        Some(ExtendedType::Union(u)) if u.members.iter().any(|m| m.name.as_str() == typename)
+    )
 }
 
 fn ensure_batch_len(
@@ -393,9 +413,13 @@ async fn resolve_batch_via_orm(
 
     for rep in representations {
         let key_map = if !schema_keys.is_empty() {
-            FederationHelper::match_representation_key(&schema_keys, rep)
-                .map(|(_, vals)| vals)
-                .unwrap_or_else(|| extract_non_typename_fields(rep))
+            let Some((_, vals)) = FederationHelper::match_representation_key(&schema_keys, rep)
+            else {
+                return Err(MeridiasBeaconError::Execution(format!(
+                    "Federation representation for `{typename}` does not match any declared @key."
+                )));
+            };
+            vals
         } else {
             extract_non_typename_fields(rep)
         };
@@ -452,9 +476,13 @@ async fn resolve_batch_via_orm(
     let mut out = Vec::with_capacity(representations.len());
     for rep in representations {
         let key_map = if !schema_keys.is_empty() {
-            FederationHelper::match_representation_key(&schema_keys, rep)
-                .map(|(_, vals)| vals)
-                .unwrap_or_else(|| extract_non_typename_fields(rep))
+            let Some((_, vals)) = FederationHelper::match_representation_key(&schema_keys, rep)
+            else {
+                return Err(MeridiasBeaconError::Execution(format!(
+                    "Federation representation for `{typename}` does not match any declared @key."
+                )));
+            };
+            vals
         } else {
             extract_non_typename_fields(rep)
         };

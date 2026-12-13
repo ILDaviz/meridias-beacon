@@ -84,8 +84,52 @@ pub struct MeridiasBeaconConfig {
     pub security: SecurityConfig,
 
     /// Debug flags controlling whether internal error messages and traces are exposed.
-    #[env("BEACON_DEBUG", default = 1)]
+    #[env("BEACON_DEBUG", default = 0)]
     pub debug: u8,
+}
+
+impl MeridiasBeaconConfig {
+    /// Builds a hardened production configuration with debug output redacted (`debug = 0`),
+    /// GraphQL introspection disabled, bounded query/batch/pagination/cache limits,
+    /// webhook signature verification enabled, on-demand `ftv1` tracing disabled,
+    /// and strict HTTP body and multipart upload limits.
+    #[must_use]
+    pub fn production() -> Self {
+        Self {
+            pagination: PaginationConfig {
+                default_count: Some(25),
+                max_count: Some(100),
+            },
+            query_cache: QueryCacheConfig {
+                enable: true,
+                store: None,
+                ttl: Some(1800),
+                max_documents: 1024,
+                max_entries: 4096,
+            },
+            subscriptions: SubscriptionsConfig {
+                verify_webhook_signature: true,
+                ..SubscriptionsConfig::default()
+            },
+            tracing: TracingConfig {
+                allow_ftv1_header: false,
+                ..TracingConfig::default()
+            },
+            security: SecurityConfig {
+                max_query_complexity: 250,
+                max_query_depth: 15,
+                disable_introspection: true,
+                max_batch_size: 10,
+                max_batch_complexity: None,
+                max_body_bytes: 1024 * 1024,
+                max_upload_file_bytes: 5 * 1024 * 1024,
+                max_upload_files: 10,
+                max_upload_total_bytes: 10 * 1024 * 1024,
+            },
+            debug: 0,
+            ..Self::default()
+        }
+    }
 }
 
 fn default_error_handlers() -> Vec<String> {
@@ -180,7 +224,7 @@ impl SchemaCacheConfig {
         let mut cfg = Self::default();
         let mut changed = false;
 
-        if let Some(enable) = env.get::<bool>("BEACON_SCHEMA_CACHE_ENABLE") {
+        if let Some(enable) = parse_env_override::<bool>(env, "BEACON_SCHEMA_CACHE_ENABLE") {
             cfg.enable = enable;
             changed = true;
         }
@@ -202,6 +246,10 @@ pub struct QueryCacheConfig {
     pub store: Option<String>,
     /// Cache TTL in seconds (`None` caches indefinitely).
     pub ttl: Option<u64>,
+    /// Maximum number of parsed executable documents kept in memory (`0` = unlimited).
+    pub max_documents: usize,
+    /// Maximum number of fallback field-cache entries kept in memory (`0` = unlimited).
+    pub max_entries: usize,
 }
 
 impl Default for QueryCacheConfig {
@@ -210,6 +258,8 @@ impl Default for QueryCacheConfig {
             enable: true,
             store: None,
             ttl: Some(1800),
+            max_documents: 1024,
+            max_entries: 4096,
         }
     }
 }
@@ -219,7 +269,7 @@ impl QueryCacheConfig {
         let mut cfg = Self::default();
         let mut changed = false;
 
-        if let Some(enable) = env.get::<bool>("BEACON_QUERY_CACHE_ENABLE") {
+        if let Some(enable) = parse_env_override::<bool>(env, "BEACON_QUERY_CACHE_ENABLE") {
             cfg.enable = enable;
             changed = true;
         }
@@ -227,8 +277,20 @@ impl QueryCacheConfig {
             cfg.store = Some(store);
             changed = true;
         }
-        if let Some(ttl) = env.get::<u64>("BEACON_QUERY_CACHE_TTL") {
+        if let Some(ttl) = parse_env_override::<u64>(env, "BEACON_QUERY_CACHE_TTL") {
             cfg.ttl = Some(ttl);
+            changed = true;
+        }
+        if let Some(max_docs) =
+            parse_env_override::<usize>(env, "BEACON_QUERY_CACHE_MAX_DOCUMENTS")
+        {
+            cfg.max_documents = max_docs;
+            changed = true;
+        }
+        if let Some(max_entries) =
+            parse_env_override::<usize>(env, "BEACON_QUERY_CACHE_MAX_ENTRIES")
+        {
+            cfg.max_entries = max_entries;
             changed = true;
         }
 
@@ -298,7 +360,7 @@ impl NamespacesConfig {
 }
 
 /// Pagination defaults for `@paginate`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaginationConfig {
     /// Default page size when the client omits `first`.
     pub default_count: Option<u64>,
@@ -306,16 +368,25 @@ pub struct PaginationConfig {
     pub max_count: Option<u64>,
 }
 
+impl Default for PaginationConfig {
+    fn default() -> Self {
+        Self {
+            default_count: None,
+            max_count: Some(100),
+        }
+    }
+}
+
 impl PaginationConfig {
     fn from_env_override(env: &Env) -> Option<Self> {
         let mut cfg = Self::default();
         let mut changed = false;
 
-        if let Some(v) = env.get::<u64>("BEACON_PAGINATION_DEFAULT_COUNT") {
+        if let Some(v) = parse_env_override::<u64>(env, "BEACON_PAGINATION_DEFAULT_COUNT") {
             cfg.default_count = Some(v);
             changed = true;
         }
-        if let Some(v) = env.get::<u64>("BEACON_PAGINATION_MAX_COUNT") {
+        if let Some(v) = parse_env_override::<u64>(env, "BEACON_PAGINATION_MAX_COUNT") {
             cfg.max_count = Some(v);
             changed = true;
         }
@@ -355,7 +426,7 @@ pub struct WhereConditionsConfig {
 
 impl WhereConditionsConfig {
     fn from_env_override(env: &Env) -> Option<Self> {
-        env.get::<bool>("BEACON_WHERE_CONDITIONS_ALLOW_CUSTOM_OPERATORS")
+        parse_env_override::<bool>(env, "BEACON_WHERE_CONDITIONS_ALLOW_CUSTOM_OPERATORS")
             .map(|allow_custom_operators| Self {
                 allow_custom_operators,
             })
@@ -379,6 +450,13 @@ pub struct SubscriptionsConfig {
     pub broadcasts_queue_name: Option<String>,
     /// Subscription protocol version (`1` or `2`).
     pub version: u8,
+    /// Require HMAC-SHA256 signature verification on `POST /graphql/subscriptions/webhook`.
+    pub verify_webhook_signature: bool,
+    /// Optional explicit HMAC secret used to verify incoming subscription webhooks
+    /// (falls back to the active Reverb/Pusher driver secret when `None`).
+    pub webhook_secret: Option<String>,
+    /// Maximum allowed age in seconds for webhook `time_ms` timestamps (`None` disables replay check).
+    pub webhook_max_age_secs: Option<u64>,
 }
 
 impl Default for SubscriptionsConfig {
@@ -391,6 +469,9 @@ impl Default for SubscriptionsConfig {
             queue_broadcasts: false,
             broadcasts_queue_name: None,
             version: 2,
+            verify_webhook_signature: false,
+            webhook_secret: None,
+            webhook_max_age_secs: Some(300),
         }
     }
 }
@@ -408,15 +489,15 @@ impl SubscriptionsConfig {
             cfg.broadcaster = v;
             changed = true;
         }
-        if let Some(v) = env.get::<u64>("BEACON_SUBSCRIPTIONS_STORAGE_TTL") {
+        if let Some(v) = parse_env_override::<u64>(env, "BEACON_SUBSCRIPTIONS_STORAGE_TTL") {
             cfg.storage_ttl = Some(v);
             changed = true;
         }
-        if let Some(v) = env.get::<bool>("BEACON_SUBSCRIPTIONS_EXCLUDE_EMPTY") {
+        if let Some(v) = parse_env_override::<bool>(env, "BEACON_SUBSCRIPTIONS_EXCLUDE_EMPTY") {
             cfg.exclude_empty = v;
             changed = true;
         }
-        if let Some(v) = env.get::<bool>("BEACON_SUBSCRIPTIONS_QUEUE_BROADCASTS") {
+        if let Some(v) = parse_env_override::<bool>(env, "BEACON_SUBSCRIPTIONS_QUEUE_BROADCASTS") {
             cfg.queue_broadcasts = v;
             changed = true;
         }
@@ -424,8 +505,22 @@ impl SubscriptionsConfig {
             cfg.broadcasts_queue_name = Some(v);
             changed = true;
         }
-        if let Some(v) = env.get::<u8>("BEACON_SUBSCRIPTIONS_VERSION") {
+        if let Some(v) = parse_env_override::<u8>(env, "BEACON_SUBSCRIPTIONS_VERSION") {
             cfg.version = v;
+            changed = true;
+        }
+        if let Some(v) =
+            parse_env_override::<bool>(env, "BEACON_SUBSCRIPTIONS_VERIFY_WEBHOOK_SIGNATURE")
+        {
+            cfg.verify_webhook_signature = v;
+            changed = true;
+        }
+        if let Some(v) = env.get::<String>("BEACON_SUBSCRIPTIONS_WEBHOOK_SECRET") {
+            cfg.webhook_secret = (!v.is_empty()).then_some(v);
+            changed = true;
+        }
+        if let Some(v) = parse_env_override::<u64>(env, "BEACON_SUBSCRIPTIONS_WEBHOOK_MAX_AGE") {
+            cfg.webhook_max_age_secs = (v > 0).then_some(v);
             changed = true;
         }
 
@@ -464,6 +559,8 @@ pub struct TracingConfig {
     pub driver: String,
     /// Whether query tracing is enabled.
     pub enabled: bool,
+    /// Whether requests carrying `apollo-federation-include-trace: ftv1` trigger on-demand tracing.
+    pub allow_ftv1_header: bool,
 }
 
 impl Default for TracingConfig {
@@ -471,6 +568,7 @@ impl Default for TracingConfig {
         Self {
             driver: "apollo".to_owned(),
             enabled: false,
+            allow_ftv1_header: true,
         }
     }
 }
@@ -484,8 +582,12 @@ impl TracingConfig {
             cfg.driver = v;
             changed = true;
         }
-        if let Some(v) = env.get::<bool>("BEACON_TRACING_ENABLED") {
+        if let Some(v) = parse_env_override::<bool>(env, "BEACON_TRACING_ENABLED") {
             cfg.enabled = v;
+            changed = true;
+        }
+        if let Some(v) = parse_env_override::<bool>(env, "BEACON_TRACING_ALLOW_FTV1_HEADER") {
+            cfg.allow_ftv1_header = v;
             changed = true;
         }
 
@@ -493,8 +595,8 @@ impl TracingConfig {
     }
 }
 
-/// Query security validation limits.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Query and HTTP security validation limits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecurityConfig {
     /// Maximum allowed query complexity (`0` disables the limit).
     pub max_query_complexity: usize,
@@ -502,28 +604,126 @@ pub struct SecurityConfig {
     pub max_query_depth: usize,
     /// Disable GraphQL introspection queries (`__schema`, `__type`).
     pub disable_introspection: bool,
+    /// Maximum number of operations allowed in a single batched request (`0` disables).
+    pub max_batch_size: usize,
+    /// Optional aggregate complexity cap across all operations in a batch
+    /// (`None` inherits `max_query_complexity` when `> 0`; `Some(0)` disables).
+    pub max_batch_complexity: Option<usize>,
+    /// Maximum allowed HTTP JSON request body size in bytes.
+    pub max_body_bytes: usize,
+    /// Maximum allowed byte size for each uploaded multipart file.
+    pub max_upload_file_bytes: usize,
+    /// Maximum number of uploaded files allowed in a single multipart request.
+    pub max_upload_files: usize,
+    /// Maximum combined byte size of all uploaded files in a single multipart request.
+    pub max_upload_total_bytes: usize,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            max_query_complexity: 500,
+            max_query_depth: 15,
+            disable_introspection: false,
+            max_batch_size: 20,
+            max_batch_complexity: None,
+            max_body_bytes: 2 * 1024 * 1024,
+            max_upload_file_bytes: 10 * 1024 * 1024,
+            max_upload_files: 20,
+            max_upload_total_bytes: 20 * 1024 * 1024,
+        }
+    }
 }
 
 impl SecurityConfig {
+    /// Returns the effective aggregate complexity limit across all operations in a batch
+    /// (`None` means unlimited).
+    ///
+    /// - `Some(0)` disables batch complexity checks (`None`).
+    /// - `Some(n)` enforces `n`.
+    /// - `None` inherits `max_query_complexity` when `> 0`.
+    #[must_use]
+    pub const fn effective_max_batch_complexity(&self) -> Option<usize> {
+        match self.max_batch_complexity {
+            Some(0) => None,
+            Some(n) => Some(n),
+            None if self.max_query_complexity > 0 => Some(self.max_query_complexity),
+            None => None,
+        }
+    }
+
     fn from_env_override(env: &Env) -> Option<Self> {
         let mut cfg = Self::default();
         let mut changed = false;
 
-        if let Some(v) = env.get::<usize>("BEACON_SECURITY_MAX_QUERY_COMPLEXITY") {
+        if let Some(v) =
+            parse_env_override::<usize>(env, "BEACON_SECURITY_MAX_QUERY_COMPLEXITY")
+        {
             cfg.max_query_complexity = v;
             changed = true;
         }
-        if let Some(v) = env.get::<usize>("BEACON_SECURITY_MAX_QUERY_DEPTH") {
+        if let Some(v) = parse_env_override::<usize>(env, "BEACON_SECURITY_MAX_QUERY_DEPTH") {
             cfg.max_query_depth = v;
             changed = true;
         }
-        if let Some(v) = env.get::<bool>("BEACON_SECURITY_DISABLE_INTROSPECTION") {
+        if let Some(v) =
+            parse_env_override::<bool>(env, "BEACON_SECURITY_DISABLE_INTROSPECTION")
+        {
             cfg.disable_introspection = v;
+            changed = true;
+        }
+        if let Some(v) = parse_env_override::<usize>(env, "BEACON_SECURITY_MAX_BATCH_SIZE") {
+            cfg.max_batch_size = v;
+            changed = true;
+        }
+        if let Some(v) =
+            parse_env_override::<usize>(env, "BEACON_SECURITY_MAX_BATCH_COMPLEXITY")
+        {
+            cfg.max_batch_complexity = Some(v);
+            changed = true;
+        }
+        if let Some(v) = parse_env_override::<usize>(env, "BEACON_SECURITY_MAX_BODY_BYTES") {
+            cfg.max_body_bytes = v;
+            changed = true;
+        }
+        if let Some(v) =
+            parse_env_override::<usize>(env, "BEACON_SECURITY_MAX_UPLOAD_FILE_BYTES")
+        {
+            cfg.max_upload_file_bytes = v;
+            changed = true;
+        }
+        if let Some(v) = parse_env_override::<usize>(env, "BEACON_SECURITY_MAX_UPLOAD_FILES") {
+            cfg.max_upload_files = v;
+            changed = true;
+        }
+        if let Some(v) =
+            parse_env_override::<usize>(env, "BEACON_SECURITY_MAX_UPLOAD_TOTAL_BYTES")
+        {
+            cfg.max_upload_total_bytes = v;
             changed = true;
         }
 
         changed.then_some(cfg)
     }
+}
+
+fn parse_env_override<T>(env: &Env, key: &str) -> Option<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    let parsed = env.get::<T>(key);
+    if parsed.is_none()
+        && let Some(raw) = env.get::<String>(key)
+        && !raw.trim().is_empty()
+    {
+        tracing::warn!(
+            env = key,
+            value = %raw,
+            "Ignoring invalid environment override; keeping safe default"
+        );
+    }
+    parsed
 }
 
 fn split_csv(raw: &str) -> Vec<String> {

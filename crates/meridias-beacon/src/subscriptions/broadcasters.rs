@@ -124,6 +124,24 @@ fn wrap_subscription_payload(data: JsonValue, more: bool) -> JsonValue {
     })
 }
 
+/// Verifies a Pusher / Laravel Reverb webhook HMAC-SHA256 signature (`X-Pusher-Signature`)
+/// in constant time against `secret` and the raw request body bytes.
+#[must_use]
+pub fn verify_pusher_webhook_signature(secret: &str, raw_body: &[u8], signature_hex: &str) -> bool {
+    let trimmed = signature_hex.trim();
+    if trimmed.is_empty() || !trimmed.len().is_multiple_of(2) {
+        return false;
+    }
+    let Some(sig_bytes) = decode_hex(trimmed) else {
+        return false;
+    };
+    let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
+        return false;
+    };
+    mac.update(raw_body);
+    mac.verify_slice(&sig_bytes).is_ok()
+}
+
 /// Computes an official Pusher / Laravel Reverb HMAC-SHA256 channel authorization grant
 /// (`{"auth": "<key>:<signature>"}`, plus `"channel_data"` when provided).
 #[must_use]
@@ -224,7 +242,7 @@ impl SubscriptionBroadcaster for ReverbBroadcaster {
                 .send_now(MERIDIAS_BEACON_SUBSCRIPTION_EVENT, payload.clone())
                 .await
                 .map_err(|err| {
-                    MeridiasBeaconError::Execution(format!("Reverb broadcast failed: {err}"))
+                    MeridiasBeaconError::internal(format!("Reverb broadcast failed: {err}"))
                 })?;
         }
 
@@ -337,6 +355,18 @@ impl PusherBroadcaster {
     #[must_use]
     pub fn cluster(&self) -> &str {
         &self.cluster
+    }
+
+    /// Returns the configured Pusher application key.
+    #[must_use]
+    pub fn settings_key(&self) -> &str {
+        &self.settings.key
+    }
+
+    /// Returns the configured Pusher application secret.
+    #[must_use]
+    pub fn settings_secret(&self) -> &str {
+        &self.settings.secret
     }
 }
 
@@ -708,6 +738,29 @@ fn to_hex(bytes: &[u8]) -> String {
 fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     to_hex(&digest)
+}
+
+fn decode_hex(hex: &str) -> Option<Vec<u8>> {
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {

@@ -1,9 +1,11 @@
 //! Selection-set traversal, value completion, leaf serialization, type resolution,
 //! visibility checks, and runtime deprecation recording.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use apollo_compiler::ast::{DirectiveList, NamedType};
+use apollo_compiler::Node;
+use apollo_compiler::ast::{DirectiveList, NamedType, Type as AstType};
 use apollo_compiler::executable::{Field, Selection, SelectionSet};
 use apollo_compiler::schema::ExtendedType;
 use apollo_compiler::validation::Valid;
@@ -31,8 +33,8 @@ use crate::execution::arguments::{
     Argument, ArgumentSet, ArgumentType, NamedType as ArgNamedType, ast_value_to_json,
 };
 use crate::execution::auth_cache::{
-    apply_cache_control_for_cached_selection, apply_field_cache_control, apply_type_cache_control,
-    enforce_pre_resolution_auth, prepare_field_cache, store_cached_field,
+    PrepareFieldCacheParams, apply_cache_control_for_cached_selection, apply_field_cache_control,
+    apply_type_cache_control, enforce_pre_resolution_auth, prepare_field_cache, store_cached_field,
 };
 use crate::execution::context::GraphQLContext;
 use crate::execution::ecosystem::OperationTraceHandle;
@@ -64,7 +66,7 @@ pub(super) struct SelectionExecutionParams<'a> {
 
 pub(super) fn execute_selection_set<'a>(
     params: SelectionExecutionParams<'a>,
-) -> BoxExecFuture<'a, JsonValue> {
+) -> BoxExecFuture<'a, Option<JsonValue>> {
     Box::pin(async move {
         let SelectionExecutionParams {
             schema,
@@ -91,7 +93,7 @@ pub(super) fn execute_selection_set<'a>(
             Ok(ty) => ty,
             Err(err) => {
                 error_pool.record(&err, path, Vec::new(), schema.error_handlers(), debug);
-                return JsonValue::Null;
+                return None;
             }
         };
 
@@ -110,7 +112,7 @@ pub(super) fn execute_selection_set<'a>(
             variables,
         ) {
             error_pool.record(&err, path, Vec::new(), schema.error_handlers(), debug);
-            return JsonValue::Null;
+            return None;
         }
 
         #[cfg(feature = "defer")]
@@ -127,7 +129,7 @@ pub(super) fn execute_selection_set<'a>(
                 &mut deferred_specs,
             ) {
                 error_pool.record(&err, path, Vec::new(), schema.error_handlers(), debug);
-                return JsonValue::Null;
+                return None;
             }
             if !deferred_specs.is_empty()
                 && let Some(tasks_out) = deferred_tasks.as_deref_mut()
@@ -147,7 +149,7 @@ pub(super) fn execute_selection_set<'a>(
                     tasks_out,
                 );
             }
-            eager_fields
+            merge_repeated_fields(eager_fields)
         } else {
             let mut raw = Vec::new();
             collect_fields(
@@ -158,7 +160,7 @@ pub(super) fn execute_selection_set<'a>(
                 variables,
                 &mut raw,
             );
-            raw.into_iter().cloned().collect()
+            merge_repeated_fields(raw.into_iter().cloned().collect())
         };
 
         #[cfg(not(feature = "defer"))]
@@ -172,12 +174,12 @@ pub(super) fn execute_selection_set<'a>(
                 variables,
                 &mut raw,
             );
-            raw
+            merge_repeated_fields(raw.into_iter().cloned().collect())
         };
 
         let mut map = JsonMap::new();
         for field in &fields {
-            execute_single_field_into_map(
+            if !execute_single_field_into_map(
                 SingleFieldExecParams {
                     schema,
                     doc,
@@ -202,11 +204,38 @@ pub(super) fn execute_selection_set<'a>(
                 },
                 &mut map,
             )
-            .await;
+            .await
+            {
+                return None;
+            }
         }
 
-        JsonValue::Object(map)
+        Some(JsonValue::Object(map))
     })
+}
+
+fn merge_repeated_fields(fields: Vec<Node<Field>>) -> Vec<Node<Field>> {
+    if fields.len() <= 1 {
+        return fields;
+    }
+    let mut order: Vec<String> = Vec::with_capacity(fields.len());
+    let mut grouped: BTreeMap<String, Node<Field>> = BTreeMap::new();
+    for field in fields {
+        let key = field.response_key().as_str().to_owned();
+        if let Some(existing) = grouped.get_mut(&key) {
+            if !field.selection_set.selections.is_empty() {
+                let extra = field.selection_set.selections.clone();
+                existing.make_mut().selection_set.selections.extend(extra);
+            }
+        } else {
+            order.push(key.clone());
+            grouped.insert(key, field);
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|key| grouped.remove(&key))
+        .collect()
 }
 
 pub(in crate::execution) struct SingleFieldExecParams<'a> {
@@ -235,7 +264,7 @@ pub(in crate::execution) struct SingleFieldExecParams<'a> {
 pub(in crate::execution) async fn execute_single_field_into_map(
     params: SingleFieldExecParams<'_>,
     map: &mut JsonMap<String, JsonValue>,
-) {
+) -> bool {
     let SingleFieldExecParams {
         schema,
         doc,
@@ -261,19 +290,31 @@ pub(in crate::execution) async fn execute_single_field_into_map(
     let response_key = field.response_key().as_str().to_owned();
     let mut field_path = path.to_vec();
     field_path.push(JsonValue::String(response_key.clone()));
+    let is_non_null = field.ty().is_non_null();
+
+    let finish_null = |map: &mut JsonMap<String, JsonValue>| -> bool {
+        if is_non_null {
+            false
+        } else {
+            map.insert(response_key.clone(), JsonValue::Null);
+            true
+        }
+    };
 
     if path.is_empty() && matches!(field.name.as_str(), "__schema" | "__type") {
         if let Some(val) = introspection_root_fields.get(&response_key) {
+            if val.is_null() && is_non_null {
+                return false;
+            }
             map.insert(response_key, val.clone());
-        } else {
-            map.insert(response_key, JsonValue::Null);
+            return true;
         }
-        return;
+        return finish_null(map);
     }
 
     if field.name == "__typename" {
         map.insert(response_key, JsonValue::String(runtime_type.to_owned()));
-        return;
+        return true;
     }
 
     let locations = field_location(doc, field);
@@ -285,8 +326,7 @@ pub(in crate::execution) async fn execute_single_field_into_map(
             schema.app_env()
         ));
         error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-        map.insert(response_key, JsonValue::Null);
-        return;
+        return finish_null(map);
     }
 
     if let Err(err) =
@@ -294,8 +334,7 @@ pub(in crate::execution) async fn execute_single_field_into_map(
             .await
     {
         error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-        map.insert(response_key, JsonValue::Null);
-        return;
+        return finish_null(map);
     }
 
     record_field_deprecation(schema, parent_selection_ty.as_str(), field);
@@ -305,8 +344,7 @@ pub(in crate::execution) async fn execute_single_field_into_map(
             Ok(v) => v,
             Err(err) => {
                 error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-                map.insert(response_key, JsonValue::Null);
-                return;
+                return finish_null(map);
             }
         };
 
@@ -316,8 +354,7 @@ pub(in crate::execution) async fn execute_single_field_into_map(
             Ok(s) => s,
             Err(err) => {
                 error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-                map.insert(response_key, JsonValue::Null);
-                return;
+                return finish_null(map);
             }
         };
     let mut args = argument_set.to_value_map();
@@ -333,8 +370,7 @@ pub(in crate::execution) async fn execute_single_field_into_map(
     .await
     {
         error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-        map.insert(response_key, JsonValue::Null);
-        return;
+        return finish_null(map);
     }
 
     let pre_auth = match enforce_pre_resolution_auth(
@@ -350,8 +386,7 @@ pub(in crate::execution) async fn execute_single_field_into_map(
         Ok(auth) => auth,
         Err(err) => {
             error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-            map.insert(response_key, JsonValue::Null);
-            return;
+            return finish_null(map);
         }
     };
 
@@ -359,20 +394,21 @@ pub(in crate::execution) async fn execute_single_field_into_map(
         inject_authenticated_user_args(field, &auth_user.id, &mut argument_set, &mut args);
     }
 
-    let prepared_cache = match prepare_field_cache(
+    let prepared_cache = match prepare_field_cache(PrepareFieldCacheParams {
         schema,
+        doc,
         runtime_type,
         field,
         parent,
-        &args,
-        pre_auth.auth_user.as_ref(),
-        context.as_ref(),
-    ) {
+        args: &args,
+        variables,
+        auth_user: pre_auth.auth_user.as_ref(),
+        context: context.as_ref(),
+    }) {
         Ok(c) => c,
         Err(err) => {
             error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-            map.insert(response_key, JsonValue::Null);
-            return;
+            return finish_null(map);
         }
     };
 
@@ -383,6 +419,14 @@ pub(in crate::execution) async fn execute_single_field_into_map(
             .await
         {
             Ok(Some(cached_json)) => {
+                if cached_json.is_null() && is_non_null {
+                    let err = MeridiasBeaconError::Execution(format!(
+                        "Cannot return null for non-nullable field `{runtime_type}.{}`.",
+                        field.name
+                    ));
+                    error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
+                    return false;
+                }
                 if !field.selection_set.selections.is_empty() {
                     apply_cache_control_for_cached_selection(
                         schema,
@@ -395,13 +439,12 @@ pub(in crate::execution) async fn execute_single_field_into_map(
                     );
                 }
                 map.insert(response_key, cached_json);
-                return;
+                return true;
             }
             Ok(None) => {}
             Err(err) => {
                 error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-                map.insert(response_key, JsonValue::Null);
-                return;
+                return finish_null(map);
             }
         }
     }
@@ -436,13 +479,18 @@ pub(in crate::execution) async fn execute_single_field_into_map(
         );
         let out = ::tracing::Instrument::instrument(resolve_fut, otel_field_span.clone()).await;
         if let Err(ref err) = out {
+            let span_msg = if err.is_client_safe() || debug {
+                err.to_string()
+            } else {
+                "Internal server error".to_owned()
+            };
             crate::tracing::record_span_error(
                 &otel_field_span,
                 err.get_category(),
-                &err.to_string(),
+                &span_msg,
             );
             if let Some(g) = _span_guard.take() {
-                g.finish_with_error(err.to_string());
+                g.finish_with_error(span_msg);
             }
         } else if let Some(g) = _span_guard.take() {
             g.finish();
@@ -459,8 +507,7 @@ pub(in crate::execution) async fn execute_single_field_into_map(
         Ok(val) => val,
         Err(err) => {
             error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-            map.insert(response_key, JsonValue::Null);
-            return;
+            return finish_null(map);
         }
     };
 
@@ -476,8 +523,7 @@ pub(in crate::execution) async fn execute_single_field_into_map(
         Ok(val) => val,
         Err(err) => {
             error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-            map.insert(response_key, JsonValue::Null);
-            return;
+            return finish_null(map);
         }
     };
 
@@ -495,8 +541,7 @@ pub(in crate::execution) async fn execute_single_field_into_map(
             eager_dir.name, field.name
         ));
         error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-        map.insert(response_key, JsonValue::Null);
-        return;
+        return finish_null(map);
     }
 
     #[cfg(feature = "database")]
@@ -514,16 +559,16 @@ pub(in crate::execution) async fn execute_single_field_into_map(
         .await
     {
         error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-        map.insert(response_key, JsonValue::Null);
-        return;
+        return finish_null(map);
     }
 
     let err_before = error_pool.len();
-    let completed = complete_value(CompleteValueParams {
+    let Some(completed) = complete_value(CompleteValueParams {
         schema,
         doc,
         parent_type: runtime_type,
         field,
+        expected_ty: field.ty(),
         value: &resolved,
         variables,
         context,
@@ -539,7 +584,10 @@ pub(in crate::execution) async fn execute_single_field_into_map(
         trace,
         debug,
     })
-    .await;
+    .await
+    else {
+        return false;
+    };
 
     if let Some(ref cache_entry) = prepared_cache
         && error_pool.len() == err_before
@@ -555,11 +603,11 @@ pub(in crate::execution) async fn execute_single_field_into_map(
         .await
     {
         error_pool.record(&err, field_path, locations, schema.error_handlers(), debug);
-        map.insert(response_key, JsonValue::Null);
-        return;
+        return finish_null(map);
     }
 
     map.insert(response_key, completed);
+    true
 }
 
 struct CompleteValueParams<'a> {
@@ -567,6 +615,7 @@ struct CompleteValueParams<'a> {
     doc: &'a Valid<ExecutableDocument>,
     parent_type: &'a str,
     field: &'a Field,
+    expected_ty: &'a AstType,
     value: &'a ResolvedValue,
     variables: &'a JsonMap<String, JsonValue>,
     context: &'a Arc<dyn GraphQLContext>,
@@ -583,13 +632,14 @@ struct CompleteValueParams<'a> {
     debug: bool,
 }
 
-fn complete_value<'a>(params: CompleteValueParams<'a>) -> BoxExecFuture<'a, JsonValue> {
+fn complete_value<'a>(params: CompleteValueParams<'a>) -> BoxExecFuture<'a, Option<JsonValue>> {
     Box::pin(async move {
         let CompleteValueParams {
             schema,
             doc,
             parent_type,
             field,
+            expected_ty,
             value,
             variables,
             context,
@@ -606,54 +656,23 @@ fn complete_value<'a>(params: CompleteValueParams<'a>) -> BoxExecFuture<'a, Json
             debug,
         } = params;
 
-        match value {
-            ResolvedValue::Null => JsonValue::Null,
-            ResolvedValue::List(items) => {
-                let mut out = Vec::with_capacity(items.len());
-                for (idx, item) in items.iter().enumerate() {
-                    let mut item_path = path.clone();
-                    item_path.push(JsonValue::from(idx));
-                    let completed = complete_value(CompleteValueParams {
-                        schema,
-                        doc,
-                        parent_type,
-                        field,
-                        value: item,
-                        variables,
-                        context,
-                        path: item_path,
-                        error_pool,
-                        cache_control,
-                        field_max_age,
-                        #[cfg(feature = "database")]
-                        batch_registry,
-                        #[cfg(feature = "defer")]
-                        deferred_tasks: deferred_tasks.as_deref_mut(),
-                        broadcast_root,
-                        trace,
-                        debug,
-                    })
-                    .await;
-                    out.push(completed);
-                }
-                JsonValue::Array(out)
-            }
-            ResolvedValue::Map(_) | ResolvedValue::Object(_)
-                if !field.selection_set.selections.is_empty() =>
-            {
-                let empty_intro = JsonMap::new();
-                execute_selection_set(SelectionExecutionParams {
+        match expected_ty {
+            AstType::NonNullNamed(inner_name) => {
+                let err_before = error_pool.len();
+                let inner_ty = AstType::Named(inner_name.clone());
+                let res = complete_value(CompleteValueParams {
                     schema,
                     doc,
-                    selection_set: &field.selection_set,
-                    parent: value,
+                    parent_type,
+                    field,
+                    expected_ty: &inner_ty,
+                    value,
                     variables,
-                    introspection_root_fields: &empty_intro,
                     context,
-                    path,
+                    path: path.clone(),
                     error_pool,
                     cache_control,
-                    parent_max_age: field_max_age,
+                    field_max_age,
                     #[cfg(feature = "database")]
                     batch_registry,
                     #[cfg(feature = "defer")]
@@ -662,18 +681,194 @@ fn complete_value<'a>(params: CompleteValueParams<'a>) -> BoxExecFuture<'a, Json
                     trace,
                     debug,
                 })
-                .await
+                .await;
+                match res {
+                    None | Some(JsonValue::Null) => {
+                        if error_pool.len() == err_before {
+                            let err = MeridiasBeaconError::Execution(format!(
+                                "Cannot return null for non-nullable field `{parent_type}.{}`.",
+                                field.name
+                            ));
+                            error_pool.record(
+                                &err,
+                                path,
+                                field_location(doc, field),
+                                schema.error_handlers(),
+                                debug,
+                            );
+                        }
+                        None
+                    }
+                    some => some,
+                }
             }
-            leaf => serialize_leaf_value(LeafSerializeParams {
-                schema,
-                parent_type,
-                field,
-                value: leaf,
-                path,
-                doc,
-                error_pool,
-                debug,
-            }),
+            AstType::NonNullList(inner_ty) => {
+                let err_before = error_pool.len();
+                let list_ty = AstType::List(inner_ty.clone());
+                let res = complete_value(CompleteValueParams {
+                    schema,
+                    doc,
+                    parent_type,
+                    field,
+                    expected_ty: &list_ty,
+                    value,
+                    variables,
+                    context,
+                    path: path.clone(),
+                    error_pool,
+                    cache_control,
+                    field_max_age,
+                    #[cfg(feature = "database")]
+                    batch_registry,
+                    #[cfg(feature = "defer")]
+                    deferred_tasks,
+                    broadcast_root,
+                    trace,
+                    debug,
+                })
+                .await;
+                match res {
+                    None | Some(JsonValue::Null) => {
+                        if error_pool.len() == err_before {
+                            let err = MeridiasBeaconError::Execution(format!(
+                                "Cannot return null for non-nullable field `{parent_type}.{}`.",
+                                field.name
+                            ));
+                            error_pool.record(
+                                &err,
+                                path,
+                                field_location(doc, field),
+                                schema.error_handlers(),
+                                debug,
+                            );
+                        }
+                        None
+                    }
+                    some => some,
+                }
+            }
+            AstType::List(inner_ty) => match value {
+                ResolvedValue::Null => Some(JsonValue::Null),
+                ResolvedValue::List(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for (idx, item) in items.iter().enumerate() {
+                        let mut item_path = path.clone();
+                        item_path.push(JsonValue::from(idx));
+                        let Some(completed) = complete_value(CompleteValueParams {
+                            schema,
+                            doc,
+                            parent_type,
+                            field,
+                            expected_ty: inner_ty,
+                            value: item,
+                            variables,
+                            context,
+                            path: item_path,
+                            error_pool,
+                            cache_control,
+                            field_max_age,
+                            #[cfg(feature = "database")]
+                            batch_registry,
+                            #[cfg(feature = "defer")]
+                            deferred_tasks: deferred_tasks.as_deref_mut(),
+                            broadcast_root,
+                            trace,
+                            debug,
+                        })
+                        .await
+                        else {
+                            return Some(JsonValue::Null);
+                        };
+                        out.push(completed);
+                    }
+                    Some(JsonValue::Array(out))
+                }
+                _ => {
+                    let err = MeridiasBeaconError::Execution(format!(
+                        "Expected iterable list for field `{parent_type}.{}`.",
+                        field.name
+                    ));
+                    error_pool.record(
+                        &err,
+                        path,
+                        field_location(doc, field),
+                        schema.error_handlers(),
+                        debug,
+                    );
+                    Some(JsonValue::Null)
+                }
+            },
+            AstType::Named(_) => match value {
+                ResolvedValue::Null => Some(JsonValue::Null),
+                ResolvedValue::List(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for (idx, item) in items.iter().enumerate() {
+                        let mut item_path = path.clone();
+                        item_path.push(JsonValue::from(idx));
+                        let completed = complete_value(CompleteValueParams {
+                            schema,
+                            doc,
+                            parent_type,
+                            field,
+                            expected_ty,
+                            value: item,
+                            variables,
+                            context,
+                            path: item_path,
+                            error_pool,
+                            cache_control,
+                            field_max_age,
+                            #[cfg(feature = "database")]
+                            batch_registry,
+                            #[cfg(feature = "defer")]
+                            deferred_tasks: deferred_tasks.as_deref_mut(),
+                            broadcast_root,
+                            trace,
+                            debug,
+                        })
+                        .await?;
+                        out.push(completed);
+                    }
+                    Some(JsonValue::Array(out))
+                }
+                ResolvedValue::Map(_) | ResolvedValue::Object(_)
+                    if !field.selection_set.selections.is_empty() =>
+                {
+                    let empty_intro = JsonMap::new();
+                    let obj = execute_selection_set(SelectionExecutionParams {
+                        schema,
+                        doc,
+                        selection_set: &field.selection_set,
+                        parent: value,
+                        variables,
+                        introspection_root_fields: &empty_intro,
+                        context,
+                        path,
+                        error_pool,
+                        cache_control,
+                        parent_max_age: field_max_age,
+                        #[cfg(feature = "database")]
+                        batch_registry,
+                        #[cfg(feature = "defer")]
+                        deferred_tasks,
+                        broadcast_root,
+                        trace,
+                        debug,
+                    })
+                    .await;
+                    Some(obj.unwrap_or(JsonValue::Null))
+                }
+                leaf => Some(serialize_leaf_value(LeafSerializeParams {
+                    schema,
+                    parent_type,
+                    field,
+                    value: leaf,
+                    path,
+                    doc,
+                    error_pool,
+                    debug,
+                })),
+            },
         }
     })
 }
@@ -718,7 +913,20 @@ fn serialize_leaf_value(params: LeafSerializeParams<'_>) -> JsonValue {
                     }
                 }
             } else {
-                value.into_scalar_json()
+                let raw = value.into_scalar_json();
+                match validate_builtin_scalar_output(inner_type_name, &raw) {
+                    Ok(valid) => valid,
+                    Err(err) => {
+                        error_pool.record(
+                            &err,
+                            path,
+                            field_location(doc, field),
+                            schema.error_handlers(),
+                            debug,
+                        );
+                        return JsonValue::Null;
+                    }
+                }
             }
         }
         Some(ExtendedType::Enum(_)) => {
@@ -751,6 +959,51 @@ fn serialize_leaf_value(params: LeafSerializeParams<'_>) -> JsonValue {
             );
             JsonValue::Null
         }
+    }
+}
+
+fn validate_builtin_scalar_output(scalar_name: &str, value: &JsonValue) -> Result<JsonValue> {
+    if value.is_null() {
+        return Ok(JsonValue::Null);
+    }
+    match scalar_name {
+        "Boolean" => match value {
+            JsonValue::Bool(_) => Ok(value.clone()),
+            JsonValue::Number(n) if n.as_i64() == Some(0) => Ok(JsonValue::Bool(false)),
+            JsonValue::Number(n) if n.as_i64() == Some(1) => Ok(JsonValue::Bool(true)),
+            _ => Err(MeridiasBeaconError::Execution(format!(
+                "Boolean cannot represent a non boolean value: {value}"
+            ))),
+        },
+        "Int" => match value {
+            JsonValue::Number(n) if n.as_i64().is_some() => Ok(value.clone()),
+            _ => Err(MeridiasBeaconError::Execution(format!(
+                "Int cannot represent non-integer value: {value}"
+            ))),
+        },
+        "Float" => match value {
+            JsonValue::Number(n) if n.as_f64().is_some_and(f64::is_finite) => Ok(value.clone()),
+            _ => Err(MeridiasBeaconError::Execution(format!(
+                "Float cannot represent non numeric value: {value}"
+            ))),
+        },
+        "String" => match value {
+            JsonValue::String(_) => Ok(value.clone()),
+            JsonValue::Number(_) | JsonValue::Bool(_) => Ok(JsonValue::String(value.to_string())),
+            _ => Err(MeridiasBeaconError::Execution(format!(
+                "String cannot represent value: {value}"
+            ))),
+        },
+        "ID" => match value {
+            JsonValue::String(_) => Ok(value.clone()),
+            JsonValue::Number(n) if n.as_i64().is_some() || n.as_u64().is_some() => {
+                Ok(value.clone())
+            }
+            _ => Err(MeridiasBeaconError::Execution(format!(
+                "ID cannot represent value: {value}"
+            ))),
+        },
+        _ => Ok(value.clone()),
     }
 }
 
@@ -849,9 +1102,6 @@ fn inject_authenticated_user_args(
             continue;
         }
         let target = inject.target_name();
-        if args.get(target).is_some_and(|v| !v.is_null()) {
-            continue;
-        }
         let value = JsonValue::String(user_id.to_owned());
         args.insert(target.to_owned(), value.clone());
         if let Some(existing) = argument_set.arguments.get_mut(target) {

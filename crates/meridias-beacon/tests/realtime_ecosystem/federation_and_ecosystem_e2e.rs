@@ -1182,6 +1182,7 @@ mod end_to_end_tracing {
                         .tracing(TracingConfig {
                             driver: "apollo".to_owned(),
                             enabled: true,
+                            ..Default::default()
                         })
                         .register_resolver("Query.ping", |_| async { Ok(json!("pong")) })
                         .register_resolver("Query.nested", |_| async {
@@ -1209,6 +1210,7 @@ mod end_to_end_tracing {
                         .tracing(TracingConfig {
                             driver: "apollo".to_owned(),
                             enabled: false,
+                            ..Default::default()
                         })
                         .register_resolver("Query.fast", |_| async { Ok(json!("fast")) })
                         .register_resolver("Query.tracked", |_| async { Ok(json!("tracked")) }),

@@ -355,7 +355,7 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
         let rows: Vec<M> = query
             .get()
             .await
-            .map_err(|err| MeridiasBeaconError::Execution(format!("Database query failed: {err}")))?;
+            .map_err(|err| MeridiasBeaconError::internal(format!("Database query failed: {err}")))?;
 
         Ok(rows
             .into_iter()
@@ -373,7 +373,7 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
         if !OrderByHandler::has_relation_clauses(&resolved_spec.order_by) {
             let query = self.build_query(&resolved_spec)?;
             let rows: Vec<M> = query.get().await.map_err(|err| {
-                MeridiasBeaconError::Execution(format!("Database query failed: {err}"))
+                MeridiasBeaconError::internal(format!("Database query failed: {err}"))
             })?;
             return Ok(rows
                 .into_iter()
@@ -386,7 +386,7 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
         let rows: Vec<M> = query
             .get()
             .await
-            .map_err(|err| MeridiasBeaconError::Execution(format!("Database query failed: {err}")))?;
+            .map_err(|err| MeridiasBeaconError::internal(format!("Database query failed: {err}")))?;
         let mut objects: Vec<Arc<dyn GraphQLObject>> = rows
             .into_iter()
             .map(|row| Arc::new(row) as Arc<dyn GraphQLObject>)
@@ -449,7 +449,7 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
                     .offset(window.offset as u64)
                     .limit(fetch_limit);
                 let mut rows: Vec<M> = query.get().await.map_err(|err| {
-                    MeridiasBeaconError::Execution(format!("Database simple pagination failed: {err}"))
+                    MeridiasBeaconError::internal(format!("Database simple pagination failed: {err}"))
                 })?;
 
                 let has_more = rows.len() > window.limit;
@@ -475,7 +475,7 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
                     .offset(window.offset as u64)
                     .limit(window.limit as u64);
                 let rows: Vec<M> = query.get().await.map_err(|err| {
-                    MeridiasBeaconError::Execution(format!("Database paginator query failed: {err}"))
+                    MeridiasBeaconError::internal(format!("Database paginator query failed: {err}"))
                 })?;
                 let items: Vec<ResolvedValue> = rows
                     .into_iter()
@@ -499,7 +499,7 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
                         .offset(window.offset as u64)
                         .limit(window.limit as u64);
                     query.get().await.map_err(|err| {
-                        MeridiasBeaconError::Execution(format!(
+                        MeridiasBeaconError::internal(format!(
                             "Database connection pagination failed: {err}"
                         ))
                     })?
@@ -618,7 +618,7 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
         query
             .count()
             .await
-            .map_err(|err| MeridiasBeaconError::Execution(format!("Database count failed: {err}")))
+            .map_err(|err| MeridiasBeaconError::internal(format!("Database count failed: {err}")))
     }
 
     async fn fetch_aggregate(
@@ -634,7 +634,7 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
                     query = query.filter(col(column).is_not_null());
                 }
                 let count = query.count().await.map_err(|err| {
-                    MeridiasBeaconError::Execution(format!("Database COUNT aggregate failed: {err}"))
+                    MeridiasBeaconError::internal(format!("Database COUNT aggregate failed: {err}"))
                 })?;
                 Ok(JsonValue::from(count))
             }
@@ -642,14 +642,14 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
                 Ok(val) => Ok(val.map_or(JsonValue::Null, JsonValue::from)),
                 Err(_) => {
                     let sum: Option<f64> = query.sum(column).await.map_err(|err| {
-                        MeridiasBeaconError::Execution(format!("Database SUM aggregate failed: {err}"))
+                        MeridiasBeaconError::internal(format!("Database SUM aggregate failed: {err}"))
                     })?;
                     Ok(numeric_aggregate_to_json(sum))
                 }
             },
             AggregateFunction::Avg => {
                 let avg: Option<f64> = query.avg(column).await.map_err(|err| {
-                    MeridiasBeaconError::Execution(format!("Database AVG aggregate failed: {err}"))
+                    MeridiasBeaconError::internal(format!("Database AVG aggregate failed: {err}"))
                 })?;
                 Ok(avg.map_or(JsonValue::Null, JsonValue::from))
             }
@@ -659,7 +659,7 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
                     Ok(val) => Ok(numeric_aggregate_to_json(val)),
                     Err(_) => {
                         let s: Option<String> = query.min(column).await.map_err(|err| {
-                            MeridiasBeaconError::Execution(format!(
+                            MeridiasBeaconError::internal(format!(
                                 "Database MIN aggregate failed: {err}"
                             ))
                         })?;
@@ -673,7 +673,7 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
                     Ok(val) => Ok(numeric_aggregate_to_json(val)),
                     Err(_) => {
                         let s: Option<String> = query.max(column).await.map_err(|err| {
-                            MeridiasBeaconError::Execution(format!(
+                            MeridiasBeaconError::internal(format!(
                                 "Database MAX aggregate failed: {err}"
                             ))
                         })?;

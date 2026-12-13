@@ -9,6 +9,8 @@
   - [Validation & Security](validation.md)
 - ## Security & Caching
   - [Authentication, Policies & Caching](auth.md)
+  - [Security, Threat Model & Hardening](security.md)
+  - [Security Policy](../SECURITY.md)
 - ## Real-Time & Async
   - [Subscriptions, Async Mutations & `@defer`](subscriptions.md)
 - ## Ecosystem & Scale

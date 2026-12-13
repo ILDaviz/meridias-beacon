@@ -208,6 +208,7 @@ fn validation_rules_provider_distinguishes_cacheable_and_non_cacheable_rules() {
         max_query_complexity: 50,
         max_query_depth: 5,
         disable_introspection: true,
+        ..Default::default()
     };
 
     let all_provider = ValidationRulesProvider::from_security(sec.clone());

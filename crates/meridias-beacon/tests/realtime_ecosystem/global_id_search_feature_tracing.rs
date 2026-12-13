@@ -563,16 +563,19 @@ mod tracing_tests {
         let apollo_cfg = TracingConfig {
             driver: "apollo".to_owned(),
             enabled: true,
+            ..Default::default()
         };
         assert_eq!(tracing_driver_from_config(&apollo_cfg).unwrap().name(), "apollo");
         let fed_cfg = TracingConfig {
             driver: "federated".to_owned(),
             enabled: true,
+            ..Default::default()
         };
         assert_eq!(tracing_driver_from_config(&fed_cfg).unwrap().name(), "federated");
         let bad_cfg = TracingConfig {
             driver: "unknown".to_owned(),
             enabled: true,
+            ..Default::default()
         };
         assert!(tracing_driver_from_config(&bad_cfg).is_err());
 

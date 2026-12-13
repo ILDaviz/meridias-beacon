@@ -28,7 +28,7 @@ use crate::events::{
 };
 #[cfg(feature = "database")]
 use crate::orm::BatchLoaderRegistry;
-use crate::validation::QueryValidationContext;
+use crate::validation::{MaxQueryComplexityRule, QueryValidationContext};
 
 use super::context::{GraphQLContext, UserGraphQLContext};
 use super::error_handler::{ErrorPool, GraphQLErrorItem};
@@ -53,9 +53,9 @@ pub(super) use selection::field_location;
 pub(super) use selection::{is_field_visible, resolve_runtime_type};
 #[cfg(feature = "defer")]
 pub(super) use selection::{
-    SingleFieldExecParams, execute_single_field_into_map, should_include, type_matches_condition,
+    SingleFieldExecParams, execute_single_field_into_map, type_matches_condition,
 };
-pub(super) use selection::collect_fields;
+pub(super) use selection::{collect_fields, should_include};
 
 /// Boxed future used for recursive selection-set execution and middleware chains.
 type BoxExecFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -153,13 +153,83 @@ pub async fn execute_query_stream_with_context(
     .await
 }
 
-/// Executes a batch of GraphQL operations sequentially with a shared [`GraphQLContext`].
+/// Executes a batch of GraphQL operations sequentially with a shared [`GraphQLContext`],
+/// enforcing [`crate::config::SecurityConfig::max_batch_size`] and
+/// [`crate::config::SecurityConfig::effective_max_batch_complexity`]
+/// before any operation executes.
 pub async fn execute_batch(
     schema: &ExecutableSchema,
     requests: &[ExecutionRequest],
     context: Arc<dyn GraphQLContext>,
     debug: bool,
 ) -> BatchResponse {
+    let sec = schema.security();
+    if sec.max_batch_size > 0 && requests.len() > sec.max_batch_size {
+        let pool = ErrorPool::new();
+        let err = MeridiasBeaconError::Execution(format!(
+            "Batch size {} exceeds maximum allowed batch size of {}.",
+            requests.len(),
+            sec.max_batch_size
+        ));
+        pool.record(&err, Vec::new(), Vec::new(), schema.error_handlers(), debug);
+        return BatchResponse::new(vec![GraphQLResponse::from_errors(pool.take_all())]);
+    }
+
+    if let Some(max_batch_complexity) = sec.effective_max_batch_complexity() {
+        let mut total_complexity = 0usize;
+        let complexity_rule = MaxQueryComplexityRule::new(max_batch_complexity);
+
+        for req in requests {
+            let doc = if let Some(cached) = schema
+                .query_cache()
+                .get_document(schema.schema_fingerprint(), &req.query)
+            {
+                cached
+            } else if let Ok(parsed) =
+                crate::cache::QueryCache::parse_document_uncached(schema.schema(), &req.query)
+            {
+                parsed
+            } else {
+                continue;
+            };
+
+            let Ok(op) = doc.operations.get(req.operation_name.as_deref()) else {
+                continue;
+            };
+            let raw_vars_json = JsonValue::Object(req.variables.clone().unwrap_or_default());
+            let coerced_vars_json: JsonMap<String, JsonValue> =
+                serde_json::from_value::<ApolloJsonMap>(raw_vars_json)
+                    .ok()
+                    .and_then(|v| coerce_variable_values(schema.schema(), op, &v).ok())
+                    .and_then(|cv| serde_json::to_value(cv.as_ref()).ok())
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+
+            let qctx = QueryValidationContext::new(schema.schema(), &doc)
+                .with_operation_name(req.operation_name.as_deref())
+                .with_variables(&coerced_vars_json)
+                .with_complexity_resolvers(schema.complexity_resolvers());
+
+            let op_complexity = match complexity_rule.calculate(&qctx) {
+                Ok(score) => score,
+                Err(err) => {
+                    let pool = ErrorPool::new();
+                    pool.record(&err, Vec::new(), Vec::new(), schema.error_handlers(), debug);
+                    return BatchResponse::new(vec![GraphQLResponse::from_errors(pool.take_all())]);
+                }
+            };
+            total_complexity = total_complexity.saturating_add(op_complexity);
+            if total_complexity > max_batch_complexity {
+                let pool = ErrorPool::new();
+                let err = MeridiasBeaconError::Execution(format!(
+                    "Max batch query complexity should be {max_batch_complexity} but got {total_complexity}."
+                ));
+                pool.record(&err, Vec::new(), Vec::new(), schema.error_handlers(), debug);
+                return BatchResponse::new(vec![GraphQLResponse::from_errors(pool.take_all())]);
+            }
+        }
+    }
+
     let mut responses = Vec::with_capacity(requests.len());
     for req in requests {
         responses.push(execute_query_with_context(schema, req, Arc::clone(&context), debug).await);
@@ -177,32 +247,35 @@ pub(super) async fn execute_inner_with_options(
     let trace = super::ecosystem::OperationTraceHandle::start(schema, context.as_ref());
 
     let parse_start = trace.elapsed_ns();
-    let doc = match schema.query_cache().get_or_parse_document(
-        schema.schema(),
-        schema.schema_fingerprint(),
-        &request.query,
-    ) {
-        Ok(valid) => valid,
-        Err(with_errs) => {
-            let errors = with_errs
-                .errors
-                .iter()
-                .map(|diag| {
-                    let gql = diag.to_json();
-                    let mut extensions = JsonMap::new();
-                    extensions.insert(
-                        "category".to_owned(),
-                        JsonValue::String("graphql".to_owned()),
-                    );
-                    GraphQLErrorItem {
-                        message: gql.message,
-                        locations: gql.locations.into_iter().map(Into::into).collect(),
-                        path: Vec::new(),
-                        extensions,
-                    }
-                })
-                .collect();
-            return GraphQLExecutionResult::Single(GraphQLResponse::from_errors(errors));
+    let (doc, was_cached) = if let Some(cached) = schema
+        .query_cache()
+        .get_document(schema.schema_fingerprint(), &request.query)
+    {
+        (cached, true)
+    } else {
+        match crate::cache::QueryCache::parse_document_uncached(schema.schema(), &request.query) {
+            Ok(valid) => (valid, false),
+            Err(with_errs) => {
+                let errors = with_errs
+                    .errors
+                    .iter()
+                    .map(|diag| {
+                        let gql = diag.to_json();
+                        let mut extensions = JsonMap::new();
+                        extensions.insert(
+                            "category".to_owned(),
+                            JsonValue::String("graphql".to_owned()),
+                        );
+                        GraphQLErrorItem {
+                            message: gql.message,
+                            locations: gql.locations.into_iter().map(Into::into).collect(),
+                            path: Vec::new(),
+                            extensions,
+                        }
+                    })
+                    .collect();
+                return GraphQLExecutionResult::Single(GraphQLResponse::from_errors(errors));
+            }
         }
     };
     trace.record_parsing(parse_start, trace.elapsed_ns().saturating_sub(parse_start));
@@ -310,6 +383,13 @@ pub(super) async fn execute_inner_with_options(
         let _ = dispatch(EndExecution { has_errors: true }).await;
         return GraphQLExecutionResult::Single(GraphQLResponse::from_errors(pool.take_all()));
     }
+    if !was_cached {
+        schema.query_cache().put_document(
+            schema.schema_fingerprint(),
+            &request.query,
+            doc.clone(),
+        );
+    }
     trace.record_validation(val_start, trace.elapsed_ns().saturating_sub(val_start));
 
     #[cfg(feature = "subscriptions")]
@@ -414,9 +494,10 @@ pub(super) async fn execute_inner_with_options(
             Some(schema.schema_fingerprint()),
         );
         ::tracing::Instrument::instrument(exec_fut, op_span).await
-    };
+    }
+    .unwrap_or(JsonValue::Null);
     #[cfg(not(feature = "tracing"))]
-    let data = exec_fut.await;
+    let data = exec_fut.await.unwrap_or(JsonValue::Null);
 
     let errors = error_pool.take_all();
     let has_errors = !errors.is_empty();

@@ -416,9 +416,30 @@ pub fn column_to_enum_member(column: &str) -> String {
     }
 }
 
+fn is_valid_sql_ident(seg: &str) -> bool {
+    let mut chars = seg.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn is_safe_column_identifier(name: &str) -> bool {
-    !name.is_empty()
-        && name.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '>' | '[' | ']')
-        })
+    if name.is_empty() {
+        return false;
+    }
+    let mut json_segments = name.split("->");
+    let Some(first) = json_segments.next() else {
+        return false;
+    };
+    // First segment may be `column` or `table.column`.
+    let base_ok = match first.split_once('.') {
+        Some((tbl, col)) => is_valid_sql_ident(tbl) && is_valid_sql_ident(col),
+        None => is_valid_sql_ident(first),
+    };
+    if !base_ok {
+        return false;
+    }
+    json_segments.all(is_valid_sql_ident)
 }

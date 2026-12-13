@@ -2,9 +2,7 @@
 //! `@cache` / `@cacheKey` / `@clearCache`, and `@cacheControl`.
 
 use std::any::Any;
-use std::collections::BTreeSet;
-#[cfg(feature = "database")]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use apollo_compiler::ExecutableDocument;
 use apollo_compiler::executable::{Field, Selection, SelectionSet};
@@ -24,8 +22,9 @@ use crate::cache::{
 use crate::cache_control::{CacheControl, CacheControlDirective};
 use crate::error::{MeridiasBeaconError, Result};
 
+use super::arguments::ast_value_to_json;
 use super::context::GraphQLContext;
-use super::executor::collect_fields;
+use super::executor::{collect_fields, should_include};
 use super::schema::{ArgumentMap, ExecutableSchema, QueryAuthContext, directive_string_arg};
 use super::value::ResolvedValue;
 
@@ -540,22 +539,40 @@ pub(crate) struct PreparedFieldCache {
     pub(crate) parent_cache_key: Option<String>,
 }
 
+/// Parameters for [`prepare_field_cache`].
+pub(crate) struct PrepareFieldCacheParams<'a> {
+    pub(crate) schema: &'a ExecutableSchema,
+    pub(crate) doc: &'a Valid<ExecutableDocument>,
+    pub(crate) runtime_type: &'a str,
+    pub(crate) field: &'a Field,
+    pub(crate) parent: &'a ResolvedValue,
+    pub(crate) args: &'a ArgumentMap,
+    pub(crate) variables: &'a JsonMap<String, JsonValue>,
+    pub(crate) auth_user: Option<&'a AuthenticatedUser>,
+    pub(crate) context: &'a dyn GraphQLContext,
+}
+
 /// Parses `@cache` on `field` (if present) and computes the cache lookup key.
 pub(crate) fn prepare_field_cache(
-    schema: &ExecutableSchema,
-    runtime_type: &str,
-    field: &Field,
-    parent: &ResolvedValue,
-    args: &ArgumentMap,
-    auth_user: Option<&AuthenticatedUser>,
-    context: &dyn GraphQLContext,
+    params: PrepareFieldCacheParams<'_>,
 ) -> Result<Option<PreparedFieldCache>> {
+    let PrepareFieldCacheParams {
+        schema,
+        doc,
+        runtime_type,
+        field,
+        parent,
+        args,
+        variables,
+        auth_user,
+        context,
+    } = params;
     let Some(directive) = CacheDirective::from_field(&field.definition)? else {
         return Ok(None);
     };
 
     let parent_cache_key = extract_parent_cache_key(schema.schema(), runtime_type, parent);
-    let sel_paths = collect_selection_paths(&field.selection_set);
+    let sel_paths = collect_selection_paths(doc, &field.selection_set, variables);
     let sel_fp = (!sel_paths.is_empty())
         .then(|| CacheKeyAndTagsGenerator::selection_fingerprint(&sel_paths));
     let user_id = auth_user
@@ -867,42 +884,115 @@ fn lookup_json_path<'a>(args: &'a BTreeMap<String, JsonValue>, path: &str) -> Op
     Some(current)
 }
 
-fn collect_selection_paths(selection_set: &SelectionSet) -> Vec<String> {
+fn collect_selection_paths(
+    doc: &Valid<ExecutableDocument>,
+    selection_set: &SelectionSet,
+    variables: &JsonMap<String, JsonValue>,
+) -> Vec<String> {
     let mut out = BTreeSet::new();
-    collect_selection_paths_inner(selection_set, "", &mut out);
+    let mut visited = HashSet::new();
+    collect_selection_paths_inner(doc, selection_set, "", variables, &mut visited, &mut out);
     out.into_iter().collect()
 }
 
-fn collect_selection_paths_inner(
-    selection_set: &SelectionSet,
+fn collect_selection_paths_inner<'a>(
+    doc: &'a Valid<ExecutableDocument>,
+    selection_set: &'a SelectionSet,
     prefix: &str,
+    variables: &JsonMap<String, JsonValue>,
+    visited: &mut HashSet<&'a str>,
     out: &mut BTreeSet<String>,
 ) {
     for selection in &selection_set.selections {
         match selection {
             Selection::Field(child) => {
-                let path = if prefix.is_empty() {
-                    child.response_key().as_str().to_owned()
+                if !should_include(&child.directives, variables) {
+                    continue;
+                }
+                let mut child_args = BTreeMap::new();
+                for arg in &child.arguments {
+                    if let Some(val) = ast_value_to_json(arg.value.as_ref(), variables) {
+                        child_args.insert(arg.name.as_str().to_owned(), val);
+                    }
+                }
+                let args_part = if child_args.is_empty() {
+                    String::new()
                 } else {
-                    format!("{prefix}.{}", child.response_key())
+                    format!("({})", CacheKeyAndTagsGenerator::canonicalize_args(&child_args))
+                };
+                let label = if child.response_key() == &child.name {
+                    format!("{}{args_part}", child.name)
+                } else {
+                    format!("{}:{}{args_part}", child.response_key(), child.name)
+                };
+                let path = if prefix.is_empty() {
+                    label
+                } else {
+                    format!("{prefix}.{label}")
                 };
                 if child.selection_set.selections.is_empty() {
                     out.insert(path);
                 } else {
                     out.insert(path.clone());
-                    collect_selection_paths_inner(&child.selection_set, &path, out);
+                    collect_selection_paths_inner(
+                        doc,
+                        &child.selection_set,
+                        &path,
+                        variables,
+                        visited,
+                        out,
+                    );
                 }
             }
             Selection::InlineFragment(inline) => {
-                collect_selection_paths_inner(&inline.selection_set, prefix, out);
+                if !should_include(&inline.directives, variables) {
+                    continue;
+                }
+                let next_prefix = match &inline.type_condition {
+                    Some(cond) if prefix.is_empty() => format!("[on {cond}]"),
+                    Some(cond) => format!("{prefix}.[on {cond}]"),
+                    None => prefix.to_owned(),
+                };
+                collect_selection_paths_inner(
+                    doc,
+                    &inline.selection_set,
+                    &next_prefix,
+                    variables,
+                    visited,
+                    out,
+                );
             }
             Selection::FragmentSpread(spread) => {
-                let marker = if prefix.is_empty() {
-                    format!("...{}", spread.fragment_name)
+                if !should_include(&spread.directives, variables) {
+                    continue;
+                }
+                let name = spread.fragment_name.as_str();
+                if let Some(frag) = doc.fragments.get(name) {
+                    if visited.insert(name) {
+                        let cond = frag.type_condition().as_str();
+                        let next_prefix = if prefix.is_empty() {
+                            format!("[on {cond}]")
+                        } else {
+                            format!("{prefix}.[on {cond}]")
+                        };
+                        collect_selection_paths_inner(
+                            doc,
+                            &frag.selection_set,
+                            &next_prefix,
+                            variables,
+                            visited,
+                            out,
+                        );
+                        visited.remove(name);
+                    }
                 } else {
-                    format!("{prefix}...{}", spread.fragment_name)
-                };
-                out.insert(marker);
+                    let marker = if prefix.is_empty() {
+                        format!("...{name}")
+                    } else {
+                        format!("{prefix}...{name}")
+                    };
+                    out.insert(marker);
+                }
             }
         }
     }

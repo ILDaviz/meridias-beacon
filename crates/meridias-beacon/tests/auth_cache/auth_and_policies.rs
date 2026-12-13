@@ -616,6 +616,7 @@ async fn guard_registry_and_provider_auth_and_cache_hooks() {
             enable: true,
             store: None,
             ttl: Some(120),
+            ..Default::default()
         }))
         .with_cache_key_generator(Arc::new(CacheKeyAndTagsGenerator::with_prefix("test_lh")));
 

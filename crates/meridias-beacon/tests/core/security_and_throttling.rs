@@ -78,6 +78,7 @@ fn security_app() -> laravel::Application {
                         max_query_depth: 2,
                         max_query_complexity: 12,
                         disable_introspection: true,
+                        ..Default::default()
                     })
                     .register_complexity_resolver("multiplier", MultiplierComplexity)
                     .register_resolver("Query.ping", |_args| async {
@@ -212,6 +213,7 @@ fn config_security_app() -> laravel::Application {
                 max_query_depth: 1,
                 max_query_complexity: 5,
                 disable_introspection: true,
+                ..Default::default()
             };
         })
         .with_providers(|providers| {

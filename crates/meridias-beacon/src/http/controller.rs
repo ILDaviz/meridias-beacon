@@ -161,19 +161,66 @@ impl GraphQLService {
                 builder
                     .build_sync()
                     .map(|mut compiled| {
+                        let default_sec = SecurityConfig::default();
                         let effective_security = SecurityConfig {
-                            max_query_complexity: if registry.security.max_query_complexity > 0 {
+                            max_query_complexity: if registry.security.max_query_complexity
+                                != default_sec.max_query_complexity
+                            {
                                 registry.security.max_query_complexity
                             } else {
                                 config.security.max_query_complexity
                             },
-                            max_query_depth: if registry.security.max_query_depth > 0 {
+                            max_query_depth: if registry.security.max_query_depth
+                                != default_sec.max_query_depth
+                            {
                                 registry.security.max_query_depth
                             } else {
                                 config.security.max_query_depth
                             },
                             disable_introspection: registry.security.disable_introspection
                                 || config.security.disable_introspection,
+                            max_batch_size: if registry.security.max_batch_size
+                                != default_sec.max_batch_size
+                            {
+                                registry.security.max_batch_size
+                            } else {
+                                config.security.max_batch_size
+                            },
+                            max_batch_complexity: if registry.security.max_batch_complexity
+                                != default_sec.max_batch_complexity
+                            {
+                                registry.security.max_batch_complexity
+                            } else {
+                                config.security.max_batch_complexity
+                            },
+                            max_body_bytes: if registry.security.max_body_bytes
+                                != default_sec.max_body_bytes
+                            {
+                                registry.security.max_body_bytes
+                            } else {
+                                config.security.max_body_bytes
+                            },
+                            max_upload_file_bytes: if registry.security.max_upload_file_bytes
+                                != default_sec.max_upload_file_bytes
+                            {
+                                registry.security.max_upload_file_bytes
+                            } else {
+                                config.security.max_upload_file_bytes
+                            },
+                            max_upload_files: if registry.security.max_upload_files
+                                != default_sec.max_upload_files
+                            {
+                                registry.security.max_upload_files
+                            } else {
+                                config.security.max_upload_files
+                            },
+                            max_upload_total_bytes: if registry.security.max_upload_total_bytes
+                                != default_sec.max_upload_total_bytes
+                            {
+                                registry.security.max_upload_total_bytes
+                            } else {
+                                config.security.max_upload_total_bytes
+                            },
                         };
                         compiled.set_security(effective_security);
                         if !config.transactional_mutations && registry.transactional_mutations {
@@ -266,6 +313,14 @@ impl GraphQLService {
     pub fn with_response_creator(mut self, creator: Arc<dyn CreatesResponse>) -> Self {
         self.response_creator = creator;
         self
+    }
+
+    /// Returns the active [`SecurityConfig`] for this service.
+    #[must_use]
+    pub fn security(&self) -> SecurityConfig {
+        self.schema()
+            .map(|s| s.security().clone())
+            .unwrap_or_default()
     }
 
     /// Returns a reference to the compiled schema when available.
@@ -511,6 +566,14 @@ impl GraphQLController {
         let result = if is_multipart(&parts.headers) {
             let axum_req = AxumRequest::from_parts(parts, body);
             Self::execute_multipart_post(service, axum_req, &mut ctx_req).await
+        } else if !is_supported_json_content_type(&parts.headers) {
+            json_axum_response(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                HeaderMap::new(),
+                &request_error_json(
+                    "Unsupported Content-Type. Expected `application/json`, `application/graphql+json`, or `multipart/form-data`.",
+                ),
+            )
         } else {
             Self::execute_json_post(service, body, ctx_req).await
         };
@@ -528,9 +591,26 @@ impl GraphQLController {
         body: Body,
         ctx_req: ContextRequest,
     ) -> axum::response::Response {
-        let bytes = match axum::body::to_bytes(body, MAX_JSON_BODY_BYTES).await {
+        let sec = service.security();
+        let max_body = if sec.max_body_bytes > 0 {
+            sec.max_body_bytes
+        } else {
+            MAX_JSON_BODY_BYTES
+        };
+
+        let bytes = match axum::body::to_bytes(body, max_body).await {
             Ok(b) => b,
             Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("length limit exceeded") {
+                    return json_axum_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        HeaderMap::new(),
+                        &request_error_json(format!(
+                            "GraphQL request body exceeds maximum allowed size of {max_body} bytes."
+                        )),
+                    );
+                }
                 return bad_request_json(format!("Failed to read GraphQL request body: {err}"));
             }
         };
@@ -550,6 +630,13 @@ impl GraphQLController {
         request: AxumRequest,
         ctx_req: &mut ContextRequest,
     ) -> axum::response::Response {
+        let sec = service.security();
+        let max_body = if sec.max_body_bytes > 0 {
+            sec.max_body_bytes
+        } else {
+            MAX_JSON_BODY_BYTES
+        };
+
         let mut multipart = match Multipart::from_request(request, &()).await {
             Ok(mp) => mp,
             Err(err) => {
@@ -560,9 +647,10 @@ impl GraphQLController {
         let mut operations_raw: Option<String> = None;
         let mut map_raw: Option<String> = None;
         let mut files: BTreeMap<String, UploadedPart> = BTreeMap::new();
+        let mut total_upload_bytes: usize = 0;
 
         loop {
-            let field = match multipart.next_field().await {
+            let mut field = match multipart.next_field().await {
                 Ok(Some(f)) => f,
                 Ok(None) => break,
                 Err(err) => {
@@ -576,17 +664,77 @@ impl GraphQLController {
             let filename = field.file_name().map(str::to_owned);
             let content_type = field.content_type().map(str::to_owned);
 
-            let bytes = match field.bytes().await {
-                Ok(b) => b,
-                Err(err) => {
+            let is_meta_field = filename.is_none() && (name == "operations" || name == "map");
+            if !is_meta_field {
+                if files.contains_key(&name) {
                     return bad_request_json(format!(
-                        "Failed to read multipart field `{name}`: {err}"
+                        "Duplicate multipart file part `{name}`."
                     ));
                 }
+                if sec.max_upload_files > 0 && files.len() >= sec.max_upload_files {
+                    return json_axum_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        HeaderMap::new(),
+                        &request_error_json(format!(
+                            "Multipart upload file count exceeds maximum of {} files.",
+                            sec.max_upload_files
+                        )),
+                    );
+                }
+            }
+
+            let field_cap = if is_meta_field {
+                max_body
+            } else if sec.max_upload_file_bytes > 0 {
+                sec.max_upload_file_bytes
+            } else {
+                usize::MAX
             };
 
+            let mut bytes = Vec::new();
+            loop {
+                match field.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let next_len = bytes.len().saturating_add(chunk.len());
+                        if next_len > field_cap {
+                            return json_axum_response(
+                                StatusCode::PAYLOAD_TOO_LARGE,
+                                HeaderMap::new(),
+                                &request_error_json(format!(
+                                    "Multipart field `{name}` exceeds maximum allowed size of {field_cap} bytes."
+                                )),
+                            );
+                        }
+                        if !is_meta_field && sec.max_upload_total_bytes > 0 {
+                            let next_total = total_upload_bytes.saturating_add(chunk.len());
+                            if next_total > sec.max_upload_total_bytes {
+                                return json_axum_response(
+                                    StatusCode::PAYLOAD_TOO_LARGE,
+                                    HeaderMap::new(),
+                                    &request_error_json(format!(
+                                        "Combined multipart upload size exceeds maximum of {} bytes.",
+                                        sec.max_upload_total_bytes
+                                    )),
+                                );
+                            }
+                            total_upload_bytes = next_total;
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        return bad_request_json(format!(
+                            "Failed to read multipart field `{name}`: {err}"
+                        ));
+                    }
+                }
+            }
+
             if name == "operations" && filename.is_none() {
-                let text = match String::from_utf8(bytes.to_vec()) {
+                if operations_raw.is_some() {
+                    return bad_request_json("Duplicate multipart `operations` field.");
+                }
+                let text = match String::from_utf8(bytes) {
                     Ok(s) => s,
                     Err(err) => {
                         return bad_request_json(format!(
@@ -596,7 +744,10 @@ impl GraphQLController {
                 };
                 operations_raw = Some(text);
             } else if name == "map" && filename.is_none() {
-                let text = match String::from_utf8(bytes.to_vec()) {
+                if map_raw.is_some() {
+                    return bad_request_json("Duplicate multipart `map` field.");
+                }
+                let text = match String::from_utf8(bytes) {
                     Ok(s) => s,
                     Err(err) => {
                         return bad_request_json(format!(
@@ -611,7 +762,7 @@ impl GraphQLController {
                     UploadedPart {
                         filename,
                         content_type,
-                        bytes: bytes.to_vec(),
+                        bytes,
                     },
                 );
             }
@@ -627,6 +778,7 @@ impl GraphQLController {
                 return bad_request_json(format!("Invalid multipart `operations` JSON: {err}"));
             }
         };
+        let is_batch_ops = operations_json.is_array();
 
         if let Some(map_str) = map_raw {
             let map_val: JsonValue = match serde_json::from_str(&map_str) {
@@ -657,6 +809,12 @@ impl GraphQLController {
                             "Multipart `map` path under `{part_key}` must be a string."
                         ));
                     };
+
+                    if !is_valid_upload_map_path(path_str, is_batch_ops) {
+                        return bad_request_json(format!(
+                            "Invalid multipart `map` path `{path_str}`: must target `variables.*`."
+                        ));
+                    }
 
                     let descriptor = json!({
                         "__upload__": true,
@@ -863,6 +1021,11 @@ async fn execute_payload(
             }
         }
         GraphQLRequestPayload::Batch(batch_reqs) => {
+            if batch_reqs.is_empty() {
+                return bad_request_json(
+                    "Batched GraphQL request must contain at least one operation.",
+                );
+            }
             let count = batch_reqs.len();
             let _ = dispatch(StartOperationOrOperations {
                 is_batch: true,
@@ -1018,6 +1181,37 @@ fn is_multipart(headers: &HeaderMap) -> bool {
         .is_some_and(|media| media.trim().eq_ignore_ascii_case("multipart/form-data"))
 }
 
+fn is_supported_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(header::CONTENT_TYPE) else {
+        return true;
+    };
+    let Ok(ct) = raw.to_str() else {
+        return false;
+    };
+    let media = ct.split(';').next().unwrap_or("").trim();
+    media.is_empty()
+        || media.eq_ignore_ascii_case("application/json")
+        || media.eq_ignore_ascii_case("application/graphql+json")
+        || media.eq_ignore_ascii_case("application/graphql-response+json")
+}
+
+fn is_valid_upload_map_path(path: &str, is_batch: bool) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let segments: Vec<&str> = path.split('.').collect();
+    if segments.iter().any(|s| s.is_empty() || *s == ".." || *s == ".") {
+        return false;
+    }
+    if is_batch {
+        segments.len() >= 3
+            && segments[0].parse::<usize>().is_ok()
+            && segments[1] == "variables"
+    } else {
+        segments.len() >= 2 && segments[0] == "variables"
+    }
+}
+
 fn is_mutation_operation(
     service: &GraphQLService,
     query: &str,
@@ -1063,6 +1257,9 @@ fn set_json_path(root: &mut JsonValue, segments: &[&str], value: JsonValue) -> b
     match root {
         JsonValue::Object(map) => {
             if tail.is_empty() {
+                if !map.contains_key(*head) {
+                    return false;
+                }
                 map.insert((*head).to_owned(), value);
                 return true;
             }

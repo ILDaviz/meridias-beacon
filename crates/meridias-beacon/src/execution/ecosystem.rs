@@ -584,11 +584,12 @@ impl OperationTraceHandle {
     pub(crate) fn start(schema: &ExecutableSchema, context: &dyn GraphQLContext) -> Self {
         let config = schema.tracing_config().clone();
         let explicit_driver = schema.tracing_driver().cloned();
-        let has_ftv1_header = context
-            .request_headers()
-            .and_then(|h| h.get(FEDERATED_TRACING_HEADER))
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case(FEDERATED_TRACING_HEADER_VALUE));
+        let has_ftv1_header = (config.allow_ftv1_header || config.enabled)
+            && context
+                .request_headers()
+                .and_then(|h| h.get(FEDERATED_TRACING_HEADER))
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case(FEDERATED_TRACING_HEADER_VALUE));
         let trace_all = config.enabled || explicit_driver.is_some() || has_ftv1_header;
 
         Self {

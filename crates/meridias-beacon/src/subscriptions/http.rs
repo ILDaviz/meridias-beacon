@@ -3,13 +3,18 @@
 //! - `POST /graphql/subscriptions/webhook`
 //! - `GET /graphql/subscriptions/sse/{channel}`
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use axum::body::Body;
 use axum::extract::{Path, Request as AxumRequest};
-use http::{StatusCode, header};
+use http::{HeaderMap, StatusCode, header};
 use laravel::container::{Inject, Registrar};
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 
+use crate::http::AttemptedAuth;
+
+use super::broadcasters::verify_pusher_webhook_signature;
 use super::registry::SubscriptionService;
 
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -39,6 +44,7 @@ impl SubscriptionController {
         service: Inject<SubscriptionService>,
         request: AxumRequest,
     ) -> axum::response::Response {
+        let requester_user_id = extract_requester_user_id(request.headers(), request.extensions());
         let content_type = request
             .headers()
             .get(header::CONTENT_TYPE)
@@ -71,6 +77,20 @@ impl SubscriptionController {
             );
         };
 
+        if let Some(req_uid) = requester_user_id
+            && let Ok(Some(sub)) = service
+                .storage()
+                .subscriber_by_channel(&auth_req.channel_name)
+                .await
+            && let Some(owner_uid) = subscriber_user_id(&sub)
+            && owner_uid != req_uid
+        {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "Subscription channel belongs to a different user." }),
+            );
+        }
+
         match service
             .authorizer()
             .authorize_channel(&auth_req.channel_name, auth_req.socket_id.as_deref())
@@ -84,11 +104,13 @@ impl SubscriptionController {
         }
     }
 
-    /// Handles `POST /graphql/subscriptions/webhook` (evicts vacated channels from storage).
+    /// Handles `POST /graphql/subscriptions/webhook` (evicts vacated channels from storage),
+    /// validating HMAC-SHA256 webhook signatures and replay timestamps when configured or provided.
     pub async fn webhook(
         service: Inject<SubscriptionService>,
         request: AxumRequest,
     ) -> axum::response::Response {
+        let headers = request.headers().clone();
         let bytes = match axum::body::to_bytes(request.into_body(), MAX_BODY_BYTES).await {
             Ok(b) => b,
             Err(err) => {
@@ -99,6 +121,41 @@ impl SubscriptionController {
             }
         };
 
+        let sig_header = header_str(&headers, "x-pusher-signature");
+        let key_header = header_str(&headers, "x-pusher-key");
+        let cfg = service.config();
+        let must_verify =
+            cfg.verify_webhook_signature || cfg.webhook_secret.is_some() || sig_header.is_some();
+
+        if must_verify {
+            let Some(sig) = sig_header else {
+                return json_response(
+                    StatusCode::UNAUTHORIZED,
+                    &json!({ "error": "Missing `X-Pusher-Signature` webhook header." }),
+                );
+            };
+            let Some((expected_key, secret)) = resolve_webhook_credentials(&service) else {
+                return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "error": "Webhook signature verification enabled without configured secret." }),
+                );
+            };
+            if let (Some(incoming_key), Some(expected)) = (key_header, expected_key)
+                && incoming_key != expected
+            {
+                return json_response(
+                    StatusCode::UNAUTHORIZED,
+                    &json!({ "error": "Invalid webhook key." }),
+                );
+            }
+            if !verify_pusher_webhook_signature(&secret, &bytes, sig) {
+                return json_response(
+                    StatusCode::UNAUTHORIZED,
+                    &json!({ "error": "Invalid webhook HMAC signature." }),
+                );
+            }
+        }
+
         let payload: JsonValue = match serde_json::from_slice(&bytes) {
             Ok(v) => v,
             Err(err) => {
@@ -108,6 +165,22 @@ impl SubscriptionController {
                 );
             }
         };
+
+        if must_verify
+            && let Some(max_age_secs) = cfg.webhook_max_age_secs
+            && let Some(time_ms) = payload.get("time_ms").and_then(JsonValue::as_u64)
+        {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            let diff_secs = now_ms.abs_diff(time_ms) / 1000;
+            if diff_secs > max_age_secs {
+                return json_response(
+                    StatusCode::UNAUTHORIZED,
+                    &json!({ "error": "Webhook timestamp is outside the allowed replay window." }),
+                );
+            }
+        }
 
         let driver = match service.drivers().driver(None) {
             Ok(d) => d,
@@ -151,9 +224,11 @@ impl SubscriptionController {
     pub async fn sse(
         service: Inject<SubscriptionService>,
         Path(channel): Path<String>,
+        request: AxumRequest,
     ) -> axum::response::Response {
-        match service.storage().subscriber_by_channel(&channel).await {
-            Ok(Some(_)) => {}
+        let requester_user_id = extract_requester_user_id(request.headers(), request.extensions());
+        let subscriber = match service.storage().subscriber_by_channel(&channel).await {
+            Ok(Some(sub)) => sub,
             Ok(None) => {
                 return json_response(
                     StatusCode::NOT_FOUND,
@@ -166,6 +241,16 @@ impl SubscriptionController {
                     &json!({ "error": err.to_string() }),
                 );
             }
+        };
+
+        if let Some(req_uid) = requester_user_id
+            && let Some(owner_uid) = subscriber_user_id(&subscriber)
+            && owner_uid != req_uid
+        {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "Subscription channel belongs to a different user." }),
+            );
         }
 
         let events = service.drivers().echo().drain_channel_events(&channel);
@@ -220,6 +305,53 @@ impl SubscriptionRouter {
             route.get(&sse_uri, SubscriptionController::sse);
         });
     }
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+fn extract_requester_user_id(
+    headers: &HeaderMap,
+    extensions: &http::Extensions,
+) -> Option<String> {
+    if let Some(auth) = extensions.get::<AttemptedAuth>()
+        && !auth.authenticated
+    {
+        return None;
+    }
+    headers
+        .get("x-user-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn subscriber_user_id(sub: &super::subscription::Subscriber) -> Option<String> {
+    sub.restore_context()
+        .ok()
+        .and_then(|ctx| ctx.user_id().map(str::trim).map(str::to_owned))
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_webhook_credentials(service: &SubscriptionService) -> Option<(Option<String>, String)> {
+    if let Some(secret) = &service.config().webhook_secret {
+        return Some((None, secret.clone()));
+    }
+    let driver = service.drivers().default_driver_name();
+    if driver == "pusher" {
+        let pusher = service.drivers().pusher();
+        return Some((
+            Some(pusher.settings_key().to_owned()),
+            pusher.settings_secret().to_owned(),
+        ));
+    }
+    let reverb = service.drivers().reverb();
+    Some((
+        Some(reverb.settings().key.clone()),
+        reverb.settings().secret.clone(),
+    ))
 }
 
 fn json_response(status: StatusCode, body: &JsonValue) -> axum::response::Response {
