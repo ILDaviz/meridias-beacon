@@ -494,6 +494,20 @@ pub async fn execute_queued_async_mutation(
         .then(crate::orm::BatchLoaderRegistry::new);
 
     let empty_vars = JsonMap::new();
+    let effective_ctx: Arc<dyn GraphQLContext>;
+    let worker_context = if context.request_headers().is_none()
+        && let Some(ref auth_user) = pre_auth.auth_user
+        && (context.authenticated_user().is_none() || context.user_id().is_none())
+    {
+        effective_ctx = Arc::new(crate::execution::context::AuthenticatedContextWrapper::new(
+            Arc::clone(&context),
+            auth_user.clone(),
+        ));
+        &effective_ctx
+    } else {
+        &context
+    };
+
     execute_resolved_field_pipeline(FieldPipelineParams {
         schema,
         parent_selection_ty: &rt_named,
@@ -505,7 +519,7 @@ pub async fn execute_queued_async_mutation(
         args: args_map,
         query_auth: pre_auth.query_auth,
         pre_auth_user: pre_auth.auth_user.as_ref(),
-        context: &context,
+        context: worker_context,
         field_path: &path,
         #[cfg(feature = "database")]
         batch_registry: batch_registry.as_ref(),

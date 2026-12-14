@@ -478,6 +478,9 @@ impl ResolverProvider {
             });
             provider.resolvers.insert(name.clone(), wrapped);
         }
+        for (name, resolver) in &registry.field_resolvers {
+            provider.resolvers.insert(name.clone(), Arc::clone(resolver));
+        }
         provider
     }
 
@@ -524,6 +527,68 @@ impl ResolverProvider {
 #[must_use]
 pub fn context_user<U: 'static>(ctx: &dyn GraphQLContext) -> Option<&U> {
     ctx.user().and_then(|any| any.downcast_ref::<U>())
+}
+
+/// Context wrapper overlaying an [`AuthenticatedUser`] onto an existing [`GraphQLContext`]
+/// when field-level guards (`@guard`, `@auth`, `@whereAuth`, `@can*`, `@cache(private: true)`)
+/// authenticate lazily during execution.
+#[derive(Debug)]
+pub(crate) struct AuthenticatedContextWrapper {
+    inner: Arc<dyn GraphQLContext>,
+    auth_user: AuthenticatedUser,
+}
+
+impl AuthenticatedContextWrapper {
+    #[must_use]
+    pub(crate) fn new(inner: Arc<dyn GraphQLContext>, auth_user: AuthenticatedUser) -> Self {
+        Self { inner, auth_user }
+    }
+}
+
+impl GraphQLContext for AuthenticatedContextWrapper {
+    fn user_id(&self) -> Option<&str> {
+        Some(self.auth_user.id.as_str())
+    }
+
+    fn user(&self) -> Option<&(dyn Any + Send + Sync)> {
+        Some(&self.auth_user)
+    }
+
+    fn auth_guard(&self) -> Option<&str> {
+        if self.auth_user.guard.is_empty() {
+            self.inner.auth_guard()
+        } else {
+            Some(self.auth_user.guard.as_str())
+        }
+    }
+
+    fn request_headers(&self) -> Option<&HeaderMap> {
+        self.inner.request_headers()
+    }
+
+    fn request_method(&self) -> Option<&str> {
+        self.inner.request_method()
+    }
+
+    fn request_uri(&self) -> Option<&str> {
+        self.inner.request_uri()
+    }
+
+    fn uploads(&self) -> &BTreeMap<String, UploadedPart> {
+        self.inner.uploads()
+    }
+
+    fn attributes(&self) -> &BTreeMap<String, JsonValue> {
+        self.inner.attributes()
+    }
+
+    fn attribute(&self, key: &str) -> Option<&JsonValue> {
+        self.inner.attribute(key)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self.inner.as_any()
+    }
 }
 
 /// Ensures [`MeridiasBeaconError`] is reported cleanly when a context user is required.

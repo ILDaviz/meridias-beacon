@@ -47,7 +47,7 @@ Use `MeridiasBeaconConfig::production()` as the baseline for production deployme
 ## 4. Operational Guarantees, Consistency & Multi-Instance Limitations
 
 1. **Cargo Feature Composition (`database`, `search`, `full`)**:
-   - Enabling `database`, `search`, or `full` activates upstream `laravel-rust-database`, which requires at least one concrete database driver feature (`database-sqlite`, `database-postgres`, or `database-mysql`) to compile. Always pair `database`, `search`, or `full` with the target database driver feature(s) (or `--all-features` during workspace checks).
+   - Enabling `database`, `search`, or `full` activates upstream `laravel-rust-database` (`0.3.0`), which requires at least one concrete database driver feature (`database-sqlite`, `database-postgres`, or `database-mysql`) to compile. Always pair `database`, `search`, or `full` with the target database driver feature(s) (or `--all-features` during workspace checks).
 2. **In-Memory Fallback Stores vs. Multi-Instance Deployments**:
    - The built-in in-memory query cache, `@cache` store, and `@throttle` state are **process-local**. For horizontal scaling across multiple workers/pods, configure shared Redis / `laravel-rust` cache and rate-limit stores; otherwise per-instance limits multiply by replica count and cache invalidations (`@cacheTags`) remain local.
 3. **Transactions, Events & Async Mutations**:

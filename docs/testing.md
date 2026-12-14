@@ -138,3 +138,5 @@ Clear file-based `ASTCache` artifacts before/after tests using `RefreshesSchemaC
 ## Testing with SQLite In-Memory & `QueryCounter`
 
 Configure tests with `("DB_CONNECTION", "sqlite")` and `("DATABASE_URL", "sqlite::memory:")` for fast, zero-external-service test runs. When testing custom relation batching or verifying anti-N+1 behavior, inspect SQL query counts with `meridias_beacon::orm::QueryCounter`.
+
+> **Concurrent SQLite tests**: Plain `sqlite::memory:` creates an isolated database per pooled connection, so concurrent tasks opening additional connections can fail with `no such table`. For concurrent or multi-worker SQLite load tests, use a temporary file URL (`sqlite:///path/to/test.sqlite?mode=rwc`) or shared-cache / single-connection pool settings.

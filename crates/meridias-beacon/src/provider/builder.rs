@@ -872,4 +872,23 @@ impl MeridiasBeaconServiceProvider {
         );
         self
     }
+
+    /// Explicitly registers (or overrides) a context-aware async field resolver receiving
+    /// the parent [`ResolvedValue`] and [`ResolveInfo`](crate::execution::ResolveInfo).
+    #[must_use]
+    pub fn register_field_resolver<F, Fut>(
+        mut self,
+        name: impl Into<String>,
+        resolver: F,
+    ) -> Self
+    where
+        F: Fn(ResolvedValue, crate::execution::ResolveInfo) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<ResolvedValue>> + Send + 'static,
+    {
+        self.field_resolvers.insert(
+            name.into(),
+            Arc::new(move |root, info| Box::pin(resolver(root, info))),
+        );
+        self
+    }
 }

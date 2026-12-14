@@ -134,7 +134,8 @@ fn stitch_file(
 
 fn parse_import_line(line: &str) -> Option<&str> {
     let trimmed = line.trim();
-    let rest = trimmed.strip_prefix("#import")?;
+    let after_hash = trimmed.strip_prefix('#')?.trim_start();
+    let rest = after_hash.strip_prefix("import")?;
     if !rest.is_empty() && !rest.starts_with(|c: char| c.is_whitespace() || c == '"' || c == '\'') {
         return None;
     }

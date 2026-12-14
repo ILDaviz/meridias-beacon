@@ -277,7 +277,7 @@ impl ASTCache {
 }
 
 fn map_laravel_err(err: laravel::Error) -> MeridiasBeaconError {
-    MeridiasBeaconError::Execution(err.to_string())
+    MeridiasBeaconError::internal(err.to_string())
 }
 
 fn read_file_cache(path: &Path) -> Result<Option<CachedAST>> {

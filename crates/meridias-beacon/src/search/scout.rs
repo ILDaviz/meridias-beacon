@@ -341,7 +341,7 @@ where
             builder = builder.options(opts);
         }
         let rows = builder.get().await.map_err(|err| {
-            MeridiasBeaconError::Execution(format!("`laravel::search` query failed: {err}"))
+            MeridiasBeaconError::internal(format!("`laravel::search` query failed: {err}"))
         })?;
         let mut items = Vec::with_capacity(rows.len());
         for row in rows {

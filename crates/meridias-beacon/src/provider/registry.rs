@@ -177,6 +177,8 @@ pub struct MeridiasBeaconRegistry {
     pub event_dispatchers: BTreeMap<String, EventDispatcherFn>,
     /// Registered resolvers keyed by exact name.
     pub resolvers: BTreeMap<String, ResolverCallback>,
+    /// Context-aware field resolvers receiving parent value and [`ResolveInfo`](crate::execution::ResolveInfo).
+    pub field_resolvers: BTreeMap<String, crate::execution::FieldResolverFn>,
     /// Registered validators keyed by exact name (from `inventory` or `register_validator`).
     pub validators: BTreeMap<String, ComponentEntry>,
     /// Explicitly registered [`Validator`] instances keyed by exact name.
@@ -291,6 +293,7 @@ impl Default for MeridiasBeaconRegistry {
             type_resolvers: BTreeMap::new(),
             event_dispatchers: BTreeMap::new(),
             resolvers: BTreeMap::new(),
+            field_resolvers: BTreeMap::new(),
             validators: BTreeMap::new(),
             validator_instances: BTreeMap::new(),
             complexity_resolvers: BTreeMap::new(),
@@ -365,6 +368,10 @@ impl fmt::Debug for MeridiasBeaconRegistry {
                 &self.event_dispatchers.keys().collect::<Vec<_>>(),
             )
             .field("resolvers", &self.resolvers.keys().collect::<Vec<_>>())
+            .field(
+                "field_resolvers",
+                &self.field_resolvers.keys().collect::<Vec<_>>(),
+            )
             .field("validators", &self.validators.keys().collect::<Vec<_>>())
             .field(
                 "validator_instances",

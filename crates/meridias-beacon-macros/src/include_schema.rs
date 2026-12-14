@@ -146,7 +146,8 @@ impl Stitcher {
 
 fn parse_import_directive(line: &str) -> Option<String> {
     let trimmed = line.trim();
-    let rest = trimmed.strip_prefix("#import")?;
+    let after_hash = trimmed.strip_prefix('#')?.trim_start();
+    let rest = after_hash.strip_prefix("import")?;
     if !rest.is_empty() && !rest.chars().next().is_some_and(char::is_whitespace) {
         return None;
     }
@@ -217,8 +218,11 @@ fn resolve_import_targets(
 }
 
 fn validate_sdl(stitched_sdl: &str, entry_name: &str) -> Result<(), String> {
-    let schema = Schema::builder()
-        .parse(DEFAULT_SCHEMA, "default-schema.graphql")
+    let mut builder = Schema::builder().parse(DEFAULT_SCHEMA, "default-schema.graphql");
+    // Allow `@whereConditions` / `@whereHasConditions` / `@orderBy` `_` placeholders
+    // that are expanded at runtime by `SchemaBuilder`.
+    builder = builder.parse("scalar _\n", "placeholders.graphql");
+    let schema = builder
         .parse(stitched_sdl, entry_name)
         .build()
         .map_err(|with_errs| format_diagnostics(&with_errs.errors))?;
@@ -456,5 +460,24 @@ mod tests {
             err.contains("line ") && err.contains("column ") && err.contains("MissingType"),
             "expected line/column diagnostics mentioning MissingType, got: {err}"
         );
+    }
+
+    #[test]
+    fn supports_hash_space_import_and_where_order_placeholders() {
+        let fixtures = TempFixtures::new(&[
+            ("types.graphql", "type Item { id: ID! title: String! }\n"),
+            (
+                "schema.graphql",
+                "# import types.graphql\ntype Query {\n    items(where: _ @whereConditions(columns: [\"id\"]), orderBy: _ @orderBy(columns: [\"id\"])): [Item!]! @all\n}\n",
+            ),
+        ]);
+        let entry = fixtures.path("schema.graphql");
+        let mut stitcher = Stitcher::default();
+        let sdl = stitcher
+            .stitch_entry(&entry)
+            .expect("# import with whitespace should stitch cleanly");
+        assert!(sdl.contains("type Item"));
+        validate_sdl(&sdl, &display_path(&entry))
+            .expect("placeholder `_` schema should pass static validation");
     }
 }

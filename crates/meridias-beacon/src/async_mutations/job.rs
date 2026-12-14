@@ -376,7 +376,7 @@ impl AsyncMutation {
 
         pending
             .await
-            .map_err(|err| MeridiasBeaconError::Execution(format!("failed to dispatch @async job: {err}")))
+            .map_err(|err| MeridiasBeaconError::internal(format!("failed to dispatch @async job: {err}")))
     }
 }
 

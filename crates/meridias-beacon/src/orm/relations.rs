@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use laravel::Application;
-use laravel::db::{AnyRow, DatabaseManager, FromRow, QueryInfo};
+use laravel::db::{DatabaseManager, FromRow, QueryInfo, Row};
 use serde_json::Value as JsonValue;
 
 use crate::error::Result;
@@ -475,7 +475,7 @@ pub(crate) struct DynamicRow {
 }
 
 impl FromRow for DynamicRow {
-    fn from_row(row: &AnyRow) -> laravel::Result<Self> {
+    fn from_row(row: &Row) -> laravel::Result<Self> {
         let mut columns = BTreeMap::new();
         for name in row.column_names() {
             let val = decode_any_column(row, name);
@@ -485,7 +485,7 @@ impl FromRow for DynamicRow {
     }
 }
 
-fn decode_any_column(row: &AnyRow, name: &str) -> JsonValue {
+fn decode_any_column(row: &Row, name: &str) -> JsonValue {
     if let Ok(v) = row.try_get::<Option<i64>>(name) {
         return v.map_or(JsonValue::Null, JsonValue::from);
     }

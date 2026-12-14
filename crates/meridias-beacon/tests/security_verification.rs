@@ -35,7 +35,7 @@ use meridias_beacon::execution::{
 };
 use meridias_beacon::provider::MeridiasBeaconServiceProvider;
 use meridias_beacon::scalars::UploadedFile;
-use meridias_beacon::testing::MakesGraphQLRequests;
+use meridias_beacon::testing::{GraphQLTestResponseExt, MakesGraphQLRequests};
 use meridias_beacon::where_conditions::WhereConditionsDirectiveConfig;
 use serde_json::{Value as JsonValue, json};
 
@@ -996,3 +996,201 @@ async fn sic_34_tracing_disallows_on_demand_ftv1_when_configured() {
     assert!(resp.errors.is_empty());
     assert!(resp.extensions.get("ftv1").is_none());
 }
+
+#[tokio::test]
+async fn prob_06_private_cache_without_guard_runs_lazy_guard_and_isolates_users() {
+    use meridias_beacon::auth::AuthenticatedUser;
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|p| {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_cb = Arc::clone(&calls);
+            p.add(
+                MeridiasBeaconServiceProvider::new()
+                    .schema_sdl(
+                        r#"
+                        type Query {
+                            secretBanner: String! @cache(private: true, maxAge: 60)
+                        }
+                        "#,
+                    )
+                    .guards(vec!["hdr".to_owned()])
+                    .register_guard_fn("hdr", |ctx| {
+                        let uid = ctx
+                            .request_headers()
+                            .and_then(|h| h.get("x-user-id"))
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        Box::pin(async move {
+                            Ok(uid.map(|id| AuthenticatedUser::from_id(id, "hdr")))
+                        })
+                    })
+                    .register_resolver("Query.secretBanner", move |_| {
+                        let calls = Arc::clone(&calls_cb);
+                        async move {
+                            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                            Ok(json!(format!("v:{n}")))
+                        }
+                    }),
+            );
+        })
+        .create();
+    app.boot().await.expect("boot app");
+
+    let g1 = app.graphql("{ secretBanner }").await;
+    g1.assert_graphql_ok();
+    assert_eq!(g1.graphql_data()["secretBanner"], json!("v:1"));
+
+    let u10_first = app
+        .graphql("{ secretBanner }")
+        .header("x-user-id", "10")
+        .await;
+    u10_first.assert_graphql_ok();
+    assert_eq!(u10_first.graphql_data()["secretBanner"], json!("v:2"));
+
+    let u20_first = app
+        .graphql("{ secretBanner }")
+        .header("x-user-id", "20")
+        .await;
+    u20_first.assert_graphql_ok();
+    assert_eq!(u20_first.graphql_data()["secretBanner"], json!("v:3"));
+
+    let u10_second = app
+        .graphql("{ secretBanner }")
+        .header("x-user-id", "10")
+        .await;
+    u10_second.assert_graphql_ok();
+    assert_eq!(u10_second.graphql_data()["secretBanner"], json!("v:2"));
+
+    let g2 = app.graphql("{ secretBanner }").await;
+    g2.assert_graphql_ok();
+    assert_eq!(g2.graphql_data()["secretBanner"], json!("v:1"));
+}
+
+#[cfg(feature = "async-mutations")]
+#[tokio::test]
+async fn prob_05_guard_async_mutation_drains_after_http_enqueue() {
+    use meridias_beacon::async_mutations::AsyncMutationQueue;
+    use meridias_beacon::auth::AuthenticatedUser;
+
+    let executed_actors = Arc::new(std::sync::Mutex::new(Vec::<JsonValue>::new()));
+    let executed_actors_cb = Arc::clone(&executed_actors);
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|p| {
+            p.add(
+                MeridiasBeaconServiceProvider::new()
+                    .schema_sdl(
+                        r#"
+                        type Query { ping: String }
+                        type Mutation {
+                            runJob(label: String!, actor: Int): Boolean!
+                                @guard
+                                @inject(context: "user.id", name: "actor")
+                                @async
+                        }
+                        "#,
+                    )
+                    .guards(vec!["hdr".to_owned()])
+                    .register_guard_fn("hdr", |ctx| {
+                        let uid = ctx
+                            .request_headers()
+                            .and_then(|h| h.get("x-user-id"))
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        Box::pin(async move {
+                            Ok(uid.map(|id| AuthenticatedUser::from_id(id, "hdr")))
+                        })
+                    })
+                    .register_resolver("Mutation.runJob", move |args| {
+                        let executed_actors = Arc::clone(&executed_actors_cb);
+                        async move {
+                            executed_actors.lock().unwrap().push(args["actor"].clone());
+                            Ok(json!(true))
+                        }
+                    }),
+            );
+        })
+        .create();
+    app.boot().await.expect("boot app");
+
+    let unauth = app
+        .graphql(r#"mutation { runJob(label: "unauth") }"#)
+        .await;
+    unauth.assert_graphql_error_category("authentication");
+
+    let enqueued = app
+        .graphql(r#"mutation { runJob(label: "ok") }"#)
+        .header("x-user-id", "42")
+        .await;
+    enqueued.assert_graphql_ok();
+    assert_eq!(enqueued.graphql_data()["runJob"], json!(true));
+
+    let queue = app.resolve::<AsyncMutationQueue>().await;
+    let records = app
+        .scope(|| async { queue.drain().await })
+        .await
+        .expect("drain queued @guard @async mutation");
+    assert_eq!(records.len(), 1);
+    assert_eq!(executed_actors.lock().unwrap().as_slice(), &[json!(42)]);
+}
+
+#[cfg(feature = "database")]
+#[tokio::test]
+async fn prob_03_find_and_first_db_errors_redact_sql_when_debug_disabled() {
+    use laravel::model::model;
+
+    #[meridias_beacon::model]
+    #[model(table = "missing_secret_items")]
+    pub struct MissingSecretItem {
+        pub id: i64,
+        pub title: String,
+    }
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("BEACON_DEBUG", "0"),
+        ])
+        .with_providers(|p| {
+            p.add(
+                MeridiasBeaconServiceProvider::new()
+                    .schema_sdl(
+                        r#"
+                        type MissingSecretItem @model(class: "MissingSecretItem") {
+                            id: ID!
+                            title: String!
+                        }
+                        type Query {
+                            findMissing(id: ID! @eq): MissingSecretItem @find(model: "MissingSecretItem")
+                            firstMissing: MissingSecretItem @first(model: "MissingSecretItem")
+                        }
+                        "#,
+                    )
+                    .register_model::<MissingSecretItem>(),
+            );
+        })
+        .create();
+    app.boot().await.expect("boot app");
+
+    for query in [
+        "{ findMissing(id: 1) { id title } }",
+        "{ firstMissing { id title } }",
+    ] {
+        let resp = app.graphql(query).await;
+        let errs = resp.graphql_errors();
+        assert_eq!(errs.len(), 1, "expected 1 error for {query}: {errs:?}");
+        assert_eq!(errs[0]["message"], json!("Internal server error"));
+        assert_eq!(errs[0]["extensions"]["category"], json!("internal"));
+        let raw = resp.text();
+        assert!(
+            !raw.contains("missing_secret_items") && !raw.contains("SELECT"),
+            "SQL details leaked in error response: {raw}"
+        );
+    }
+}
+

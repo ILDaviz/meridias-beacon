@@ -556,7 +556,7 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
         let row: Option<M> = query
             .first()
             .await
-            .map_err(|err| MeridiasBeaconError::Execution(format!("Database query failed: {err}")))?;
+            .map_err(|err| MeridiasBeaconError::internal(format!("Database query failed: {err}")))?;
 
         Ok(row.map(|r| Arc::new(r) as Arc<dyn GraphQLObject>))
     }
@@ -592,7 +592,7 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
         let mut rows: Vec<M> = query
             .get()
             .await
-            .map_err(|err| MeridiasBeaconError::Execution(format!("Database query failed: {err}")))?;
+            .map_err(|err| MeridiasBeaconError::internal(format!("Database query failed: {err}")))?;
 
         match rows.len() {
             0 => {

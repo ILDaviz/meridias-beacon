@@ -370,6 +370,11 @@ impl GuardRegistry {
                 if let Some(user) = guard.authenticate(ctx).await? {
                     return Ok(Some(user));
                 }
+                if ctx.request_headers().is_none()
+                    && let Some(user) = ContextAuthGuard::new(name.clone()).authenticate(ctx).await?
+                {
+                    return Ok(Some(user));
+                }
             } else {
                 let fallback = ContextAuthGuard::new(name.clone());
                 if let Some(user) = fallback.authenticate(ctx).await? {

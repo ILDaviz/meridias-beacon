@@ -14,7 +14,9 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::ast::ASTHelper;
 use crate::cache_control::CacheControl;
-use crate::directives::arguments::InjectDirective;
+use crate::directives::arguments::{
+    InjectDirective, coerce_injected_scalar_value, resolve_injected_target_type_name,
+};
 use crate::directives::types::{
     DeprecatedDirective, DeprecatedKind, DeprecatedUsage, InterfaceDirective, UnionDirective,
 };
@@ -36,7 +38,7 @@ use crate::execution::auth_cache::{
     PrepareFieldCacheParams, apply_cache_control_for_cached_selection, apply_field_cache_control,
     apply_type_cache_control, enforce_pre_resolution_auth, prepare_field_cache, store_cached_field,
 };
-use crate::execution::context::GraphQLContext;
+use crate::execution::context::{AuthenticatedContextWrapper, GraphQLContext};
 use crate::execution::ecosystem::OperationTraceHandle;
 use crate::execution::error_handler::{ErrorPool, GraphQLLocation};
 use crate::execution::introspection::{is_ast_element_visible, is_schema_element_visible};
@@ -390,9 +392,27 @@ pub(in crate::execution) async fn execute_single_field_into_map(
         }
     };
 
-    if let Some(ref auth_user) = pre_auth.auth_user {
-        inject_authenticated_user_args(field, &auth_user.id, &mut argument_set, &mut args);
-    }
+    let effective_context: Arc<dyn GraphQLContext>;
+    let field_context: &Arc<dyn GraphQLContext> = if let Some(ref auth_user) = pre_auth.auth_user {
+        inject_authenticated_user_args(
+            schema.schema(),
+            field,
+            &auth_user.id,
+            &mut argument_set,
+            &mut args,
+        );
+        if context.authenticated_user().is_none() || context.user_id().is_none() {
+            effective_context = Arc::new(AuthenticatedContextWrapper::new(
+                Arc::clone(context),
+                auth_user.clone(),
+            ));
+            &effective_context
+        } else {
+            context
+        }
+    } else {
+        context
+    };
 
     let prepared_cache = match prepare_field_cache(PrepareFieldCacheParams {
         schema,
@@ -403,7 +423,7 @@ pub(in crate::execution) async fn execute_single_field_into_map(
         args: &args,
         variables,
         auth_user: pre_auth.auth_user.as_ref(),
-        context: context.as_ref(),
+        context: field_context.as_ref(),
     }) {
         Ok(c) => c,
         Err(err) => {
@@ -460,7 +480,7 @@ pub(in crate::execution) async fn execute_single_field_into_map(
         args,
         query_auth: pre_auth.query_auth,
         pre_auth_user: pre_auth.auth_user.as_ref(),
-        context,
+        context: field_context,
         field_path: &field_path,
         #[cfg(feature = "database")]
         batch_registry,
@@ -553,7 +573,7 @@ pub(in crate::execution) async fn execute_single_field_into_map(
             &field.selection_set,
             &resolved,
             variables,
-            context,
+            field_context,
             reg,
         )
         .await
@@ -571,7 +591,7 @@ pub(in crate::execution) async fn execute_single_field_into_map(
         expected_ty: field.ty(),
         value: &resolved,
         variables,
-        context,
+        context: field_context,
         path: field_path.clone(),
         error_pool,
         cache_control,
@@ -1089,11 +1109,13 @@ pub(in crate::execution) async fn resolve_runtime_type(
 }
 
 fn inject_authenticated_user_args(
+    schema: &Schema,
     field: &Field,
     user_id: &str,
     argument_set: &mut ArgumentSet,
     args: &mut ArgumentMap,
 ) {
+    let return_ty = field.ty().inner_named_type().as_str();
     for dir in ASTHelper::find_directives(&field.definition.directives, "inject") {
         let Some(inject) = InjectDirective::from_directive(dir) else {
             continue;
@@ -1102,7 +1124,23 @@ fn inject_authenticated_user_args(
             continue;
         }
         let target = inject.target_name();
-        let value = JsonValue::String(user_id.to_owned());
+        let target_ty = resolve_injected_target_type_name(
+            schema,
+            &field.definition.arguments,
+            Some(return_ty),
+            target,
+        );
+        let value = coerce_injected_scalar_value(
+            JsonValue::String(user_id.to_owned()),
+            target_ty.as_deref(),
+        );
+        let arg_ty_name = target_ty.unwrap_or_else(|| {
+            if value.is_i64() {
+                "Int".to_owned()
+            } else {
+                "String".to_owned()
+            }
+        });
         args.insert(target.to_owned(), value.clone());
         if let Some(existing) = argument_set.arguments.get_mut(target) {
             existing.value = value;
@@ -1113,7 +1151,7 @@ fn inject_authenticated_user_args(
                     target,
                     value,
                     ArgumentType::Named(ArgNamedType {
-                        name: "String".to_owned(),
+                        name: arg_ty_name,
                         non_null: false,
                     }),
                 ),

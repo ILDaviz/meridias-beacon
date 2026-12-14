@@ -14,3 +14,6 @@ bootstrap/cache/
 # OS metadata
 .DS_Store
 Thumbs.db
+
+# Isolated stress test harness
+stress-test/

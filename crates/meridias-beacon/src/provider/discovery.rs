@@ -20,6 +20,26 @@ pub type BoxResolverFuture<'a> = Pin<Box<dyn Future<Output = Result<Value>> + Se
 pub type ResolverCallback =
     Arc<dyn Fn(Value) -> BoxResolverFuture<'static> + Send + Sync + 'static>;
 
+/// Auto-discovered full-context field resolver entry submitted via `inventory::submit!`.
+#[derive(Clone)]
+pub struct FieldResolverRegistration {
+    /// Exact resolver key (e.g. `"Query.hello"` or `"recent_stats"`).
+    pub name: &'static str,
+    /// Factory creating the [`FieldResolverFn`](crate::execution::FieldResolverFn) receiving
+    /// the parent [`ResolvedValue`](crate::execution::ResolvedValue) and [`ResolveInfo`](crate::execution::ResolveInfo).
+    pub factory: fn() -> crate::execution::FieldResolverFn,
+}
+
+impl fmt::Debug for FieldResolverRegistration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FieldResolverRegistration")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+inventory::collect!(FieldResolverRegistration);
+
 /// Auto-discovered model entry submitted via `inventory::submit!`.
 #[derive(Clone)]
 pub struct ModelRegistration {
@@ -197,6 +217,11 @@ pub(crate) fn collect_into_registry(registry: &mut MeridiasBeaconRegistry) {
     for entry in inventory::iter::<ResolverRegistration> {
         registry
             .resolvers
+            .insert(entry.name.to_owned(), (entry.factory)());
+    }
+    for entry in inventory::iter::<FieldResolverRegistration> {
+        registry
+            .field_resolvers
             .insert(entry.name.to_owned(), (entry.factory)());
     }
     for entry in inventory::iter::<ValidatorRegistration> {

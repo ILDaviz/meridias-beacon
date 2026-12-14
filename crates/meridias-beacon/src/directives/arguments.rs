@@ -567,7 +567,11 @@ pub async fn apply_arg_directives(
         for dir in ASTHelper::find_directives(field_directives, "inject") {
             if let Some(inject) = InjectDirective::from_directive(dir) {
                 let target = inject.target_name().to_owned();
-                let injected = inject.resolve_from_context(gql_ctx);
+                let mut injected = inject.resolve_from_context(gql_ctx);
+                if matches!(inject.context_path.as_str(), "user.id" | "user_id") {
+                    let target_ty = resolve_injected_target_type_name(ctx.schema, arg_defs, None, &target);
+                    injected = coerce_injected_scalar_value(injected, target_ty.as_deref());
+                }
                 args.insert(target.clone(), injected.clone());
                 injected_entries.push((target, injected));
             }
@@ -906,6 +910,49 @@ fn lookup_dot_path<'a>(
         current = map.get(seg)?;
     }
     Some(current)
+}
+
+pub(crate) fn resolve_injected_target_type_name(
+    schema: &Schema,
+    arg_defs: &[Node<ast::InputValueDefinition>],
+    return_type_name: Option<&str>,
+    target: &str,
+) -> Option<String> {
+    if let Some(arg) = arg_defs.iter().find(|a| a.name.as_str() == target) {
+        return Some(ASTHelper::unwrap_named_type(&arg.ty).to_owned());
+    }
+    for arg in arg_defs {
+        if ASTHelper::has_directive(&arg.directives, "spread")
+            && let Some(input_obj) = schema.get_input_object(ASTHelper::unwrap_named_type(&arg.ty))
+            && let Some(field) = input_obj.fields.get(target)
+        {
+            return Some(ASTHelper::unwrap_named_type(&field.ty).to_owned());
+        }
+    }
+    if let Some(ret_ty) = return_type_name
+        && let Some(apollo_compiler::schema::ExtendedType::Object(obj)) = schema.types.get(ret_ty)
+        && let Some(field) = obj.fields.get(target)
+    {
+        return Some(field.ty.inner_named_type().as_str().to_owned());
+    }
+    None
+}
+
+pub(crate) fn coerce_injected_scalar_value(
+    value: JsonValue,
+    target_graphql_type: Option<&str>,
+) -> JsonValue {
+    let JsonValue::String(ref raw) = value else {
+        return value;
+    };
+    let should_try_int = matches!(target_graphql_type, Some("Int") | None);
+    if should_try_int
+        && let Ok(parsed) = raw.parse::<i64>()
+        && parsed.to_string() == *raw
+    {
+        return JsonValue::from(parsed);
+    }
+    value
 }
 
 fn to_snake_case(input: &str) -> String {

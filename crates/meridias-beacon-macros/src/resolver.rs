@@ -48,6 +48,46 @@ fn build_args_binding(ty: &Type) -> TokenStream {
     }
 }
 
+fn build_field_root_arg(ty: &Type) -> TokenStream {
+    let inner = match ty {
+        Type::Reference(tr) => &*tr.elem,
+        other => other,
+    };
+    match last_path_ident(inner).as_deref() {
+        Some("ResolvedValue") => quote! {
+            let __root = __raw_root;
+        },
+        Some("Value" | "JsonValue") => quote! {
+            let __root = __raw_root.into_scalar_json();
+        },
+        _ => quote! {
+            let __root: #inner = ::serde_json::from_value(__raw_root.into_scalar_json())?;
+        },
+    }
+}
+
+fn build_field_ctx_arg(ty: &Type) -> (TokenStream, TokenStream) {
+    match ty {
+        Type::Reference(tr) if matches!(&*tr.elem, Type::TraitObject(_)) => {
+            (quote!(), quote!(__info.context.as_ref()))
+        }
+        Type::Reference(tr) if last_path_ident(&tr.elem).as_deref() == Some("Arc") => {
+            (quote!(), quote!(&__info.context))
+        }
+        other if last_path_ident(other).as_deref() == Some("Arc") => {
+            (quote!(), quote!(__info.context))
+        }
+        _ => (build_ctx_binding(ty), quote!(__ctx)),
+    }
+}
+
+fn is_result_return(output: &ReturnType) -> bool {
+    match output {
+        ReturnType::Default => false,
+        ReturnType::Type(_, ty) => last_path_ident(ty).as_deref() == Some("Result"),
+    }
+}
+
 fn build_ctx_binding(ty: &Type) -> TokenStream {
     let is_arc = match ty {
         Type::Reference(tr) => last_path_ident(&tr.elem).as_deref() == Some("Arc"),
@@ -63,13 +103,6 @@ fn build_ctx_binding(ty: &Type) -> TokenStream {
         quote! {
             let __ctx = ::meridias_beacon::execution::UserGraphQLContext::new();
         }
-    }
-}
-
-fn is_result_return(output: &ReturnType) -> bool {
-    match output {
-        ReturnType::Default => false,
-        ReturnType::Type(_, ty) => last_path_ident(ty).as_deref() == Some("Result"),
     }
 }
 
@@ -158,6 +191,62 @@ pub(crate) fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStrea
         },
     };
 
+    let extra_field_resolver = if let [root_ty, args_ty, ctx_ty] = param_types.as_slice() {
+        let bind_root = build_field_root_arg(root_ty);
+        let bind_args = build_args_binding(args_ty);
+        let (bind_ctx, pass_ctx) = build_field_ctx_arg(ctx_ty);
+        let pass_root = pass_expr(root_ty, quote!(__root));
+        let pass_args = pass_expr(args_ty, quote!(__args));
+        let field_call = quote!(#fn_ident(#pass_root, #pass_args, #pass_ctx).await);
+        let field_body = match &item.sig.output {
+            ReturnType::Default => quote! {
+                #bind_root
+                #bind_args
+                #bind_ctx
+                #field_call;
+                ::meridias_beacon::Result::Ok(::meridias_beacon::execution::ResolvedValue::Null)
+            },
+            ReturnType::Type(_, _) if is_result_return(&item.sig.output) => quote! {
+                #bind_root
+                #bind_args
+                #bind_ctx
+                let __out = #field_call?;
+                ::meridias_beacon::Result::Ok(
+                    ::meridias_beacon::execution::ResolvedValue::from_json(::serde_json::to_value(__out)?)
+                )
+            },
+            ReturnType::Type(_, _) => quote! {
+                #bind_root
+                #bind_args
+                #bind_ctx
+                let __out = #field_call;
+                ::meridias_beacon::Result::Ok(
+                    ::meridias_beacon::execution::ResolvedValue::from_json(::serde_json::to_value(__out)?)
+                )
+            },
+        };
+        quote! {
+            ::meridias_beacon::__inventory::submit! {
+                ::meridias_beacon::provider::FieldResolverRegistration {
+                    name: #resolver_name,
+                    factory: || ::std::sync::Arc::new(
+                        |__raw_root: ::meridias_beacon::execution::ResolvedValue,
+                         __info: ::meridias_beacon::execution::ResolveInfo| {
+                            ::std::boxed::Box::pin(async move {
+                                let __raw_args = ::serde_json::Value::Object(
+                                    __info.args.into_iter().collect()
+                                );
+                                #field_body
+                            })
+                        },
+                    ),
+                }
+            }
+        }
+    } else {
+        quote!()
+    };
+
     Ok(quote! {
         #item
 
@@ -171,5 +260,7 @@ pub(crate) fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStrea
                 }),
             }
         }
+
+        #extra_field_resolver
     })
 }

@@ -276,6 +276,18 @@ impl CacheSubscriptionStorage {
         format!("{}:channel:{channel}", self.prefix)
     }
 
+    fn channel_topic_key(&self, channel: &str) -> String {
+        format!("{}:ch_topic:{channel}", self.prefix)
+    }
+
+    fn topic_key(&self, topic: &str) -> String {
+        format!("{}:topic:{topic}", self.prefix)
+    }
+
+    fn topics_registry_key(&self) -> String {
+        format!("{}:topics", self.prefix)
+    }
+
     fn ensure_context_or_fallback(&self, op: &str) -> Result<bool> {
         if Context::current().is_some() {
             return Ok(true);
@@ -290,8 +302,15 @@ impl CacheSubscriptionStorage {
 }
 
 fn cache_storage_err(op: &str, err: impl fmt::Display) -> MeridiasBeaconError {
-    MeridiasBeaconError::Execution(format!(
+    MeridiasBeaconError::internal(format!(
         "CacheSubscriptionStorage::{op} failed on `laravel::cache`: {err}"
+    ))
+}
+
+#[cfg(feature = "redis")]
+fn redis_storage_err(op: &str, err: impl fmt::Display) -> MeridiasBeaconError {
+    MeridiasBeaconError::internal(format!(
+        "RedisSubscriptionStorage::{op} failed on `laravel::redis`: {err}"
     ))
 }
 
@@ -305,6 +324,34 @@ impl SubscriptionStorage for CacheSubscriptionStorage {
             laravel::cache::put(&key, &subscriber, ttl)
                 .await
                 .map_err(|err| cache_storage_err("store_subscriber", err))?;
+
+            laravel::cache::put(&self.channel_topic_key(&subscriber.channel), &topic.to_owned(), ttl)
+                .await
+                .map_err(|err| cache_storage_err("store_subscriber", err))?;
+
+            let topic_key = self.topic_key(topic);
+            let mut channels: Vec<String> = laravel::cache::get::<Vec<String>>(&topic_key)
+                .await
+                .map_err(|err| cache_storage_err("store_subscriber", err))?
+                .unwrap_or_default();
+            if !channels.iter().any(|c| c == &subscriber.channel) {
+                channels.push(subscriber.channel.clone());
+            }
+            laravel::cache::put(&topic_key, &channels, ttl)
+                .await
+                .map_err(|err| cache_storage_err("store_subscriber", err))?;
+
+            let reg_key = self.topics_registry_key();
+            let mut topics: Vec<String> = laravel::cache::get::<Vec<String>>(&reg_key)
+                .await
+                .map_err(|err| cache_storage_err("store_subscriber", err))?
+                .unwrap_or_default();
+            if !topics.iter().any(|t| t == topic) {
+                topics.push(topic.to_owned());
+                laravel::cache::put(&reg_key, &topics, ttl)
+                    .await
+                    .map_err(|err| cache_storage_err("store_subscriber", err))?;
+            }
         }
         if let Ok(mut guard) = self.index.write() {
             guard.insert(subscriber, topic, self.ttl);
@@ -314,29 +361,47 @@ impl SubscriptionStorage for CacheSubscriptionStorage {
 
     async fn subscriber_by_channel(&self, channel: &str) -> Result<Option<Subscriber>> {
         let has_ctx = self.ensure_context_or_fallback("subscriber_by_channel")?;
-        if self.strict_production && has_ctx {
-            let key = self.channel_key(channel);
-            return laravel::cache::get::<Subscriber>(&key)
-                .await
-                .map_err(|err| cache_storage_err("subscriber_by_channel", err));
-        }
-
-        if let Ok(mut guard) = self.index.write()
-            && let Some(sub) = guard.get_by_channel(channel)
-        {
-            return Ok(Some(sub));
-        }
         if has_ctx {
             let key = self.channel_key(channel);
             return laravel::cache::get::<Subscriber>(&key)
                 .await
                 .map_err(|err| cache_storage_err("subscriber_by_channel", err));
         }
+
+        if let Ok(mut guard) = self.index.write() {
+            return Ok(guard.get_by_channel(channel));
+        }
         Ok(None)
     }
 
     async fn subscribers_by_topic(&self, topic: &str) -> Result<Vec<Subscriber>> {
-        let _has_ctx = self.ensure_context_or_fallback("subscribers_by_topic")?;
+        let has_ctx = self.ensure_context_or_fallback("subscribers_by_topic")?;
+        if has_ctx {
+            let topic_key = self.topic_key(topic);
+            let channels: Vec<String> = laravel::cache::get::<Vec<String>>(&topic_key)
+                .await
+                .map_err(|err| cache_storage_err("subscribers_by_topic", err))?
+                .unwrap_or_default();
+            let mut active = Vec::with_capacity(channels.len());
+            let mut live_channels = Vec::with_capacity(channels.len());
+            for ch in &channels {
+                if let Some(sub) = laravel::cache::get::<Subscriber>(&self.channel_key(ch))
+                    .await
+                    .map_err(|err| cache_storage_err("subscribers_by_topic", err))?
+                {
+                    live_channels.push(ch.clone());
+                    active.push(sub);
+                }
+            }
+            if live_channels.len() != channels.len() {
+                let ttl = self.ttl.unwrap_or_else(|| Duration::from_secs(3600));
+                laravel::cache::put(&topic_key, &live_channels, ttl)
+                    .await
+                    .map_err(|err| cache_storage_err("subscribers_by_topic", err))?;
+            }
+            return Ok(active);
+        }
+
         let mut out = Vec::new();
         if let Ok(mut guard) = self.index.write() {
             out = guard.list_by_topic(topic);
@@ -345,34 +410,76 @@ impl SubscriptionStorage for CacheSubscriptionStorage {
     }
 
     async fn delete_subscriber(&self, channel: &str) -> Result<Option<Subscriber>> {
+        let mut removed_cache: Option<Subscriber> = None;
         if self.ensure_context_or_fallback("delete_subscriber")? {
             let key = self.channel_key(channel);
+            removed_cache = laravel::cache::get::<Subscriber>(&key)
+                .await
+                .map_err(|err| cache_storage_err("delete_subscriber", err))?;
             laravel::cache::forget(&key)
                 .await
                 .map_err(|err| cache_storage_err("delete_subscriber", err))?;
+
+            let ch_topic_key = self.channel_topic_key(channel);
+            let topic_opt = laravel::cache::get::<String>(&ch_topic_key)
+                .await
+                .map_err(|err| cache_storage_err("delete_subscriber", err))?
+                .or_else(|| removed_cache.as_ref().map(|s| s.topic.clone()));
+            laravel::cache::forget(&ch_topic_key)
+                .await
+                .map_err(|err| cache_storage_err("delete_subscriber", err))?;
+
+            if let Some(topic) = topic_opt {
+                let topic_key = self.topic_key(&topic);
+                if let Some(mut channels) = laravel::cache::get::<Vec<String>>(&topic_key)
+                    .await
+                    .map_err(|err| cache_storage_err("delete_subscriber", err))?
+                {
+                    channels.retain(|c| c != channel);
+                    let ttl = self.ttl.unwrap_or_else(|| Duration::from_secs(3600));
+                    laravel::cache::put(&topic_key, &channels, ttl)
+                        .await
+                        .map_err(|err| cache_storage_err("delete_subscriber", err))?;
+                }
+            }
         }
-        let removed = self
+        let removed_mem = self
             .index
             .write()
             .ok()
             .and_then(|mut guard| guard.remove(channel));
-        Ok(removed)
+        Ok(removed_cache.or(removed_mem))
     }
 
     async fn clear(&self) -> Result<()> {
         let has_ctx = self.ensure_context_or_fallback("clear")?;
-        let channels: Vec<String> = self
-            .index
-            .read()
-            .ok()
-            .map(|guard| guard.by_channel.keys().cloned().collect())
-            .unwrap_or_default();
         if has_ctx {
-            for ch in channels {
-                laravel::cache::forget(&self.channel_key(&ch))
+            let reg_key = self.topics_registry_key();
+            let topics: Vec<String> = laravel::cache::get::<Vec<String>>(&reg_key)
+                .await
+                .map_err(|err| cache_storage_err("clear", err))?
+                .unwrap_or_default();
+            for topic in topics {
+                let topic_key = self.topic_key(&topic);
+                let channels: Vec<String> = laravel::cache::get::<Vec<String>>(&topic_key)
+                    .await
+                    .map_err(|err| cache_storage_err("clear", err))?
+                    .unwrap_or_default();
+                for ch in channels {
+                    laravel::cache::forget(&self.channel_key(&ch))
+                        .await
+                        .map_err(|err| cache_storage_err("clear", err))?;
+                    laravel::cache::forget(&self.channel_topic_key(&ch))
+                        .await
+                        .map_err(|err| cache_storage_err("clear", err))?;
+                }
+                laravel::cache::forget(&topic_key)
                     .await
                     .map_err(|err| cache_storage_err("clear", err))?;
             }
+            laravel::cache::forget(&reg_key)
+                .await
+                .map_err(|err| cache_storage_err("clear", err))?;
         }
         if let Ok(mut guard) = self.index.write() {
             guard.clear();
@@ -381,14 +488,18 @@ impl SubscriptionStorage for CacheSubscriptionStorage {
     }
 }
 
-/// Redis-oriented [`SubscriptionStorage`] managing key prefixes, connection name,
-/// and TTL semantics (mirroring `Nuwave\Lighthouse\Subscriptions\Storage\RedisStorageManager`),
-/// with a synchronized in-memory index so tests without a live Redis daemon work cleanly.
+/// Redis-backed [`SubscriptionStorage`] persisting subscriber entries and topic sets on
+/// `laravel::redis` (`--features redis`) when an application context is active, with an
+/// explicit local in-memory fallback for standalone unit tests.
+///
+/// Mirrors `Nuwave\Lighthouse\Subscriptions\Storage\RedisStorageManager`.
 #[derive(Debug, Clone)]
 pub struct RedisSubscriptionStorage {
     connection: String,
     prefix: String,
     ttl: Option<Duration>,
+    strict_production: bool,
+    allow_in_memory_fallback: bool,
     index: Arc<RwLock<MemoryIndex>>,
 }
 
@@ -406,8 +517,27 @@ impl RedisSubscriptionStorage {
             connection: connection.into(),
             prefix: "beacon:redis:subscriber".to_owned(),
             ttl: ttl_seconds.map(Duration::from_secs),
+            strict_production: false,
+            allow_in_memory_fallback: true,
             index: Arc::new(RwLock::new(MemoryIndex::default())),
         }
+    }
+
+    /// Enables strict production guardrails: requires an active `laravel::context::Context`
+    /// and the `redis` feature enabled (unless [`Self::allow_in_memory_fallback`] is true).
+    #[must_use]
+    pub const fn strict_production(mut self) -> Self {
+        self.strict_production = true;
+        self.allow_in_memory_fallback = false;
+        self
+    }
+
+    /// Explicitly allows or disallows falling back to the local in-memory index when
+    /// no Laravel context or Redis feature is active.
+    #[must_use]
+    pub const fn allow_in_memory_fallback(mut self, allow: bool) -> Self {
+        self.allow_in_memory_fallback = allow;
+        self
     }
 
     /// Customizes the Redis key prefix.
@@ -435,10 +565,35 @@ impl RedisSubscriptionStorage {
         format!("{}:channel:{channel}", self.prefix)
     }
 
+    /// Formats the Redis key mapping a channel back to its topic.
+    #[must_use]
+    pub fn channel_topic_key(&self, channel: &str) -> String {
+        format!("{}:ch_topic:{channel}", self.prefix)
+    }
+
     /// Formats the Redis set key for a topic.
     #[must_use]
     pub fn topic_key(&self, topic: &str) -> String {
         format!("{}:topic:{topic}", self.prefix)
+    }
+
+    /// Formats the Redis set key tracking all topic keys for [`SubscriptionStorage::clear`].
+    #[must_use]
+    pub fn topics_registry_key(&self) -> String {
+        format!("{}:topics", self.prefix)
+    }
+
+    fn use_live_redis(&self, op: &str) -> Result<bool> {
+        #[cfg(feature = "redis")]
+        if Context::current().is_some() {
+            return Ok(true);
+        }
+        if self.strict_production && !self.allow_in_memory_fallback {
+            return Err(MeridiasBeaconError::Execution(format!(
+                "RedisSubscriptionStorage::{op} requires an active Laravel context with the `redis` feature enabled in strict production mode"
+            )));
+        }
+        Ok(false)
     }
 }
 
@@ -446,6 +601,57 @@ impl RedisSubscriptionStorage {
 impl SubscriptionStorage for RedisSubscriptionStorage {
     async fn store_subscriber(&self, mut subscriber: Subscriber, topic: &str) -> Result<()> {
         subscriber.topic = topic.to_owned();
+
+        #[cfg(feature = "redis")]
+        if self.use_live_redis("store_subscriber")? {
+            use laravel::redis::Commands;
+            let mut conn = laravel::redis::manager()
+                .connection(&self.connection)
+                .map_err(|err| redis_storage_err("store_subscriber", err))?;
+            let sub_key = self.subscriber_key(&subscriber.channel);
+            let ch_topic_key = self.channel_topic_key(&subscriber.channel);
+            let topic_key = self.topic_key(topic);
+            let topics_key = self.topics_registry_key();
+            let payload = serde_json::to_string(&subscriber)?;
+
+            if let Some(ttl) = self.ttl {
+                let secs = ttl.as_secs().max(1);
+                conn.set_ex(&sub_key, &payload, secs)
+                    .await
+                    .map_err(|err| redis_storage_err("store_subscriber", err))?;
+                conn.set_ex(&ch_topic_key, topic, secs)
+                    .await
+                    .map_err(|err| redis_storage_err("store_subscriber", err))?;
+                let _: usize = conn
+                    .sadd(&topic_key, &subscriber.channel)
+                    .await
+                    .map_err(|err| redis_storage_err("store_subscriber", err))?;
+                let _ = conn
+                    .expire(&topic_key, secs as i64)
+                    .await
+                    .map_err(|err| redis_storage_err("store_subscriber", err))?;
+            } else {
+                conn.set(&sub_key, &payload)
+                    .await
+                    .map_err(|err| redis_storage_err("store_subscriber", err))?;
+                conn.set(&ch_topic_key, topic)
+                    .await
+                    .map_err(|err| redis_storage_err("store_subscriber", err))?;
+                let _: usize = conn
+                    .sadd(&topic_key, &subscriber.channel)
+                    .await
+                    .map_err(|err| redis_storage_err("store_subscriber", err))?;
+            }
+            let _: usize = conn
+                .sadd(&topics_key, topic)
+                .await
+                .map_err(|err| redis_storage_err("store_subscriber", err))?;
+            return Ok(());
+        }
+
+        #[cfg(not(feature = "redis"))]
+        let _ = self.use_live_redis("store_subscriber")?;
+
         if let Ok(mut guard) = self.index.write() {
             guard.insert(subscriber, topic, self.ttl);
         }
@@ -453,6 +659,25 @@ impl SubscriptionStorage for RedisSubscriptionStorage {
     }
 
     async fn subscriber_by_channel(&self, channel: &str) -> Result<Option<Subscriber>> {
+        #[cfg(feature = "redis")]
+        if self.use_live_redis("subscriber_by_channel")? {
+            use laravel::redis::Commands;
+            let mut conn = laravel::redis::manager()
+                .connection(&self.connection)
+                .map_err(|err| redis_storage_err("subscriber_by_channel", err))?;
+            let raw = conn
+                .get(self.subscriber_key(channel))
+                .await
+                .map_err(|err| redis_storage_err("subscriber_by_channel", err))?;
+            return raw
+                .map(|s| serde_json::from_str::<Subscriber>(&s))
+                .transpose()
+                .map_err(Into::into);
+        }
+
+        #[cfg(not(feature = "redis"))]
+        let _ = self.use_live_redis("subscriber_by_channel")?;
+
         Ok(self
             .index
             .write()
@@ -461,6 +686,40 @@ impl SubscriptionStorage for RedisSubscriptionStorage {
     }
 
     async fn subscribers_by_topic(&self, topic: &str) -> Result<Vec<Subscriber>> {
+        #[cfg(feature = "redis")]
+        if self.use_live_redis("subscribers_by_topic")? {
+            use laravel::redis::Commands;
+            let mut conn = laravel::redis::manager()
+                .connection(&self.connection)
+                .map_err(|err| redis_storage_err("subscribers_by_topic", err))?;
+            let topic_key = self.topic_key(topic);
+            let channels: Vec<String> = conn
+                .smembers(&topic_key)
+                .await
+                .map_err(|err| redis_storage_err("subscribers_by_topic", err))?
+                .into_iter()
+                .collect();
+            let mut active = Vec::with_capacity(channels.len());
+            for ch in channels {
+                let raw = conn
+                    .get(self.subscriber_key(&ch))
+                    .await
+                    .map_err(|err| redis_storage_err("subscribers_by_topic", err))?;
+                if let Some(s) = raw {
+                    active.push(serde_json::from_str::<Subscriber>(&s)?);
+                } else {
+                    let _: usize = conn
+                        .srem(&topic_key, &ch)
+                        .await
+                        .map_err(|err| redis_storage_err("subscribers_by_topic", err))?;
+                }
+            }
+            return Ok(active);
+        }
+
+        #[cfg(not(feature = "redis"))]
+        let _ = self.use_live_redis("subscribers_by_topic")?;
+
         Ok(self
             .index
             .write()
@@ -470,6 +729,46 @@ impl SubscriptionStorage for RedisSubscriptionStorage {
     }
 
     async fn delete_subscriber(&self, channel: &str) -> Result<Option<Subscriber>> {
+        #[cfg(feature = "redis")]
+        if self.use_live_redis("delete_subscriber")? {
+            use laravel::redis::Commands;
+            let mut conn = laravel::redis::manager()
+                .connection(&self.connection)
+                .map_err(|err| redis_storage_err("delete_subscriber", err))?;
+            let sub_key = self.subscriber_key(channel);
+            let ch_topic_key = self.channel_topic_key(channel);
+            let raw = conn
+                .get(&sub_key)
+                .await
+                .map_err(|err| redis_storage_err("delete_subscriber", err))?;
+            let existing = raw
+                .map(|s| serde_json::from_str::<Subscriber>(&s))
+                .transpose()?;
+            let topic_opt = conn
+                .get(&ch_topic_key)
+                .await
+                .map_err(|err| redis_storage_err("delete_subscriber", err))?
+                .or_else(|| existing.as_ref().map(|s| s.topic.clone()));
+            let _: usize = conn
+                .del(&sub_key)
+                .await
+                .map_err(|err| redis_storage_err("delete_subscriber", err))?;
+            let _: usize = conn
+                .del(&ch_topic_key)
+                .await
+                .map_err(|err| redis_storage_err("delete_subscriber", err))?;
+            if let Some(topic) = topic_opt {
+                let _: usize = conn
+                    .srem(self.topic_key(&topic), channel)
+                    .await
+                    .map_err(|err| redis_storage_err("delete_subscriber", err))?;
+            }
+            return Ok(existing);
+        }
+
+        #[cfg(not(feature = "redis"))]
+        let _ = self.use_live_redis("delete_subscriber")?;
+
         Ok(self
             .index
             .write()
@@ -478,6 +777,52 @@ impl SubscriptionStorage for RedisSubscriptionStorage {
     }
 
     async fn clear(&self) -> Result<()> {
+        #[cfg(feature = "redis")]
+        if self.use_live_redis("clear")? {
+            use laravel::redis::Commands;
+            let mut conn = laravel::redis::manager()
+                .connection(&self.connection)
+                .map_err(|err| redis_storage_err("clear", err))?;
+            let topics_key = self.topics_registry_key();
+            let topics: Vec<String> = conn
+                .smembers(&topics_key)
+                .await
+                .map_err(|err| redis_storage_err("clear", err))?
+                .into_iter()
+                .collect();
+            for topic in topics {
+                let topic_key = self.topic_key(&topic);
+                let channels: Vec<String> = conn
+                    .smembers(&topic_key)
+                    .await
+                    .map_err(|err| redis_storage_err("clear", err))?
+                    .into_iter()
+                    .collect();
+                for ch in channels {
+                    let _: usize = conn
+                        .del(self.subscriber_key(&ch))
+                        .await
+                        .map_err(|err| redis_storage_err("clear", err))?;
+                    let _: usize = conn
+                        .del(self.channel_topic_key(&ch))
+                        .await
+                        .map_err(|err| redis_storage_err("clear", err))?;
+                }
+                let _: usize = conn
+                    .del(&topic_key)
+                    .await
+                    .map_err(|err| redis_storage_err("clear", err))?;
+            }
+            let _: usize = conn
+                .del(&topics_key)
+                .await
+                .map_err(|err| redis_storage_err("clear", err))?;
+            return Ok(());
+        }
+
+        #[cfg(not(feature = "redis"))]
+        let _ = self.use_live_redis("clear")?;
+
         if let Ok(mut guard) = self.index.write() {
             guard.clear();
         }

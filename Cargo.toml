@@ -29,7 +29,7 @@ glob = "0.3"
 hmac = "0.12"
 http = "1"
 inventory = "0.3"
-laravel-rust = { version = "0.2.0", default-features = false }
+laravel-rust = { version = "0.3.0", default-features = false }
 meridias-beacon-macros = { version = "0.1.0", path = "crates/meridias-beacon-macros" }
 proc-macro2 = "1"
 prost = "0.14"

@@ -21,6 +21,7 @@ database-sqlite = ["database", "laravel-rust/database-sqlite"]
 database-postgres = ["database", "laravel-rust/database-postgres"]
 database-mysql = ["database", "laravel-rust/database-mysql"]
 subscriptions = ["laravel-rust/reverb", "dep:sha2", "dep:hmac"]
+redis = ["laravel-rust/redis"]
 federation = []
 defer = []
 async-mutations = []
@@ -32,6 +33,7 @@ opentelemetry = ["tracing", "laravel-rust/opentelemetry"]
 full = [
     "database",
     "subscriptions",
+    "redis",
     "federation",
     "defer",
     "async-mutations",
@@ -63,7 +65,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["async_tokio"] }
-laravel-rust = { version = "0.2.0", default-features = false, features = ["database-sqlite"] }
+laravel-rust = { version = "0.3.0", default-features = false, features = ["database-sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [[bench]]

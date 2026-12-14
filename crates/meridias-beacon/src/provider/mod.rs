@@ -43,9 +43,9 @@ use crate::validation::{AsyncValidationRule, QueryValidationRule, RateLimiterReg
 use crate::where_conditions::{Operator, WhereConditionsHandlerCallback};
 
 pub use discovery::{
-    BoxResolverFuture, DirectiveRegistration, ModelRegistration, PolicyRegistration,
-    ResolverCallback, ResolverRegistration, ScalarRegistration, SubscriptionRegistration,
-    ValidatorRegistration,
+    BoxResolverFuture, DirectiveRegistration, FieldResolverRegistration, ModelRegistration,
+    PolicyRegistration, ResolverCallback, ResolverRegistration, ScalarRegistration,
+    SubscriptionRegistration, ValidatorRegistration,
 };
 pub use registry::{
     BoxEventFuture, ComponentEntry, EventDispatcherFn, MeridiasBeaconRegistry, RegisteredDirective,
@@ -131,6 +131,7 @@ pub struct MeridiasBeaconServiceProvider {
     pub(super) type_resolvers: BTreeMap<String, Arc<dyn TypeResolver>>,
     pub(super) event_dispatchers: BTreeMap<String, EventDispatcherFn>,
     pub(super) resolvers: BTreeMap<String, ResolverCallback>,
+    pub(super) field_resolvers: BTreeMap<String, crate::execution::FieldResolverFn>,
     pub(super) mocks: MockResolverService,
     pub(super) events: LifecycleEventBus,
     pub(super) field_middlewares: Vec<Arc<dyn FieldMiddleware>>,
@@ -155,6 +156,7 @@ impl fmt::Debug for MeridiasBeaconServiceProvider {
             .field("directives_count", &self.directives.len())
             .field("scalars_count", &self.scalars.len())
             .field("resolvers_count", &self.resolvers.len())
+            .field("field_resolvers_count", &self.field_resolvers.len())
             .finish()
     }
 }
@@ -236,6 +238,7 @@ impl MeridiasBeaconServiceProvider {
             type_resolvers: BTreeMap::new(),
             event_dispatchers: BTreeMap::new(),
             resolvers: BTreeMap::new(),
+            field_resolvers: BTreeMap::new(),
             mocks: MockResolverService::new(),
             events: LifecycleEventBus::new(),
             field_middlewares: Vec::new(),
@@ -403,6 +406,10 @@ impl MeridiasBeaconServiceProvider {
         extend_arc_map(&mut registry.type_resolvers, &self.type_resolvers);
         extend_arc_map(&mut registry.event_dispatchers, &self.event_dispatchers);
         extend_arc_map(&mut registry.resolvers, &self.resolvers);
+        for name in self.resolvers.keys() {
+            registry.field_resolvers.remove(name);
+        }
+        extend_arc_map(&mut registry.field_resolvers, &self.field_resolvers);
 
         registry
     }
