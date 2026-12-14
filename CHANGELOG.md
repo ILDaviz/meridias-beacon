@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`redis` Cargo feature & live `RedisSubscriptionStorage`**: Added optional `redis` feature (`laravel-rust/redis`, included in `full`) backing `RedisSubscriptionStorage` with `laravel::redis`, plus `strict_production()` guardrails on both `CacheSubscriptionStorage` and `RedisSubscriptionStorage`.
+- **Ergonomic preludes**: Added slim `meridias_beacon::prelude` and `meridias_beacon::testing::prelude` (`json!`, testing traits, and helpers).
+- **Security documentation & verification suites**: Added [SECURITY.md](SECURITY.md), [docs/security.md](docs/security.md), `security_verification`, and `load_and_soak` integration suites.
+- **`#[meridias_beacon::resolver]` field resolver registration**: `(root, args, ctx)` resolvers now also register a `FieldResolverRegistration` supporting `ResolvedValue`, `JsonValue`, and `serde::Deserialize` root types as well as `GraphQLContext` injection.
+
+### Changed
+
+- **Upgraded `laravel-rust` to `0.3.0`**: Updated workspace, `meridias-beacon`, and `examples/blog-api` dependencies and migrations.
+- **`include_schema!` enhancements**: Added `# import` whitespace syntax support and pre-declared `scalar _` so schemas using `@whereConditions`, `@whereHasConditions`, and `@orderBy` `_` placeholders validate at compile time.
+- **`@inject` scalar coercion**: Context `user.id` / `user_id` values injected via `@inject` now coerce cleanly to `Int` when the target argument, spread input field, or return field is typed as `Int`.
+
+### Security
+
+- **Hardened production defaults (`MeridiasBeaconConfig::production()`)**: Default `BEACON_DEBUG=0` error redaction, bounded `SecurityConfig` defaults (`max_query_complexity = 500`, `max_query_depth = 15`, `max_batch_size = 20`, `max_body_bytes`, and multipart upload limits), bounded LRU+TTL `QueryCache` (`max_documents`, `max_entries`, `CacheFallbackMode::StrictContext`), `SubscriptionsConfig` webhook HMAC-SHA256 verification and replay window (`verify_webhook_signature`, `webhook_max_age_secs`), cross-user channel isolation on `/graphql/subscriptions/{auth,sse/{channel}}`, and `TracingConfig::allow_ftv1_header` gating.
+
 ## [0.1.0] - 2026-12-07
 
 ### Added

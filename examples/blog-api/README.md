@@ -1,6 +1,6 @@
 # `blog-api` Example
 
-A complete, standalone Blog GraphQL API built with [`meridias-beacon`](../../README.md) and [`laravel-rust`](https://crates.io/crates/laravel-rust) (`0.2.0`) on SQLite and Laravel Reverb, following Laravel Rust's canonical directory layout.
+A complete, standalone Blog GraphQL API built with [`meridias-beacon`](../../README.md) and [`laravel-rust`](https://crates.io/crates/laravel-rust) (`0.3.0`) on SQLite and Laravel Reverb, following Laravel Rust's canonical directory layout.
 
 ## Directory Structure
 

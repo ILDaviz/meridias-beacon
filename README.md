@@ -2,7 +2,7 @@
 
 > PRE - ALPHA
 
-An SDL-first GraphQL server framework for [Laravel for Rust](https://laravel.com/rust) (`laravel-rust = "0.2.0"`), inspired by [`nuwave/lighthouse`](https://github.com/nuwave/lighthouse).
+An SDL-first GraphQL server framework for [Laravel for Rust](https://laravel.com/rust) (`laravel-rust = "0.3.0"`), inspired by [`nuwave/lighthouse`](https://github.com/nuwave/lighthouse).
 
 `meridias-beacon` pairs a native schema-first GraphQL engine (built on `apollo-compiler` and Tokio) with Laravel Rust's `ServiceProvider`, `#[model]` ORM, `#[policy]` authorization, validation rules, Reverb broadcasting, caching, queues, and console CLI.
 
@@ -17,7 +17,7 @@ An SDL-first GraphQL server framework for [Laravel for Rust](https://laravel.com
 
 ## Quickstart
 
-Add `meridias-beacon` and `laravel-rust` (`default-features = false`) to `Cargo.toml`:
+Add `meridias-beacon` and `laravel-rust` (`default-features = false`) to `Cargo.toml`. Because `database` activates `laravel-rust/database`, always enable at least one concrete database driver feature (`database-sqlite`, `database-postgres`, or `database-mysql`):
 
 ```toml
 [package]
@@ -25,7 +25,7 @@ edition = "2024"
 rust-version = "1.99"
 
 [dependencies]
-laravel-rust = { version = "0.2.0", default-features = false, features = ["database-sqlite"] }
+laravel-rust = { version = "0.3.0", default-features = false, features = ["database-sqlite"] }
 meridias-beacon = { version = "0.1.0", default-features = false, features = ["database-sqlite"] }
 serde_json = "1"
 ```
@@ -91,6 +91,7 @@ fn main() -> ExitCode {
 | `database-postgres` | `database`, `laravel-rust/database-postgres` | PostgreSQL driver support |
 | `database-mysql` | `database`, `laravel-rust/database-mysql` | MySQL / MariaDB driver support |
 | `subscriptions` | `laravel-rust/reverb` | `@subscription`, `@broadcast`, Reverb / Pusher / Echo SSE / Log drivers, `/graphql/subscriptions/*` routes |
+| `redis` | `laravel-rust/redis` | Live Redis persistence for `RedisSubscriptionStorage` via `laravel::redis` |
 | `federation` | — | Apollo Federation v1/v2 (`_service`, `_entities`, `BatchedEntityResolver`, all 12 Federation directives) |
 | `defer` | — | `@defer` incremental delivery over `multipart/mixed` |
 | `async-mutations` | — | `@async` queued mutations via `AsyncMutationQueue` |
@@ -99,7 +100,7 @@ fn main() -> ExitCode {
 | `search` | `database`, `laravel-rust/search` | `@search`, `@scoutBuilder`, `SearchRegistry`, `LaravelSearchableAdapter` |
 | `feature-flags` | — | `@feature`, `FeatureFlagRegistry`, `IntrospectionFilter` |
 | `global-id` | — | Relay `@globalId`, `@node`, `Base64GlobalId`, `NodeRegistry`, `Query.node(id:)` |
-| `full` | All non-driver features above | Enables `database`, `subscriptions`, `federation`, `defer`, `async-mutations`, `tracing`, `search`, `feature-flags`, `global-id`, `opentelemetry` |
+| `full` | All non-driver features above | Enables `database`, `subscriptions`, `redis`, `federation`, `defer`, `async-mutations`, `tracing`, `search`, `feature-flags`, `global-id`, `opentelemetry` |
 
 ## Console CLI (`beacon:*`)
 
@@ -125,6 +126,7 @@ fn main() -> ExitCode {
   - [Mutations & Nested Writes](docs/mutations.md)
   - [Validation, Rate Limiting & Query Security](docs/validation.md)
   - [Authentication, Authorization & Caching](docs/auth.md)
+  - [Security, Threat Model & Hardening](docs/security.md) ([Security Policy](SECURITY.md))
   - [Subscriptions, Async Mutations & `@defer`](docs/subscriptions.md)
   - [Federation, Global ID, Search, Feature Flags & Tracing](docs/federation.md)
   - [Testing GraphQL APIs](docs/testing.md)

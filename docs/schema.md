@@ -6,24 +6,25 @@
   - [Schema caching (`ASTCache`)](#schema-caching-astcache)
 - [Strict Exact Name Matching](#strict-exact-name-matching)
 - [Built-in Scalars & Enums](#built-in-scalars--enums)
-  - [Custom scalars (`#[meridias_beacon::scalar]`)](#custom-scalars-lighthousescalar)
-  - [Mapped enums (`#[meridias_beacon::enum_type]` & `@enum`)](#mapped-enums-lighthouseenum_type--enum)
+  - [Custom scalars (`#[meridias_beacon::scalar]`)](#custom-scalars-meridias_beaconscalar)
+  - [Mapped enums (`#[meridias_beacon::enum_type]` & `@enum`)](#mapped-enums-meridias_beaconenum_type--enum)
 - [Custom Resolvers & Directives](#custom-resolvers--directives)
-  - [Resolvers (`#[meridias_beacon::resolver]`)](#resolvers-lighthouseresolver)
-  - [Field middleware directives (`#[meridias_beacon::directive]`)](#field-middleware-directives-lighthousedirective)
+  - [Resolvers (`#[meridias_beacon::resolver]`)](#resolvers-meridias_beaconresolver)
+  - [Field middleware directives (`#[meridias_beacon::directive]`)](#field-middleware-directives-meridias_beacondirective)
   - [Interfaces, unions & methods](#interfaces-unions--methods)
 - [Argument Transformation Directives](#argument-transformation-directives)
 - [Visibility & Deprecation](#visibility--deprecation)
+- [Lifecycle Events & Error Handlers](#lifecycle-events--error-handlers)
 
 <a name="schema-loading"></a>
 ## Schema Loading
 
-`meridias-beacon` supports both runtime schema loading from disk (`MeridiasBeaconConfig::schema_path`) and compile-time embedding via `meridias_beacon::include_schema!`. In both modes, your user schema is automatically stitched with `meridias_beacon::DEFAULT_SCHEMA` (`crates/meridias-beacon/resources/default-schema.graphql`), which declares all built-in scalars, enums, and 119 directives.
+`meridias-beacon` supports both runtime schema loading from disk (`MeridiasBeaconConfig::schema_path`) and compile-time embedding via `meridias_beacon::include_schema!`. In both modes, your user schema is automatically stitched with `meridias_beacon::DEFAULT_SCHEMA` (`crates/meridias-beacon/resources/default-schema.graphql`), which declares 118 built-in directives (plus GraphQL's built-in `@deprecated` = 119 directives total) alongside built-in scalars and enums.
 
 <a name="multi-file-schemas-with-import"></a>
 ### Multi-file schemas with `#import`
 
-Split large schemas across files using `#import` comments (supports relative paths and globs, with deterministic sorted ordering, diamond deduplication, and cycle detection):
+Split large schemas across files using `#import` (or `# import`) comments (supports relative paths and globs, with deterministic sorted ordering, diamond deduplication, and cycle detection):
 
 ```graphql
 # graphql/schema.graphql
@@ -47,7 +48,7 @@ pub const SCHEMA_SDL: &str = meridias_beacon::include_schema!("graphql/schema.gr
 Cargo automatically tracks every imported `.graphql` file and recompiles whenever any imported file changes.
 
 > [!NOTE]
-> `include_schema!` validates raw SDL via `apollo-compiler` at compile time before AST manipulators run. If your schema uses Lighthouse's `_` placeholder type for `@whereConditions`, `@whereHasConditions`, or `@orderBy`, load it with `.schema("graphql/schema.graphql")` or `.schema_sdl(include_str!("../graphql/schema.graphql"))` so `SchemaBuilder` expands those placeholders prior to validation.
+> `include_schema!` pre-declares `scalar _` during compile-time validation so schemas using the `_` placeholder type with `@whereConditions`, `@whereHasConditions`, or `@orderBy` compile cleanly; at application boot, `SchemaBuilder` expands those placeholders into concrete generated input types.
 
 <a name="schema-caching-astcache"></a>
 ### Schema caching (`ASTCache`)
@@ -86,7 +87,7 @@ type Post {
 | `Mixed` | Arbitrary JSON scalar value (used in `@can(args: ...)`, `@whereConditions(value: ...)`) |
 | `Upload` | Multipart file upload (`UploadedFile`, `@upload`) following the GraphQL Multipart Request spec |
 
-<a name="custom-scalars-lighthousescalar"></a>
+<a name="custom-scalars-meridias_beaconscalar"></a>
 ### Custom scalars (`#[meridias_beacon::scalar]`)
 
 Implement `GraphQLScalar` and annotate the struct with `#[meridias_beacon::scalar]`:
@@ -128,7 +129,7 @@ impl GraphQLScalar for Email {
 
 In SDL, declare `scalar Email` (or bind an external implementation with `@scalar(class: "Email")`).
 
-<a name="mapped-enums-lighthouseenum_type--enum"></a>
+<a name="mapped-enums-meridias_beaconenum_type--enum"></a>
 ### Mapped enums (`#[meridias_beacon::enum_type]` & `@enum`)
 
 Map GraphQL enum members to custom internal Rust/DB values using `#[meridias_beacon::enum_type]` in Rust or `@enum(value: ...)` in SDL:
@@ -156,10 +157,10 @@ enum PostSortColumn {
 <a name="custom-resolvers--directives"></a>
 ## Custom Resolvers & Directives
 
-<a name="resolvers-lighthouseresolver"></a>
+<a name="resolvers-meridias_beaconresolver"></a>
 ### Resolvers (`#[meridias_beacon::resolver]`)
 
-`#[meridias_beacon::resolver]` turns an `async fn` into an auto-discovered GraphQL field resolver. It supports `()`, `(args)`, or `(root, args, ctx)` parameter signatures and typed `serde::Deserialize` / `serde::Serialize` structs:
+`#[meridias_beacon::resolver]` turns an `async fn` into an auto-discovered GraphQL resolver. It supports `()`, `(args)`, or `(root, args, ctx)` parameter signatures, `Result<T>`, `T`, or `()` return types, and typed `serde::Deserialize` / `serde::Serialize` structs (omit `name = "..."` to default to the function name):
 
 ```rust
 use meridias_beacon::Result;
@@ -188,9 +189,9 @@ pub async fn echo(
 }
 ```
 
-Bind it in SDL with `@field(resolver: "Query.echo")` or match the default `"TypeName.fieldName"` convention (or use `@namespace` / `@namespaced` to set a module prefix).
+When using the 3-argument `(root, args, ctx)` signature, the macro also registers a `FieldResolverRegistration` that receives the live parent `root` (`ResolvedValue`, `serde_json::Value`, or any `serde::Deserialize` struct) and `GraphQLContext` (`&dyn GraphQLContext`, `&Arc<dyn GraphQLContext>`, or `Arc<dyn GraphQLContext>`). Bind resolvers in SDL with `@field(resolver: "Query.echo")` or match the default `"TypeName.fieldName"` coordinate (or use `@namespace` / `@namespaced` to set a module prefix).
 
-<a name="field-middleware-directives-lighthousedirective"></a>
+<a name="field-middleware-directives-meridias_beacondirective"></a>
 ### Field middleware directives (`#[meridias_beacon::directive]`)
 
 Implement `Directive` and `FieldMiddleware` on a unit struct (or `Default` struct) and attach `#[meridias_beacon::directive]`:
@@ -248,19 +249,25 @@ Transform and normalize `ArgumentSet` values before validation and resolution:
 
 | Directive | Scope | Behavior |
 | :--- | :--- | :--- |
-| `@trim` | `ARGUMENT_DEFINITION \| INPUT_FIELD_DEFINITION` | Trims leading/trailing whitespace on strings |
-| `@sanitize` | `ARGUMENT_DEFINITION \| INPUT_FIELD_DEFINITION` | Sanitizes HTML/whitespace input |
+| `@trim` | `ARGUMENT_DEFINITION \| INPUT_FIELD_DEFINITION \| FIELD_DEFINITION \| INPUT_OBJECT` | Trims leading/trailing whitespace on strings |
+| `@sanitize(mode: "...")` | `ARGUMENT_DEFINITION \| INPUT_FIELD_DEFINITION \| FIELD_DEFINITION \| INPUT_OBJECT` | Sanitizes strings (`trim`, `lowercase`, `uppercase`, `strip_tags`, `collapse_whitespace`) |
 | `@hash` | `ARGUMENT_DEFINITION \| INPUT_FIELD_DEFINITION` | Hashes sensitive inputs (e.g. passwords via `laravel::hash`) |
-| `@convertEmptyStringsToNull` | `ARGUMENT_DEFINITION \| INPUT_FIELD_DEFINITION` | Converts `""` into `null` |
+| `@convertEmptyStringsToNull` | `ARGUMENT_DEFINITION \| INPUT_FIELD_DEFINITION \| FIELD_DEFINITION \| INPUT_OBJECT` | Converts `""` into `null` |
 | `@rename(attribute: "...")` | `FIELD_DEFINITION \| ARGUMENT_DEFINITION \| INPUT_FIELD_DEFINITION` | Maps SDL name to exact Rust field/column name |
-| `@renameArgs` | `FIELD_DEFINITION` | Renames arguments on a field |
-| `@drop` / `@dropArgs` | `ARGUMENT_DEFINITION` / `FIELD_DEFINITION` | Drops arguments before resolver execution |
+| `@renameArgs(case: ..., map: ...)` | `FIELD_DEFINITION \| INPUT_OBJECT` | Renames arguments on a field or input object (`snake_case`, `camelCase`, or explicit `from:to` map) |
+| `@drop` / `@dropArgs(names: [...])` | `ARGUMENT_DEFINITION \| INPUT_FIELD_DEFINITION` / `FIELD_DEFINITION \| INPUT_OBJECT` | Drops arguments before resolver execution |
 | `@spread` | `ARGUMENT_DEFINITION \| INPUT_FIELD_DEFINITION` | Flattens a nested input object's fields into the parent argument map |
-| `@nest` | `ARGUMENT_DEFINITION \| INPUT_FIELD_DEFINITION` | Nests flat arguments under a target key |
-| `@inject(context: "...", name: "...")` | `FIELD_DEFINITION` | Injects values from `GraphQLContext` (e.g. authenticated `user_id`) into arguments |
+| `@nest(into: "...")` | `ARGUMENT_DEFINITION \| INPUT_FIELD_DEFINITION` | Nests an argument under a sub-object key |
+| `@inject(context: "...", name: "...")` | `FIELD_DEFINITION` | Injects values from `GraphQLContext` (overwriting client values; coerces `user_id` / `user.id` strings to `Int` when target field/arg is `Int`) |
 
 <a name="visibility--deprecation"></a>
 ## Visibility & Deprecation
 
 - `@hide(env: ["production"])` and `@show(env: ["local", "staging"])`: Control schema visibility in introspection and execution based on `MeridiasBeaconRegistry::app_env` (`MeridiasBeaconServiceProvider::app_env(...)`).
 - `@deprecated(reason: "...")`: Standard GraphQL deprecation tracked by `DetectDeprecatedUsage`.
+
+<a name="lifecycle-events--error-handlers"></a>
+## Lifecycle Events & Error Handlers
+
+- **Lifecycle Events (`events::LifecycleEventBus`)**: Emits all 12 GraphQL lifecycle events (`StartRequest`, `StartOperationOrOperations`, `StartExecution`, `BuildSchemaString`, `ManipulateAST`, `RegisterDirectiveNamespaces`, `ValidateSchema`, `BuildExtensionsResponse`, `ManipulateResult`, `EndExecution`, `EndOperationOrOperations`, `EndRequest`), integrated with `laravel::event`.
+- **Error Handlers (`execution::ErrorHandler`)**: Configure via `BEACON_ERROR_HANDLERS` or `MeridiasBeaconServiceProvider::register_error_handler(...)`. Built-in handlers include `AuthenticationErrorHandler`, `AuthorizationErrorHandler`, `ValidationErrorHandler`, `ReportingErrorHandler`, `AlwaysReportingErrorHandler`, and `RethrowingErrorHandler`. Non-client-safe `MeridiasBeaconError::Internal` errors are automatically redacted when `BEACON_DEBUG=0`.

@@ -2,7 +2,7 @@
 
 - [GraphQL Subscriptions](#graphql-subscriptions)
   - [Feature flag & configuration](#feature-flag--configuration)
-  - [Defining a subscription (`#[meridias_beacon::subscription]`)](#defining-a-subscription-lighthousesubscription)
+  - [Defining a subscription (`#[meridias_beacon::subscription]`)](#defining-a-subscription-meridias_beaconsubscription)
   - [Schema directives (`@subscription` & `@broadcast`)](#schema-directives-subscription--broadcast)
   - [Broadcast drivers (Reverb, Pusher, Echo/SSE, Log)](#broadcast-drivers-reverb-pusher-echosse-log)
   - [HTTP endpoints & channel authorization](#http-endpoints--channel-authorization)
@@ -18,10 +18,10 @@
 <a name="feature-flag--configuration"></a>
 ### Feature flag & configuration
 
-Enable the `subscriptions` feature on `meridias-beacon` (and `reverb` on `laravel-rust` when using Laravel Reverb):
+Enable the `subscriptions` feature on `meridias-beacon` (and `reverb` on `laravel-rust` when using Laravel Reverb; also add `redis` when using `storage = "redis"` with `RedisSubscriptionStorage`):
 
 ```toml
-laravel-rust = { version = "0.2.0", default-features = false, features = ["database-sqlite", "reverb"] }
+laravel-rust = { version = "0.3.0", default-features = false, features = ["database-sqlite", "reverb"] }
 meridias-beacon = { version = "0.1.0", default-features = false, features = ["database-sqlite", "subscriptions"] }
 ```
 
@@ -33,14 +33,18 @@ use meridias_beacon::MeridiasBeaconServiceProvider;
 
 let provider = MeridiasBeaconServiceProvider::new().subscriptions(SubscriptionsConfig {
     broadcaster: "reverb".to_owned(),
-    storage: "cache".to_owned(),
+    storage: "cache".to_owned(), // or "redis" with `--features redis`
     version: 2,
     queue_broadcasts: false,
+    verify_webhook_signature: true,
+    webhook_max_age_secs: Some(300),
     ..Default::default()
 });
 ```
 
-<a name="defining-a-subscription-lighthousesubscription"></a>
+Both `CacheSubscriptionStorage` and `RedisSubscriptionStorage` also provide `.strict_production()` to require an active `laravel::context::Context` (and `redis` feature for Redis) rather than falling back to local in-memory indexes.
+
+<a name="defining-a-subscription-meridias_beaconsubscription"></a>
 ### Defining a subscription (`#[meridias_beacon::subscription]`)
 
 Implement `GraphQLSubscription` on a `Default` struct annotated with `#[meridias_beacon::subscription]`:
@@ -134,9 +138,9 @@ When `createPost` executes, `@broadcast` passes the resolved `Post` to `Subscrip
 
 When the `subscriptions` feature is enabled, `SubscriptionRouter` automatically mounts:
 
-- `POST /graphql/subscriptions/auth` — Authorizes private channel subscriptions (`{ "channel_name": "...", "socket_id": "..." }`) and returns signed Reverb/Pusher auth grants.
-- `POST /graphql/subscriptions/webhook` — Handles `channel_vacated` webhooks to evict disconnected subscribers from storage.
-- `GET /graphql/subscriptions/sse/{channel}` — Streams SSE wire frames (`event: lighthouse-subscription`) when using `EchoBroadcaster`.
+- `POST /graphql/subscriptions/auth` — Authorizes private channel subscriptions (`{ "channel_name": "...", "socket_id": "..." }`) with cross-user channel isolation (`403` on user mismatch) and returns signed Reverb/Pusher auth grants.
+- `POST /graphql/subscriptions/webhook` — Handles `channel_vacated` webhooks to evict disconnected subscribers from storage, verifying HMAC-SHA256 `X-Pusher-Signature` / `X-Pusher-Key` headers and `time_ms` replay window when `verify_webhook_signature` or `webhook_secret` is configured (`401` on invalid/stale requests).
+- `GET /graphql/subscriptions/sse/{channel}` — Streams SSE wire frames (`event: lighthouse-subscription`) when using `EchoBroadcaster`, enforcing cross-user channel isolation (`403` on mismatch). See [Security, Threat Model & Hardening](security.md) for deployment details.
 
 <a name="queued-broadcasts"></a>
 ### Queued broadcasts

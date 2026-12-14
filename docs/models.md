@@ -2,7 +2,7 @@
 
 - [Defining Models](#defining-models)
   - [Column mapping & attributes](#column-mapping--attributes)
-  - [Scopes (`#[meridias_beacon::scope]` & `@builder`)](#scopes-lighthousescope--builder)
+  - [Scopes (`#[meridias_beacon::scope]` & `@builder`)](#scopes-meridias_beaconscope--builder)
 - [Query Directives](#query-directives)
   - [Aggregates & limits](#aggregates--limits)
 - [Filter Directives](#filter-directives)
@@ -62,7 +62,7 @@ pub struct Post {
 
 In SDL, Lighthouse matches the GraphQL type name to the registered model name, or you can specify `@model(class: "Post")` on the object type or field directive (`@all(model: "Post")`).
 
-<a name="scopes-lighthousescope--builder"></a>
+<a name="scopes-meridias_beaconscope--builder"></a>
 ### Scopes (`#[meridias_beacon::scope]` & `@builder`)
 
 Define reusable query scopes inside a `#[meridias_beacon::scopes]` inherent `impl` block or as standalone `#[meridias_beacon::scope(model = ...)]` functions:
@@ -86,7 +86,7 @@ impl Post {
 }
 ```
 
-Apply scopes in SDL using `@all(scopes: ["published"])`, `@paginate(scopes: ["published"])`, or on arguments with `@scope(name: "minViews")`. Exclude global scopes with `@withoutGlobalScopes`, or supply a custom builder callback via `@builder(method: "...")` registered on `MeridiasBeaconServiceProvider::register_model_builder`.
+Apply scopes in SDL using `@all(scopes: ["published"])`, `@paginate(scopes: ["published"])`, or on arguments with `@scope(name: "minViews")`. Mark always-on scopes with `#[meridias_beacon::scope(global)]` (or `register_model_global_scope`), exclude them with `@withoutGlobalScopes`, or supply custom builders via `@builder(method: "...")` (`register_model_builder`) and `@paginate(builder: "...")` (`register_paginated_builder`).
 
 <a name="query-directives"></a>
 ## Query Directives
@@ -94,7 +94,7 @@ Apply scopes in SDL using `@all(scopes: ["published"])`, `@paginate(scopes: ["pu
 | Directive | Return Shape | Description |
 | :--- | :--- | :--- |
 | `@all` | `[Model!]!` | Fetch all matching rows |
-| `@find` | `Model` | Fetch a single row by unique filter; errors if multiple rows match |
+| `@find` | `Model` | Fetch a single row by unique filter; errors if multiple rows match (`fail: true` returns `modelNotFound` instead of `null`) |
 | `@first` | `Model` | Fetch the first matching row (`LIMIT 1`) |
 | `@bind` | Field/Arg | Route/argument model binding before field resolution |
 | `@limit` | Argument | Applies a client-controlled `LIMIT` |

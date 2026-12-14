@@ -3,7 +3,7 @@
 - [Declarative Validation (`@rules` & `@rulesForArray`)](#declarative-validation-rules--rulesforarray)
   - [Validating nested inputs (`@validate` & `WithReferenceRule`)](#validating-nested-inputs-validate--withreferencerule)
   - [Custom messages & attribute labels](#custom-messages--attribute-labels)
-- [Validator Classes (`#[meridias_beacon::validator]` & `@validator`)](#validator-classes-lighthousevalidator--validator)
+- [Validator Classes (`#[meridias_beacon::validator]` & `@validator`)](#validator-classes-meridias_beaconvalidator--validator)
   - [Async validation rules (`AsyncValidationRule` & `LaravelRuleAdapter`)](#async-validation-rules-asyncvalidationrule--laravelruleadapter)
 - [Validation Error Format](#validation-error-format)
 - [Rate Limiting (`@throttle`)](#rate-limiting-throttle)
@@ -48,7 +48,7 @@ Both `@rules` and `@rulesForArray` support:
 - `messages: [{ rule: "...", message: "..." }]` with `:attribute` placeholder interpolation
 - `attribute: "friendly label"`
 
-<a name="validator-classes-lighthousevalidator--validator"></a>
+<a name="validator-classes-meridias_beaconvalidator--validator"></a>
 ## Validator Classes (`#[meridias_beacon::validator]` & `@validator`)
 
 For complex or reusable validation logic, implement `meridias_beacon::validation::Validator` and annotate the struct with `#[meridias_beacon::validator]`:
@@ -135,12 +135,12 @@ let provider = MeridiasBeaconServiceProvider::new()
     .register_fixed_rate_limiter("strict-export", 10, 60);
 ```
 
-When exceeded, `@throttle` returns a `RateLimitException` (`extensions.category = "rate_limit"`).
+When exceeded, `@throttle` returns a `RateLimitException` (`extensions.category = "rateLimit"`, with optional `extensions.retryAfter`, `maxAttempts`, and `remaining`).
 
 <a name="query-security-complexity-depth--introspection"></a>
 ## Query Security (`@complexity`, Depth & Introspection)
 
-Configure global query security limits via `SecurityConfig` (or `BEACON_SECURITY_*` environment variables):
+Configure global query, batch, body, and upload limits via `SecurityConfig` (or `BEACON_SECURITY_*` environment variables, or `MeridiasBeaconConfig::production()`):
 
 ```rust
 use meridias_beacon::config::SecurityConfig;
@@ -149,9 +149,13 @@ let provider = MeridiasBeaconServiceProvider::new().security(SecurityConfig {
     max_query_complexity: 250,
     max_query_depth: 10,
     disable_introspection: true,
+    max_batch_size: 10,
+    ..Default::default()
 });
 ```
 
 - **Query Depth (`MaxQueryDepthRule`)**: Rejects queries exceeding `max_query_depth` (fragments are traversed accurately; introspection fields are excluded).
 - **Query Complexity (`MaxQueryComplexityRule` + `@complexity`)**: Assign static costs (`@complexity(cost: 15)`) or register dynamic `ComplexityResolverDirective` calculators (`@complexity(resolver: "listMultiplier")` via `MeridiasBeaconServiceProvider::register_complexity_resolver`).
 - **Introspection (`DisableIntrospectionRule`)**: Blocks `__schema` and `__type` when `disable_introspection` is `true`.
+- **Custom Query Validation Rules**: Register additional `QueryValidationRule` implementations via `MeridiasBeaconServiceProvider::register_validation_rule(...)`.
+- **Batch, Body & Upload Caps**: `SecurityConfig` also bounds `max_batch_size`, `max_batch_complexity` (`effective_max_batch_complexity()`), `max_body_bytes`, `max_upload_file_bytes`, `max_upload_files`, and `max_upload_total_bytes`. See [Security, Threat Model & Hardening](security.md) for the full threat model.

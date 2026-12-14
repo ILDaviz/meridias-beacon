@@ -4,7 +4,7 @@
   - [Registering guards](#registering-guards)
   - [Error handling (`AuthenticationErrorHandler`)](#error-handling-authenticationerrorhandler)
 - [Query Scoping (`@whereAuth`)](#query-scoping-whereauth)
-- [Authorization Policies (`#[meridias_beacon::policy]`)](#authorization-policies-lighthousepolicy)
+- [Authorization Policies (`#[meridias_beacon::policy]`)](#authorization-policies-meridias_beaconpolicy)
   - [Bridging `#[laravel::auth::policy]`](#bridging-laravelauthpolicy)
   - [All 6 `@can*` directives](#all-6-can-directives)
   - [Query-level policies (`@canQuery`)](#query-level-policies-canquery)
@@ -57,6 +57,8 @@ let provider = MeridiasBeaconServiceProvider::new()
     });
 ```
 
+Also available: `ContextAuthGuard` (reads pre-populated `AuthenticatedUser`, `Arc<dyn GraphQLObject>`, or `user_id` from `HttpGraphQLContext` / `UserGraphQLContext`), `AuthenticatedUser::from_any` / `from_id`, and `AttemptAuthentication` route middleware.
+
 <a name="error-handling-authenticationerrorhandler"></a>
 ### Error handling (`AuthenticationErrorHandler`)
 
@@ -77,7 +79,7 @@ type Query {
 - `column: "author_id"` injects `WHERE author_id = <user_id>`.
 - `relation: "author"` applies an existential relation constraint against the user ID.
 
-<a name="authorization-policies-lighthousepolicy"></a>
+<a name="authorization-policies-meridias_beaconpolicy"></a>
 ## Authorization Policies (`#[meridias_beacon::policy]`)
 
 <a name="bridging-laravelauthpolicy"></a>
@@ -141,7 +143,7 @@ Authorization denials return `extensions.category = "authorization"` with the `A
 <a name="query-level-policies-canquery"></a>
 ### Query-level policies (`@canQuery`)
 
-Return `QueryAuthorization::allow()`, `QueryAuthorization::deny("...")`, or `QueryAuthorization::allow_with_condition(WhereConditionNode::...)` from a policy method or `MeridiasBeaconServiceProvider::register_query_policy(...)` to inject row-level security conditions directly into SQL queries.
+Return `QueryAuthorization::allow()`, `QueryAuthorization::deny("...")`, or `QueryAuthorization::allow_with_condition(WhereConditionNode::...)` from a policy method or `MeridiasBeaconServiceProvider::register_query_policy(...)` to inject row-level security conditions directly into SQL queries. For standalone ability checks without a model policy struct, register callbacks with `MeridiasBeaconServiceProvider::register_gate(...)`.
 
 <a name="query--field-caching-cache-cachekey-clearcache"></a>
 ## Query & Field Caching (`@cache`, `@cacheKey`, `@clearCache`)
@@ -169,6 +171,7 @@ type Mutation {
 - `@cache(maxAge, private, tags)`: Caches field responses per argument/parent key (and per user when `private: true`).
 - `@cacheKey`: Marks the identifier field used to compute parent object cache keys.
 - `@clearCache`: Invalidates cache entries by `type` + `idSource` (`{ argument: "..." }` or `{ field: "..." }`), `field`, or `tags`.
+- **`QueryCache` & `QueryCacheConfig`**: Bounds in-memory document and fallback entry counts (`max_documents`, `max_entries`) with active TTL pruning, supports targeting a named `laravel::cache` store (`store`), custom `CacheKeyAndTags` via `with_cache_key_generator`, and `CacheFallbackMode::StrictContext` (`QueryCache::strict(...)`) in production.
 
 <a name="http-cache-control-headers-cachecontrol"></a>
 ## HTTP `Cache-Control` Headers (`@cacheControl`)

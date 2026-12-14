@@ -14,14 +14,14 @@
 <a name="introduction"></a>
 ## Introduction
 
-`meridias-beacon` is an SDL-first GraphQL server framework built on top of [`laravel-rust`](https://crates.io/crates/laravel-rust) (`0.2.0`). Instead of defining your GraphQL types imperatively in Rust code, you write standard GraphQL Schema Definition Language (`.graphql`) files annotated with Lighthouse directives (`@all`, `@paginate`, `@create`, `@guard`, `@rules`, `@whereConditions`, `@subscription`, and more).
+`meridias-beacon` is an SDL-first GraphQL server framework built on top of [`laravel-rust`](https://crates.io/crates/laravel-rust) (`0.3.0`). Instead of defining your GraphQL types imperatively in Rust code, you write standard GraphQL Schema Definition Language (`.graphql`) files annotated with Lighthouse directives (`@all`, `@paginate`, `@create`, `@guard`, `@rules`, `@whereConditions`, `@subscription`, and more).
 
 During application boot, `MeridiasBeaconServiceProvider` loads and validates your schema, runs AST manipulators to generate pagination/filtering/federation types, wires auto-discovered models, policies, resolvers, scalars, and validators, and mounts the `POST` and `GET` GraphQL endpoints on Laravel's router.
 
 <a name="installation"></a>
 ## Installation
 
-Add `meridias-beacon` and `laravel-rust` to your application's `Cargo.toml`. In accordance with `laravel-rust` package conventions, depend on `laravel-rust = "0.2.0"` with `default-features = false` and enable only the features your application needs:
+Add `meridias-beacon` and `laravel-rust` to your application's `Cargo.toml`. In accordance with `laravel-rust` package conventions, depend on `laravel-rust = "0.3.0"` with `default-features = false` and enable only the features your application needs:
 
 ```toml
 [package]
@@ -31,10 +31,13 @@ edition = "2024"
 rust-version = "1.99"
 
 [dependencies]
-laravel-rust = { version = "0.2.0", default-features = false, features = ["database-sqlite"] }
+laravel-rust = { version = "0.3.0", default-features = false, features = ["database-sqlite"] }
 meridias-beacon = { version = "0.1.0", default-features = false, features = ["database-sqlite"] }
 serde_json = "1"
 ```
+
+> [!IMPORTANT]
+> Enabling `database`, `search`, or `full` activates `laravel-rust/database`, which requires at least one concrete driver feature (`database-sqlite`, `database-postgres`, or `database-mysql`) to compile. Always pair `database`, `search`, or `full` with your target database driver feature(s).
 
 <a name="feature-flags"></a>
 ### Feature flags
@@ -48,6 +51,7 @@ serde_json = "1"
 | `database-postgres` | `database`, `laravel-rust/database-postgres` | PostgreSQL database driver |
 | `database-mysql` | `database`, `laravel-rust/database-mysql` | MySQL / MariaDB database driver |
 | `subscriptions` | `laravel-rust/reverb` | `@subscription`, `@broadcast`, Reverb/Pusher/Echo SSE/Log drivers |
+| `redis` | `laravel-rust/redis` | Live Redis persistence for `RedisSubscriptionStorage` via `laravel::redis` |
 | `federation` | — | Apollo Federation v1/v2 (`_service`, `_entities`, `BatchedEntityResolver`) |
 | `defer` | — | `@defer` incremental delivery (`multipart/mixed`) |
 | `async-mutations` | — | `@async` queued mutations (`AsyncMutationQueue`) |
@@ -56,7 +60,7 @@ serde_json = "1"
 | `search` | `database`, `laravel-rust/search` | `@search`, `@scoutBuilder`, `LaravelSearchableAdapter` |
 | `feature-flags` | — | `@feature` schema visibility & runtime gating |
 | `global-id` | — | Relay `@globalId`, `@node`, `Base64GlobalId`, `Query.node` |
-| `full` | All non-driver features | Enables every optional subsystem above |
+| `full` | All non-driver features | Enables `database`, `subscriptions`, `redis`, `federation`, `defer`, `async-mutations`, `tracing`, `search`, `feature-flags`, `global-id`, `opentelemetry` |
 
 <a name="configuration"></a>
 ## Configuration
@@ -68,38 +72,62 @@ serde_json = "1"
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `BEACON_ROUTE_URI` | `"/graphql"` | GraphQL HTTP endpoint path |
+| `BEACON_ROUTE_URI` | `"/graphql"` | GraphQL HTTP endpoint path (also accepts `BEACON_ROUTE` fallback) |
 | `BEACON_ROUTE_NAME` | `"graphql"` | Named route identifier |
 | `BEACON_ROUTE_PREFIX` | `""` | Optional route URI prefix |
 | `BEACON_ROUTE_DOMAIN` | `None` | Optional domain constraint |
-| `BEACON_ROUTE_MIDDLEWARE` | `"AcceptJson"` | Comma-separated route middleware names |
+| `BEACON_ROUTE_MIDDLEWARE` | `"AcceptJson"` | Comma-separated route middleware (`AcceptJson`, `AttemptAuthentication`, `EnsureXHR`, `LogGraphQLQueries`) |
 | `BEACON_SCHEMA_PATH` | `"graphql/schema.graphql"` | Root `.graphql` file path |
 | `BEACON_SCHEMA_CACHE_ENABLE` | `false` | Enable compiled schema AST caching |
 | `BEACON_SCHEMA_CACHE_PATH` | `"bootstrap/cache/beacon-schema.graphql"` | Cached schema file path |
 | `BEACON_QUERY_CACHE_ENABLE` | `true` | Enable executable query document cache |
+| `BEACON_QUERY_CACHE_STORE` | `None` | Optional `laravel::cache` store name for field caching |
 | `BEACON_QUERY_CACHE_TTL` | `1800` | Query cache TTL in seconds |
+| `BEACON_QUERY_CACHE_MAX_DOCUMENTS` | `1024` | Max parsed documents kept in memory (`0` = unlimited) |
+| `BEACON_QUERY_CACHE_MAX_ENTRIES` | `4096` | Max fallback field-cache entries kept in memory (`0` = unlimited) |
+| `BEACON_NAMESPACES_MODELS` | `"crate::models"` | Comma-separated model namespaces |
+| `BEACON_NAMESPACES_QUERIES` | `"crate::graphql::queries"` | Comma-separated query resolver namespaces |
+| `BEACON_NAMESPACES_MUTATIONS` | `"crate::graphql::mutations"` | Comma-separated mutation resolver namespaces |
+| `BEACON_ERROR_HANDLERS` | `"AuthenticationErrorHandler,AuthorizationErrorHandler,ValidationErrorHandler,ReportingErrorHandler"` | Comma-separated error handler pipeline (`RethrowingErrorHandler`, `AlwaysReportingErrorHandler`, etc.) |
 | `BEACON_GUARDS` | `"web"` | Comma-separated default `@guard` names |
+| `BEACON_PAGINATION_DEFAULT_COUNT` | `None` | Default `@paginate` page size |
+| `BEACON_PAGINATION_MAX_COUNT` | `100` | Maximum `@paginate` page size |
+| `BEACON_ORDER_BY_MOST_RECENT_COLUMN` | `"created_at"` | Default column for `@orderBy` most-recent ordering |
+| `BEACON_WHERE_CONDITIONS_ALLOW_CUSTOM_OPERATORS` | `false` | Allow custom `Operator` handlers in `@whereConditions` |
 | `BEACON_BATCHLOAD_RELATIONS` | `true` | Enable anti-N+1 relation batch loading |
 | `BEACON_TRANSACTIONAL_MUTATIONS` | `true` | Wrap ORM mutations in DB transactions |
-| `BEACON_PAGINATION_DEFAULT_COUNT` | `None` | Default `@paginate` page size |
-| `BEACON_PAGINATION_MAX_COUNT` | `None` | Maximum `@paginate` page size |
-| `BEACON_SECURITY_MAX_QUERY_COMPLEXITY` | `0` | Max query complexity (`0` = unlimited) |
-| `BEACON_SECURITY_MAX_QUERY_DEPTH` | `0` | Max query depth (`0` = unlimited) |
-| `BEACON_SECURITY_DISABLE_INTROSPECTION` | `false` | Disable `__schema` / `__type` introspection |
-| `BEACON_BROADCASTER` | `"reverb"` | Subscription driver (`reverb`, `pusher`, `echo`, `log`) |
 | `BEACON_SUBSCRIPTIONS_STORAGE` | `"cache"` | Subscription storage (`cache`, `redis`) |
+| `BEACON_BROADCASTER` | `"reverb"` | Subscription driver (`reverb`, `pusher`, `echo`, `log`) |
+| `BEACON_SUBSCRIPTIONS_STORAGE_TTL` | `None` | Optional subscriber storage TTL in seconds |
+| `BEACON_SUBSCRIPTIONS_EXCLUDE_EMPTY` | `false` | Skip broadcasting when no subscribers match the topic |
+| `BEACON_SUBSCRIPTIONS_QUEUE_BROADCASTS` | `false` | Dispatch subscription broadcasts onto `laravel::queue` |
+| `BEACON_SUBSCRIPTIONS_BROADCASTS_QUEUE_NAME` | `None` | Optional queue name for queued broadcasts |
 | `BEACON_SUBSCRIPTIONS_VERSION` | `2` | Subscription extension format (`1` or `2`) |
+| `BEACON_SUBSCRIPTIONS_VERIFY_WEBHOOK_SIGNATURE` | `false` | Require HMAC-SHA256 verification on `/graphql/subscriptions/webhook` (`true` in `production()`) |
+| `BEACON_SUBSCRIPTIONS_WEBHOOK_SECRET` | `None` | Explicit HMAC secret for webhooks (defaults to active Reverb/Pusher secret) |
+| `BEACON_SUBSCRIPTIONS_WEBHOOK_MAX_AGE` | `300` | Max webhook `time_ms` age in seconds (`0` disables replay window) |
+| `BEACON_FEDERATION_ENTITIES_NAMESPACE` | `"crate::graphql::entities"` | Namespace prefix for federated entity resolvers |
 | `BEACON_TRACING_DRIVER` | `"apollo"` | Tracing driver (`apollo`, `federated`) |
 | `BEACON_TRACING_ENABLED` | `false` | Enable global query tracing |
-| `BEACON_DEBUG` | `1` | Debug level controlling internal error exposure |
+| `BEACON_TRACING_ALLOW_FTV1_HEADER` | `true` | Allow `apollo-federation-include-trace: ftv1` header (`false` in `production()`) |
+| `BEACON_SECURITY_MAX_QUERY_COMPLEXITY` | `500` | Max query complexity (`0` = unlimited) |
+| `BEACON_SECURITY_MAX_QUERY_DEPTH` | `15` | Max query depth (`0` = unlimited) |
+| `BEACON_SECURITY_DISABLE_INTROSPECTION` | `false` | Disable `__schema` / `__type` introspection (`true` in `production()`) |
+| `BEACON_SECURITY_MAX_BATCH_SIZE` | `20` | Max operations in a batched GraphQL request (`0` = unlimited) |
+| `BEACON_SECURITY_MAX_BATCH_COMPLEXITY` | `None` | Aggregate batch complexity cap (inherits `max_query_complexity`; `0` = unlimited) |
+| `BEACON_SECURITY_MAX_BODY_BYTES` | `2097152` | Max HTTP JSON body size in bytes (2 MiB) |
+| `BEACON_SECURITY_MAX_UPLOAD_FILE_BYTES` | `10485760` | Max byte size per uploaded multipart file (10 MiB) |
+| `BEACON_SECURITY_MAX_UPLOAD_FILES` | `20` | Max uploaded files per multipart request |
+| `BEACON_SECURITY_MAX_UPLOAD_TOTAL_BYTES` | `20971520` | Max combined byte size of uploaded files per request (20 MiB) |
+| `BEACON_DEBUG` | `0` | Debug level (`0` redacts internal errors; `> 0` exposes internal details) |
 
 <a name="configuring-via-rust"></a>
 ### Configuring via Rust
 
-You can customize `MeridiasBeaconConfig` directly on `MeridiasBeaconServiceProvider` or via `Application::configure()`:
+You can customize `MeridiasBeaconConfig` directly on `MeridiasBeaconServiceProvider` or via `Application::configure()`. For production deployments, start from `MeridiasBeaconConfig::production()` (see [Security, Threat Model & Hardening](security.md)):
 
 ```rust
-use meridias_beacon::MeridiasBeaconServiceProvider;
+use meridias_beacon::prelude::*;
 use meridias_beacon::config::{PaginationConfig, SecurityConfig};
 
 let provider = MeridiasBeaconServiceProvider::new()
@@ -112,10 +140,14 @@ let provider = MeridiasBeaconServiceProvider::new()
         max_query_complexity: 250,
         max_query_depth: 10,
         disable_introspection: false,
+        ..Default::default()
     })
     .batchload_relations(true)
     .transactional_mutations(true);
 ```
+
+> [!TIP]
+> `use meridias_beacon::prelude::*;` imports everyday traits, macros, and `MeridiasBeaconServiceProvider` without shadowing `std::result::Result`. Import `meridias_beacon::Result` and `MeridiasBeaconError` explicitly when writing resolvers.
 
 <a name="registering-the-service-provider"></a>
 ## Registering the Service Provider

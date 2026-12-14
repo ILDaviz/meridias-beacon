@@ -6,9 +6,9 @@
 - ## Database & Operations
   - [Models, Relations & Pagination](models.md)
   - [Mutations & Nested Writes](mutations.md)
-  - [Validation & Security](validation.md)
+  - [Validation, Rate Limiting & Query Security](validation.md)
 - ## Security & Caching
-  - [Authentication, Policies & Caching](auth.md)
+  - [Authentication, Authorization & Caching](auth.md)
   - [Security, Threat Model & Hardening](security.md)
   - [Security Policy](../SECURITY.md)
 - ## Real-Time & Async

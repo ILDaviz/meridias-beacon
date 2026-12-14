@@ -1,4 +1,4 @@
-//! ORM bridge and adapters over `laravel::model` (`laravel-rust 0.2.0`).
+//! ORM bridge and adapters over `laravel::model` (`laravel-rust 0.3.0`).
 //!
 //! Provides:
 //! - Enriched [`GraphQLModel`] trait (table, primary key, connection, columns, writable columns,

@@ -8,6 +8,7 @@
 - [Inline Test Schemas (`UsesTestSchema` & `TestSchemaProvider`)](#inline-test-schemas-usestestschema--testschemaprovider)
 - [Mocking Resolvers (`@mock`, `MocksResolvers`, `MockableResolver`)](#mocking-resolvers-mock-mocksresolvers-mockableresolver)
 - [Testing Subscriptions (`TestsSubscriptions` & `SubscriptionTestHelper`)](#testing-subscriptions-testssubscriptions--subscriptiontesthelper)
+- [Error Rethrowing & Debug Mode (`RethrowingErrorHandler`)](#error-rethrowing--debug-mode-rethrowingerrorhandler)
 - [Refreshing Schema Cache (`RefreshesSchemaCache`)](#refreshing-schema-cache-refreshesschemacache)
 - [Testing with SQLite In-Memory & `QueryCounter`](#testing-with-sqlite-in-memory--querycounter)
 
@@ -19,12 +20,11 @@
 <a name="sending-graphql-requests-makesgraphqlrequests"></a>
 ## Sending GraphQL Requests (`MakesGraphQLRequests`)
 
-Import `meridias_beacon::testing::{GraphQLTestResponseExt, MakesGraphQLRequests}` to call GraphQL helpers directly on `laravel::Application`:
+Import `meridias_beacon::testing::prelude::*` (which re-exports `meridias_beacon::prelude::*`, all testing traits/helpers, and `serde_json::json`) to call GraphQL helpers directly on `laravel::Application`:
 
 ```rust
 use laravel::Application;
-use meridias_beacon::testing::{GraphQLTestResponseExt, MakesGraphQLRequests};
-use serde_json::json;
+use meridias_beacon::testing::prelude::*;
 
 #[laravel::test(app = create_test_app)]
 async fn lists_published_posts(app: Application) {
@@ -129,10 +129,18 @@ let channel = SubscriptionTestHelper::extract_channel(&sub_resp.json(), Some("po
 helper.assert_broadcasted_count(&channel, 1);
 ```
 
+<a name="error-rethrowing--debug-mode-rethrowingerrorhandler"></a>
+## Error Rethrowing & Debug Mode (`RethrowingErrorHandler`)
+
+Because `BEACON_DEBUG` defaults to `0` (`debug == false`), internal errors (`MeridiasBeaconError::Internal`) are redacted to `"Internal server error"` in GraphQL responses unless debug mode is enabled. In tests:
+
+- Set `("BEACON_DEBUG", "1")` on your test application when asserting raw internal or directive error messages.
+- Or register `RethrowingErrorHandler::new()` (panics on non-client-safe internal errors) or `RethrowingErrorHandler::all()` (panics on all GraphQL errors) via `.register_error_handler(...)` or `BEACON_ERROR_HANDLERS=RethrowingErrorHandler` so unexpected errors fail loudly with the full underlying error message.
+
 <a name="refreshing-schema-cache-refreshesschemacache"></a>
 ## Refreshing Schema Cache (`RefreshesSchemaCache`)
 
-Clear file-based `ASTCache` artifacts before/after tests using `RefreshesSchemaCache::clear_for_app(&app).await` or an RAII `RefreshesSchemaCache::guard(path)` that cleans up on drop.
+Clear file-based `ASTCache` artifacts before/after tests using `RefreshesSchemaCache::clear_for_app(&app).await` or an RAII `SchemaCacheGuard` (`RefreshesSchemaCache::guard(path)`) that cleans up on drop.
 
 <a name="testing-with-sqlite-in-memory--querycounter"></a>
 ## Testing with SQLite In-Memory & `QueryCounter`

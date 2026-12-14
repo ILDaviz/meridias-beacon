@@ -156,5 +156,5 @@ Disabled `@feature` items are automatically hidden from GraphQL introspection (`
 Enable `tracing` (and optionally `opentelemetry`) to record per-phase and per-resolver timings:
 
 - **Apollo Tracing (`driver: "apollo"`)**: Populates `extensions.tracing` when `TracingConfig::enabled` is `true` or on fields decorated with `@tracing`.
-- **Federated Tracing (`driver: "federated"` or header `apollo-federation-include-trace: ftv1`)**: Encodes `extensions.ftv1` using the Apollo protobuf wire format.
+- **Federated Tracing (`driver: "federated"` or header `apollo-federation-include-trace: ftv1`)**: Encodes `extensions.ftv1` using the Apollo protobuf wire format (on-demand `ftv1` header tracing is controlled by `TracingConfig::allow_ftv1_header` / `BEACON_TRACING_ALLOW_FTV1_HEADER`, set to `false` in `MeridiasBeaconConfig::production()`).
 - **Native `tracing` & OpenTelemetry**: Use `operation_span`, `field_span`, `record_span_error`, and `OpenTelemetryBridge` (`OpenTelemetryGraphQLConfig`) to export GraphQL spans into `laravel-rust`'s OpenTelemetry pipeline.

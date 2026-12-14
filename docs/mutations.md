@@ -227,7 +227,7 @@ type Mutation {
 <a name="file-uploads-upload--upload"></a>
 ## File Uploads (`Upload` & `@upload`)
 
-Use the built-in `Upload` scalar and `@upload` directive to store multipart file uploads (via `axum::extract::Multipart` following the GraphQL Multipart Request spec) onto a Laravel storage disk:
+Use the built-in `Upload` scalar and `@upload` directive to store multipart file uploads (via `axum::extract::Multipart` following the GraphQL Multipart Request spec) onto a Laravel storage disk (or `upload_local_root(...)` in tests). `GraphQLController` enforces `SecurityConfig` upload limits (`max_upload_files`, `max_upload_file_bytes`, `max_upload_total_bytes`), validates `map` paths (`variables.*` / `<idx>.variables.*`), sanitizes file extensions, and rejects path traversal in `@upload(path: "...")`:
 
 ```graphql
 type Mutation {
