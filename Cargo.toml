@@ -30,7 +30,7 @@ hmac = "0.12"
 http = "1"
 inventory = "0.3"
 laravel-rust = { version = "0.3.0", default-features = false }
-meridias-beacon-macros = { version = "0.1.0", path = "crates/meridias-beacon-macros" }
+meridias-beacon-macros = { version = "0.1.1", path = "crates/meridias-beacon-macros" }
 proc-macro2 = "1"
 prost = "0.14"
 quote = "1"

@@ -7,12 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-17
+
 ### Added
 
 - **`redis` Cargo feature & live `RedisSubscriptionStorage`**: Added optional `redis` feature (`laravel-rust/redis`, included in `full`) backing `RedisSubscriptionStorage` with `laravel::redis`, plus `strict_production()` guardrails on both `CacheSubscriptionStorage` and `RedisSubscriptionStorage`.
 - **Ergonomic preludes**: Added slim `meridias_beacon::prelude` and `meridias_beacon::testing::prelude` (`json!`, testing traits, and helpers).
 - **Security documentation & verification suites**: Added [SECURITY.md](SECURITY.md), [docs/security.md](docs/security.md), `security_verification`, and `load_and_soak` integration suites.
 - **`#[meridias_beacon::resolver]` field resolver registration**: `(root, args, ctx)` resolvers now also register a `FieldResolverRegistration` supporting `ResolvedValue`, `JsonValue`, and `serde::Deserialize` root types as well as `GraphQLContext` injection.
+
+### Performance
+
+- **Zero-`COUNT(*)` pagination fast path**: Forward Relay `@paginate(type: CONNECTION)` queries that do not select `pageInfo { total / lastPage }` now fetch `LIMIT (first + 1)` in a single SQL query, and `@paginate(type: PAGINATOR)` skips `COUNT(*)` when `paginatorInfo` is omitted.
+- **SQL `GROUP BY` relation counting**: `CountModelsLoader` (`@count(relation: "...")`) now executes a single aggregated `SELECT <fk>, COUNT(*) ... GROUP BY <fk>` query for unfiltered `HasMany`/`HasOne` relations instead of hydrating full child models into memory.
+- **O(1) batch loader cache**: Switched `RelationBatchLoader` internal cache from `BTreeMap` to `HashMap`.
+- **Concurrent subscription fan-out**: Added a zero-dependency same-task bounded concurrency combinator (`join_all_bounded`) for `BroadcastSubscriptionJob::execute`, preserving `laravel::context::Context` task-locals on multi-connection network pools.
+- **Bounded memory & non-blocking logging**: Replaced unbounded `Vec` recorders in `LifecycleEventBus` and all 4 subscription broadcasters (`LogBroadcaster`, `ReverbBroadcaster`, `PusherBroadcaster`, `EchoBroadcaster`) with bounded `VecDeque` ring buffers (`with_max_recorded(usize)`), added a lock-free `AtomicBool` fast path on `LifecycleEventBus`, and lowered `LogBroadcaster` emission to `tracing::debug!`.
+- **Zero-allocation executor fast paths**: Skipped redundant JSON variable coercion round-trips when an operation has no variables, and bypassed `BTreeMap`/`String` allocations in `merge_repeated_fields` when all response keys are distinct.
 
 ### Changed
 
