@@ -15,5 +15,6 @@ bootstrap/cache/
 .DS_Store
 Thumbs.db
 
-# Isolated stress test harness
+# Isolated stress test & PHP comparison benchmark harnesses
 stress-test/
+laravel-php-test/

@@ -1,7 +1,7 @@
 //! Per-request anti-N+1 batch loading infrastructure: [`BatchKey`],
 //! [`RelationBatchLoader`], and [`BatchLoaderRegistry`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -54,7 +54,7 @@ impl BatchKey {
 /// for O(1) lookup during field resolution.
 pub struct RelationBatchLoader {
     loader: Arc<dyn ModelsLoader>,
-    cache: Mutex<BTreeMap<String, LoadedRelation>>,
+    cache: Mutex<HashMap<String, LoadedRelation>>,
 }
 
 impl fmt::Debug for RelationBatchLoader {
@@ -73,7 +73,7 @@ impl RelationBatchLoader {
     pub fn new(loader: Arc<dyn ModelsLoader>) -> Self {
         Self {
             loader,
-            cache: Mutex::new(BTreeMap::new()),
+            cache: Mutex::new(HashMap::new()),
         }
     }
 

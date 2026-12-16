@@ -196,14 +196,19 @@ pub async fn execute_batch(
             let Ok(op) = doc.operations.get(req.operation_name.as_deref()) else {
                 continue;
             };
-            let raw_vars_json = JsonValue::Object(req.variables.clone().unwrap_or_default());
-            let coerced_vars_json: JsonMap<String, JsonValue> =
+            let coerced_vars_json: JsonMap<String, JsonValue> = if op.variables.is_empty()
+                && req.variables.as_ref().is_none_or(JsonMap::is_empty)
+            {
+                JsonMap::new()
+            } else {
+                let raw_vars_json = JsonValue::Object(req.variables.clone().unwrap_or_default());
                 serde_json::from_value::<ApolloJsonMap>(raw_vars_json)
                     .ok()
                     .and_then(|v| coerce_variable_values(schema.schema(), op, &v).ok())
                     .and_then(|cv| serde_json::to_value(cv.as_ref()).ok())
                     .and_then(|v| v.as_object().cloned())
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+            };
 
             let qctx = QueryValidationContext::new(schema.schema(), &doc)
                 .with_operation_name(req.operation_name.as_deref())
@@ -316,47 +321,62 @@ pub(super) async fn execute_inner_with_options(
         return GraphQLExecutionResult::Single(GraphQLResponse::from_errors(pool.take_all()));
     }
 
-    let raw_vars_json = JsonValue::Object(request.variables.clone().unwrap_or_default());
-    let apollo_vars_in: ApolloJsonMap = match serde_json::from_value(raw_vars_json) {
-        Ok(v) => v,
-        Err(err) => {
-            let pool = ErrorPool::new();
-            pool.record(
-                &MeridiasBeaconError::Json(err),
-                Vec::new(),
-                Vec::new(),
-                schema.error_handlers(),
-                debug,
-            );
-            return GraphQLExecutionResult::Single(GraphQLResponse::from_errors(pool.take_all()));
-        }
-    };
+    let (coerced_vars, coerced_vars_json): (
+        apollo_compiler::validation::Valid<ApolloJsonMap>,
+        JsonMap<String, JsonValue>,
+    ) = if operation.variables.is_empty()
+        && request.variables.as_ref().is_none_or(JsonMap::is_empty)
+    {
+        (
+            apollo_compiler::validation::Valid::assume_valid(ApolloJsonMap::new()),
+            JsonMap::new(),
+        )
+    } else {
+        let raw_vars_json = JsonValue::Object(request.variables.clone().unwrap_or_default());
+        let apollo_vars_in: ApolloJsonMap = match serde_json::from_value(raw_vars_json) {
+            Ok(v) => v,
+            Err(err) => {
+                let pool = ErrorPool::new();
+                pool.record(
+                    &MeridiasBeaconError::Json(err),
+                    Vec::new(),
+                    Vec::new(),
+                    schema.error_handlers(),
+                    debug,
+                );
+                return GraphQLExecutionResult::Single(GraphQLResponse::from_errors(
+                    pool.take_all(),
+                ));
+            }
+        };
 
-    let coerced_vars = match coerce_variable_values(schema.schema(), operation, &apollo_vars_in) {
-        Ok(vars) => vars,
-        Err(req_err) => {
-            let gql = req_err.to_graphql_error(&doc.sources);
-            let mut extensions = JsonMap::new();
-            extensions.insert(
-                "category".to_owned(),
-                JsonValue::String("graphql".to_owned()),
-            );
-            return GraphQLExecutionResult::Single(GraphQLResponse::from_errors(vec![
-                GraphQLErrorItem {
-                    message: gql.message,
-                    locations: gql.locations.into_iter().map(Into::into).collect(),
-                    path: Vec::new(),
-                    extensions,
-                },
-            ]));
-        }
-    };
+        let coerced_vars = match coerce_variable_values(schema.schema(), operation, &apollo_vars_in)
+        {
+            Ok(vars) => vars,
+            Err(req_err) => {
+                let gql = req_err.to_graphql_error(&doc.sources);
+                let mut extensions = JsonMap::new();
+                extensions.insert(
+                    "category".to_owned(),
+                    JsonValue::String("graphql".to_owned()),
+                );
+                return GraphQLExecutionResult::Single(GraphQLResponse::from_errors(vec![
+                    GraphQLErrorItem {
+                        message: gql.message,
+                        locations: gql.locations.into_iter().map(Into::into).collect(),
+                        path: Vec::new(),
+                        extensions,
+                    },
+                ]));
+            }
+        };
 
-    let coerced_vars_json: JsonMap<String, JsonValue> =
-        serde_json::to_value(coerced_vars.as_ref())
+        let coerced_vars_json = serde_json::to_value(coerced_vars.as_ref())
             .ok()
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
+        (coerced_vars, coerced_vars_json)
+    };
 
     let op_type_str = match operation.operation_type {
         OperationType::Query => "query",

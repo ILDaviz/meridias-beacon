@@ -333,6 +333,7 @@ mod search_tests {
             before: None,
             default_count: None,
             max_count: None,
+            needs_total: true,
         };
         let paginator_val = registry
             .search_registry
@@ -355,6 +356,7 @@ mod search_tests {
             before: None,
             default_count: None,
             max_count: None,
+            needs_total: false,
         };
         let simple_val = registry
             .search_registry
@@ -376,6 +378,7 @@ mod search_tests {
             before: None,
             default_count: None,
             max_count: None,
+            needs_total: true,
         };
         let conn_val = registry
             .search_registry

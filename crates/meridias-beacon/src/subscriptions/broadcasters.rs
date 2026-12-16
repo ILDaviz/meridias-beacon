@@ -3,7 +3,7 @@
 //! [`ReverbBroadcaster`], [`PusherBroadcaster`], [`EchoBroadcaster`] (SSE),
 //! and [`LogBroadcaster`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -25,6 +25,28 @@ use super::subscription::Subscriber;
 
 /// Default Pusher / Reverb / SSE event name emitted for Lighthouse GraphQL subscriptions.
 pub const MERIDIAS_BEACON_SUBSCRIPTION_EVENT: &str = "lighthouse-subscription";
+
+/// Default ring-buffer capacity for in-memory [`BroadcastRecord`] history across drivers.
+///
+/// Prevents unbounded memory growth under high-volume production fan-out while preserving
+/// full inspection history for tests and diagnostics.
+pub const DEFAULT_MAX_RECORDED_BROADCASTS: usize = 1024;
+
+fn push_bounded_record(
+    recorded: &Mutex<VecDeque<BroadcastRecord>>,
+    max_recorded: usize,
+    record: BroadcastRecord,
+) {
+    if max_recorded == 0 {
+        return;
+    }
+    if let Ok(mut guard) = recorded.lock() {
+        while guard.len() >= max_recorded {
+            guard.pop_front();
+        }
+        guard.push_back(record);
+    }
+}
 
 /// Recorded broadcast emission captured by drivers for inspection and `TestsSubscriptions`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -174,7 +196,8 @@ pub fn sign_pusher_channel_grant(
 pub struct ReverbBroadcaster {
     settings: ReverbSettings,
     live_publish: bool,
-    recorded: Arc<Mutex<Vec<BroadcastRecord>>>,
+    recorded: Arc<Mutex<VecDeque<BroadcastRecord>>>,
+    max_recorded: usize,
 }
 
 impl fmt::Debug for ReverbBroadcaster {
@@ -203,8 +226,16 @@ impl ReverbBroadcaster {
         Self {
             settings,
             live_publish: false,
-            recorded: Arc::new(Mutex::new(Vec::new())),
+            recorded: Arc::new(Mutex::new(VecDeque::new())),
+            max_recorded: DEFAULT_MAX_RECORDED_BROADCASTS,
         }
+    }
+
+    /// Configures maximum in-memory recorded broadcasts (`0` disables recording).
+    #[must_use]
+    pub const fn with_max_recorded(mut self, max_recorded: usize) -> Self {
+        self.max_recorded = max_recorded;
+        self
     }
 
     /// Enables live publishing through `laravel::broadcast` when executing inside a Laravel app context.
@@ -246,15 +277,17 @@ impl SubscriptionBroadcaster for ReverbBroadcaster {
                 })?;
         }
 
-        if let Ok(mut guard) = self.recorded.lock() {
-            guard.push(BroadcastRecord {
+        push_bounded_record(
+            &self.recorded,
+            self.max_recorded,
+            BroadcastRecord {
                 driver: "reverb".to_owned(),
                 channel: subscriber.channel.clone(),
                 event: MERIDIAS_BEACON_SUBSCRIPTION_EVENT.to_owned(),
                 payload,
                 more: true,
-            });
-        }
+            },
+        );
         Ok(())
     }
 
@@ -278,7 +311,7 @@ impl SubscriptionBroadcaster for ReverbBroadcaster {
     fn recorded(&self) -> Vec<BroadcastRecord> {
         self.recorded
             .lock()
-            .map(|g| g.clone())
+            .map(|g| g.iter().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -308,7 +341,8 @@ pub struct PusherBroadcaster {
     settings: ReverbSettings,
     cluster: String,
     transport: Option<PusherTransportFn>,
-    recorded: Arc<Mutex<Vec<BroadcastRecord>>>,
+    recorded: Arc<Mutex<VecDeque<BroadcastRecord>>>,
+    max_recorded: usize,
 }
 
 impl fmt::Debug for PusherBroadcaster {
@@ -340,8 +374,16 @@ impl PusherBroadcaster {
             settings: ReverbSettings::new(app_id, key, secret),
             cluster: cluster.into(),
             transport: None,
-            recorded: Arc::new(Mutex::new(Vec::new())),
+            recorded: Arc::new(Mutex::new(VecDeque::new())),
+            max_recorded: DEFAULT_MAX_RECORDED_BROADCASTS,
         }
+    }
+
+    /// Configures maximum in-memory recorded broadcasts (`0` disables recording).
+    #[must_use]
+    pub const fn with_max_recorded(mut self, max_recorded: usize) -> Self {
+        self.max_recorded = max_recorded;
+        self
     }
 
     /// Attaches an async HTTP transport callback invoked on every Pusher broadcast.
@@ -408,15 +450,17 @@ impl SubscriptionBroadcaster for PusherBroadcaster {
             transport(path, query, body).await?;
         }
 
-        if let Ok(mut guard) = self.recorded.lock() {
-            guard.push(BroadcastRecord {
+        push_bounded_record(
+            &self.recorded,
+            self.max_recorded,
+            BroadcastRecord {
                 driver: "pusher".to_owned(),
                 channel: subscriber.channel.clone(),
                 event: MERIDIAS_BEACON_SUBSCRIPTION_EVENT.to_owned(),
                 payload,
                 more: true,
-            });
-        }
+            },
+        );
         Ok(())
     }
 
@@ -440,7 +484,7 @@ impl SubscriptionBroadcaster for PusherBroadcaster {
     fn recorded(&self) -> Vec<BroadcastRecord> {
         self.recorded
             .lock()
-            .map(|g| g.clone())
+            .map(|g| g.iter().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -458,7 +502,8 @@ impl SubscriptionBroadcaster for PusherBroadcaster {
 pub struct EchoBroadcaster {
     channels: Arc<RwLock<BTreeMap<String, tokio_broadcast::Sender<SseEvent>>>>,
     buffers: Arc<RwLock<BTreeMap<String, Vec<SseEvent>>>>,
-    recorded: Arc<Mutex<Vec<BroadcastRecord>>>,
+    recorded: Arc<Mutex<VecDeque<BroadcastRecord>>>,
+    max_recorded: usize,
     capacity: usize,
 }
 
@@ -475,9 +520,17 @@ impl EchoBroadcaster {
         Self {
             channels: Arc::new(RwLock::new(BTreeMap::new())),
             buffers: Arc::new(RwLock::new(BTreeMap::new())),
-            recorded: Arc::new(Mutex::new(Vec::new())),
+            recorded: Arc::new(Mutex::new(VecDeque::new())),
+            max_recorded: DEFAULT_MAX_RECORDED_BROADCASTS,
             capacity: capacity.max(1),
         }
+    }
+
+    /// Configures maximum in-memory recorded broadcasts (`0` disables recording).
+    #[must_use]
+    pub const fn with_max_recorded(mut self, max_recorded: usize) -> Self {
+        self.max_recorded = max_recorded;
+        self
     }
 
     /// Subscribes to live [`SseEvent`]s published on `channel`.
@@ -539,22 +592,24 @@ impl SubscriptionBroadcaster for EchoBroadcaster {
                 .or_insert_with(|| tokio_broadcast::channel(self.capacity).0);
             let _ = sender.send(sse);
         }
-        if let Ok(mut guard) = self.recorded.lock() {
-            guard.push(BroadcastRecord {
+        push_bounded_record(
+            &self.recorded,
+            self.max_recorded,
+            BroadcastRecord {
                 driver: "echo".to_owned(),
                 channel: subscriber.channel.clone(),
                 event: MERIDIAS_BEACON_SUBSCRIPTION_EVENT.to_owned(),
                 payload,
                 more: true,
-            });
-        }
+            },
+        );
         Ok(())
     }
 
     fn recorded(&self) -> Vec<BroadcastRecord> {
         self.recorded
             .lock()
-            .map(|g| g.clone())
+            .map(|g| g.iter().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -568,18 +623,35 @@ impl SubscriptionBroadcaster for EchoBroadcaster {
     }
 }
 
-/// **Log** broadcast driver for local development: logs each broadcast via `tracing::info!`
-/// and captures records in memory for diagnostics and tests.
-#[derive(Debug, Clone, Default)]
+/// **Log** broadcast driver for local development: logs each broadcast via `tracing::debug!`
+/// and captures bounded records in memory for diagnostics and tests.
+#[derive(Debug, Clone)]
 pub struct LogBroadcaster {
-    recorded: Arc<Mutex<Vec<BroadcastRecord>>>,
+    recorded: Arc<Mutex<VecDeque<BroadcastRecord>>>,
+    max_recorded: usize,
+}
+
+impl Default for LogBroadcaster {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LogBroadcaster {
-    /// Creates a new [`LogBroadcaster`].
+    /// Creates a new [`LogBroadcaster`] with [`DEFAULT_MAX_RECORDED_BROADCASTS`] retention.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            recorded: Arc::new(Mutex::new(VecDeque::new())),
+            max_recorded: DEFAULT_MAX_RECORDED_BROADCASTS,
+        }
+    }
+
+    /// Configures maximum in-memory recorded broadcasts (`0` disables recording).
+    #[must_use]
+    pub const fn with_max_recorded(mut self, max_recorded: usize) -> Self {
+        self.max_recorded = max_recorded;
+        self
     }
 }
 
@@ -591,7 +663,7 @@ impl SubscriptionBroadcaster for LogBroadcaster {
 
     async fn broadcast(&self, subscriber: &Subscriber, data: JsonValue) -> Result<()> {
         let payload = wrap_subscription_payload(data, true);
-        tracing::info!(
+        tracing::debug!(
             driver = "log",
             channel = %subscriber.channel,
             topic = %subscriber.topic,
@@ -599,22 +671,24 @@ impl SubscriptionBroadcaster for LogBroadcaster {
             payload = %payload,
             "Lighthouse GraphQL subscription broadcast"
         );
-        if let Ok(mut guard) = self.recorded.lock() {
-            guard.push(BroadcastRecord {
+        push_bounded_record(
+            &self.recorded,
+            self.max_recorded,
+            BroadcastRecord {
                 driver: "log".to_owned(),
                 channel: subscriber.channel.clone(),
                 event: MERIDIAS_BEACON_SUBSCRIPTION_EVENT.to_owned(),
                 payload,
                 more: true,
-            });
-        }
+            },
+        );
         Ok(())
     }
 
     fn recorded(&self) -> Vec<BroadcastRecord> {
         self.recorded
             .lock()
-            .map(|g| g.clone())
+            .map(|g| g.iter().cloned().collect())
             .unwrap_or_default()
     }
 

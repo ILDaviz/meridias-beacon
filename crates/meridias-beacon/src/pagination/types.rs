@@ -79,6 +79,9 @@ pub struct PaginationArgs {
     pub default_count: Option<usize>,
     /// Effective maximum count (directive override or `PaginationConfig::max_count`).
     pub max_count: Option<usize>,
+    /// Whether the caller's GraphQL selection set requires an exact `COUNT(*)` query
+    /// (e.g. `paginatorInfo` or `pageInfo { total / lastPage }`). Defaults to `true`.
+    pub needs_total: bool,
 }
 
 impl PaginationArgs {
@@ -94,6 +97,7 @@ impl PaginationArgs {
             before: None,
             default_count: None,
             max_count: None,
+            needs_total: true,
         }
     }
 
@@ -114,7 +118,15 @@ impl PaginationArgs {
             before,
             default_count: None,
             max_count: None,
+            needs_total: true,
         }
+    }
+
+    /// Sets whether an exact `COUNT(*)` query is required for this paginated field.
+    #[must_use]
+    pub const fn with_needs_total(mut self, needs_total: bool) -> Self {
+        self.needs_total = needs_total;
+        self
     }
 
     /// Extracts and validates [`PaginationArgs`] from coerced GraphQL field arguments,
@@ -189,6 +201,7 @@ impl PaginationArgs {
             before,
             default_count,
             max_count,
+            needs_total: !matches!(pagination_type, PaginationType::Simple),
         })
     }
 

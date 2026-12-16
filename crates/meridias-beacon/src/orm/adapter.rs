@@ -468,15 +468,30 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
                 ))
             }
             PaginationType::Paginator => {
-                let total = self.fetch_count(&base_spec).await? as usize;
-                let window = pagination.resolve_window(Some(total))?;
-                let query = self
+                let window = pagination.resolve_window(None)?;
+                let rows_query = self
                     .build_query(&base_spec)?
                     .offset(window.offset as u64)
                     .limit(window.limit as u64);
-                let rows: Vec<M> = query.get().await.map_err(|err| {
-                    MeridiasBeaconError::internal(format!("Database paginator query failed: {err}"))
-                })?;
+
+                let (total, rows): (usize, Vec<M>) = if pagination.needs_total {
+                    let cnt = self.fetch_count(&base_spec).await? as usize;
+                    let fetched = rows_query.get().await.map_err(|err| {
+                        MeridiasBeaconError::internal(format!(
+                            "Database paginator query failed: {err}"
+                        ))
+                    })?;
+                    (cnt, fetched)
+                } else {
+                    let fetched = rows_query.get().await.map_err(|err| {
+                        MeridiasBeaconError::internal(format!(
+                            "Database paginator query failed: {err}"
+                        ))
+                    })?;
+                    let inferred = window.offset.saturating_add(fetched.len());
+                    (inferred, fetched)
+                };
+
                 let items: Vec<ResolvedValue> = rows
                     .into_iter()
                     .map(|r| ResolvedValue::Object(Arc::new(r)))
@@ -489,6 +504,98 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
                 ))
             }
             PaginationType::Connection => {
+                if pagination.last.is_none() {
+                    let window = pagination.resolve_window(None)?;
+                    if window.limit == 0 {
+                        let total = if pagination.needs_total {
+                            self.fetch_count(&base_spec).await? as usize
+                        } else {
+                            0
+                        };
+                        let has_next = window.offset < total;
+                        let has_prev = window.offset > 0;
+                        return Ok(ConnectionField::build(
+                            Vec::new(),
+                            window.offset,
+                            total,
+                            pagination.per_page(),
+                            window.current_page,
+                            has_next,
+                            has_prev,
+                        ));
+                    }
+
+                    if !pagination.needs_total {
+                        // Zero-COUNT fast path: fetch `limit + 1` rows in 1 SQL query to detect `hasNextPage`.
+                        let fetch_limit = window.limit.saturating_add(1) as u64;
+                        let mut rows: Vec<M> = self
+                            .build_query(&base_spec)?
+                            .offset(window.offset as u64)
+                            .limit(fetch_limit)
+                            .get()
+                            .await
+                            .map_err(|err| {
+                                MeridiasBeaconError::internal(format!(
+                                    "Database connection pagination failed: {err}"
+                                ))
+                            })?;
+                        let has_next = rows.len() > window.limit;
+                        if has_next {
+                            rows.truncate(window.limit);
+                        }
+                        let count = rows.len();
+                        let total = window
+                            .offset
+                            .saturating_add(count)
+                            .saturating_add(usize::from(has_next));
+                        let has_prev = window.offset > 0;
+                        let items: Vec<ResolvedValue> = rows
+                            .into_iter()
+                            .map(|r| ResolvedValue::Object(Arc::new(r)))
+                            .collect();
+                        return Ok(ConnectionField::build(
+                            items,
+                            window.offset,
+                            total,
+                            pagination.per_page(),
+                            window.current_page,
+                            has_next,
+                            has_prev,
+                        ));
+                    }
+
+                    // Forward connection needing exact `total`.
+                    let total = self.fetch_count(&base_spec).await? as usize;
+                    let rows: Vec<M> = self
+                        .build_query(&base_spec)?
+                        .offset(window.offset as u64)
+                        .limit(window.limit as u64)
+                        .get()
+                        .await
+                        .map_err(|err| {
+                            MeridiasBeaconError::internal(format!(
+                                "Database connection pagination failed: {err}"
+                            ))
+                        })?;
+                    let count = rows.len();
+                    let has_next = window.offset.saturating_add(count) < total;
+                    let has_prev = window.offset > 0;
+                    let items: Vec<ResolvedValue> = rows
+                        .into_iter()
+                        .map(|r| ResolvedValue::Object(Arc::new(r)))
+                        .collect();
+                    return Ok(ConnectionField::build(
+                        items,
+                        window.offset,
+                        total,
+                        pagination.per_page(),
+                        window.current_page,
+                        has_next,
+                        has_prev,
+                    ));
+                }
+
+                // Backward Relay pagination (`last` / `before`) needs total to compute starting offset.
                 let total = self.fetch_count(&base_spec).await? as usize;
                 let window = pagination.resolve_window(Some(total))?;
                 let rows: Vec<M> = if window.limit == 0 {

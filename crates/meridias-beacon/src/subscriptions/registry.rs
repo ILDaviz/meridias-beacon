@@ -371,51 +371,70 @@ impl BroadcastSubscriptionJob {
             .batched_subscribers_by_topic(&self.topic, self.batch_size)
             .await?;
 
+        #[cfg(feature = "database")]
+        let fanout_conc = if crate::execution::concurrency::can_parallelize_db_queries(None).await {
+            8
+        } else {
+            1
+        };
+        #[cfg(not(feature = "database"))]
+        let fanout_conc = 16;
+
         let mut delivered = 0usize;
         for batch in batches {
-            for subscriber in batch {
-                let should_deliver = match subscription.filter(&subscriber, &self.root).await {
-                    Ok(ok) => ok,
-                    Err(err) => {
-                        exception_handler.handle_broadcast_error(&subscriber, &err);
-                        continue;
-                    }
-                };
-                if !should_deliver {
-                    continue;
-                }
+            let futs: Vec<_> = batch
+                .into_iter()
+                .map(|subscriber| {
+                    let subscription = Arc::clone(&subscription);
+                    let root = &self.root;
+                    async move {
+                        let should_deliver = match subscription.filter(&subscriber, root).await {
+                            Ok(ok) => ok,
+                            Err(err) => {
+                                exception_handler.handle_broadcast_error(&subscriber, &err);
+                                return 0usize;
+                            }
+                        };
+                        if !should_deliver {
+                            return 0usize;
+                        }
 
-                let response_json = if let Some(exec_fn) = executor {
-                    match exec_fn(subscriber.clone(), self.root.clone()).await {
-                        Ok(json) => json,
-                        Err(err) => {
+                        let response_json = if let Some(exec_fn) = executor {
+                            match exec_fn(subscriber.clone(), root.clone()).await {
+                                Ok(json) => json,
+                                Err(err) => {
+                                    exception_handler.handle_broadcast_error(&subscriber, &err);
+                                    return 0usize;
+                                }
+                            }
+                        } else {
+                            json!({
+                                "data": {
+                                    subscriber.field_name.clone(): root.clone()
+                                }
+                            })
+                        };
+
+                        if exclude_empty
+                            && response_json
+                                .get("data")
+                                .and_then(|d| d.get(&subscriber.field_name))
+                                .is_some_and(JsonValue::is_null)
+                        {
+                            return 0usize;
+                        }
+
+                        if let Err(err) = broadcaster.broadcast(&subscriber, response_json).await {
                             exception_handler.handle_broadcast_error(&subscriber, &err);
-                            continue;
+                            return 0usize;
                         }
+                        1usize
                     }
-                } else {
-                    json!({
-                        "data": {
-                            subscriber.field_name.clone(): self.root.clone()
-                        }
-                    })
-                };
+                })
+                .collect();
 
-                if exclude_empty
-                    && response_json
-                        .get("data")
-                        .and_then(|d| d.get(&subscriber.field_name))
-                        .is_some_and(JsonValue::is_null)
-                {
-                    continue;
-                }
-
-                if let Err(err) = broadcaster.broadcast(&subscriber, response_json).await {
-                    exception_handler.handle_broadcast_error(&subscriber, &err);
-                    continue;
-                }
-                delivered += 1;
-            }
+            let counts = crate::execution::concurrency::join_all_bounded(futs, fanout_conc).await;
+            delivered += counts.into_iter().sum::<usize>();
         }
 
         Ok(delivered)

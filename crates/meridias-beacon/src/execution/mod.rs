@@ -4,6 +4,7 @@ pub mod arguments;
 mod auth_cache;
 #[cfg(feature = "database")]
 mod batching;
+pub(crate) mod concurrency;
 pub mod context;
 pub mod error_handler;
 pub mod executor;

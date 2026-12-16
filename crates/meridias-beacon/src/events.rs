@@ -1,7 +1,9 @@
 //! All 12 Lighthouse GraphQL lifecycle events integrated with `laravel::event`.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -203,19 +205,45 @@ impl_graphql_event!(
 /// Synchronous event listener callback attached to [`LifecycleEventBus`].
 pub type LifecycleListener = Arc<dyn Fn(&LifecycleEvent) + Send + Sync + 'static>;
 
-#[derive(Default)]
+/// Default ring-buffer capacity for recorded lifecycle events on [`LifecycleEventBus`].
+///
+/// Prevents unbounded memory growth under sustained production traffic while keeping
+/// full history available for tests and diagnostics.
+pub const DEFAULT_MAX_RECORDED_EVENTS: usize = 1024;
+
 struct BusState {
-    recorded: Vec<LifecycleEvent>,
+    recorded: VecDeque<LifecycleEvent>,
     listeners: Vec<LifecycleListener>,
+    max_recorded: usize,
+}
+
+impl Default for BusState {
+    fn default() -> Self {
+        Self {
+            recorded: VecDeque::new(),
+            listeners: Vec::new(),
+            max_recorded: DEFAULT_MAX_RECORDED_EVENTS,
+        }
+    }
 }
 
 /// Thread-safe event bus/recorder for Lighthouse lifecycle events.
 ///
 /// Works seamlessly both inside a running `laravel::Application` (bridging to
 /// `laravel::event::dispatch`) and in standalone unit tests without an application.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct LifecycleEventBus {
     state: Arc<Mutex<BusState>>,
+    active: Arc<AtomicBool>,
+}
+
+impl Default for LifecycleEventBus {
+    fn default() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(BusState::default())),
+            active: Arc::new(AtomicBool::new(true)),
+        }
+    }
 }
 
 impl fmt::Debug for LifecycleEventBus {
@@ -226,35 +254,75 @@ impl fmt::Debug for LifecycleEventBus {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         f.debug_struct("LifecycleEventBus")
             .field("recorded_count", &guard.recorded.len())
+            .field("max_recorded", &guard.max_recorded)
             .field("listeners_count", &guard.listeners.len())
             .finish()
     }
 }
 
 impl LifecycleEventBus {
-    /// Creates an empty [`LifecycleEventBus`].
+    /// Creates an empty [`LifecycleEventBus`] with [`DEFAULT_MAX_RECORDED_EVENTS`] retention.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Configures the maximum number of events retained in memory (`0` disables in-memory
+    /// recording completely for zero-overhead production throughput).
+    #[must_use]
+    pub fn with_max_recorded(self, max_recorded: usize) -> Self {
+        self.set_max_recorded(max_recorded);
+        self
+    }
+
+    /// Updates the maximum number of events retained in memory (`0` disables recording).
+    pub fn set_max_recorded(&self, max_recorded: usize) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.max_recorded = max_recorded;
+        while guard.recorded.len() > max_recorded {
+            guard.recorded.pop_front();
+        }
+        self.active.store(
+            guard.max_recorded > 0 || !guard.listeners.is_empty(),
+            Ordering::Release,
+        );
+    }
+
     /// Registers a listener callback invoked synchronously whenever an event is recorded.
     pub fn listen(&self, listener: LifecycleListener) {
-        self.state
+        let mut guard = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .listeners
-            .push(listener);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.listeners.push(listener);
+        self.active.store(true, Ordering::Release);
     }
 
     /// Records `event` and notifies local listeners.
     pub fn record(&self, event: LifecycleEvent) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
         let listeners = {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.recorded.push(event.clone());
+            if guard.max_recorded > 0 {
+                if guard.recorded.len() >= guard.max_recorded {
+                    guard.recorded.pop_front();
+                }
+                if guard.listeners.is_empty() {
+                    guard.recorded.push_back(event);
+                    return;
+                }
+                guard.recorded.push_back(event.clone());
+            } else if guard.listeners.is_empty() {
+                return;
+            }
             guard.listeners.clone()
         };
         for listener in listeners {
@@ -269,7 +337,9 @@ impl LifecycleEventBus {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .recorded
-            .clone()
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Returns the ordered list of recorded event names (e.g. `["StartRequest", ...]`).

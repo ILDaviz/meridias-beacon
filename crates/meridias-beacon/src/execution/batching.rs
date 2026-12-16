@@ -260,6 +260,59 @@ fn sanitize_connection_args<'a>(
     std::borrow::Cow::Borrowed(args)
 }
 
+/// Returns `true` when the GraphQL field selection set requires an exact `COUNT(*)` query.
+///
+/// Conservatively returns `true` whenever a named fragment spread is present so fragment-selected
+/// `total`/`paginatorInfo` fields are never missed.
+fn selection_needs_total(pag_type: PaginationType, field: &Field) -> bool {
+    match pag_type {
+        PaginationType::Simple => false,
+        PaginationType::Paginator => selection_set_mentions(&field.selection_set, &["paginatorInfo"]),
+        PaginationType::Connection => selection_set_connection_needs_total(&field.selection_set),
+    }
+}
+
+fn selection_set_mentions(set: &SelectionSet, names: &[&str]) -> bool {
+    use apollo_compiler::executable::Selection;
+    for sel in &set.selections {
+        match sel {
+            Selection::Field(f) => {
+                if names.iter().any(|n| f.name == *n) {
+                    return true;
+                }
+            }
+            Selection::InlineFragment(inline) => {
+                if selection_set_mentions(&inline.selection_set, names) {
+                    return true;
+                }
+            }
+            Selection::FragmentSpread(_) => return true,
+        }
+    }
+    false
+}
+
+fn selection_set_connection_needs_total(set: &SelectionSet) -> bool {
+    use apollo_compiler::executable::Selection;
+    for sel in &set.selections {
+        match sel {
+            Selection::Field(f) if f.name == "pageInfo" => {
+                if selection_set_mentions(&f.selection_set, &["total", "lastPage"]) {
+                    return true;
+                }
+            }
+            Selection::Field(_) => {}
+            Selection::InlineFragment(inline) => {
+                if selection_set_connection_needs_total(&inline.selection_set) {
+                    return true;
+                }
+            }
+            Selection::FragmentSpread(_) => return true,
+        }
+    }
+    false
+}
+
 /// Resolves a root `@paginate` query field (`PAGINATOR`, `SIMPLE`, `CONNECTION`,
 /// `first: 0`, `after`/`before`/`last`, `defaultCount`/`maxCount`, or custom `builder: "..."`).
 pub(crate) async fn resolve_paginate_directive(
@@ -285,7 +338,8 @@ pub(crate) async fn resolve_paginate_directive(
         directive_default,
         directive_max,
         &pag_cfg,
-    )?;
+    )?
+    .with_needs_total(selection_needs_total(pag_type, field));
 
     if let Some(builder_name) = directive_string_arg(paginate_dir, "builder") {
         let builder_fn = schema
@@ -1050,297 +1104,326 @@ fn prime_object_cohort<'a>(
                 &mut fields,
             );
 
-            for sub_field in fields {
-                if sub_field.name == "__typename"
-                    || !is_field_visible(schema, sub_field)
-                    || sub_field.definition.directives.has("mock")
-                {
-                    continue;
-                }
-
-                // 1. Sub-field is `@count(relation: "...")`
-                if let Some(count_dir) = sub_field.definition.directives.get("count")
-                    && let Some(rel_name) = directive_string_arg(count_dir, "relation")
-                {
-                    let arg_set = prepare_sub_args(
-                        schema,
-                        &graphql_ty,
-                        sub_field,
-                        variables,
-                        context.as_ref(),
-                    )
-                    .await?;
-                    let args = arg_set.to_value_map();
-                    let parent_model_name = resolve_object_model_name(
-                        schema,
-                        &graphql_ty,
-                        cohort_parents[0].as_ref(),
-                    );
-                    let parent_pk = schema
-                        .models()
-                        .get(&parent_model_name)
-                        .map(|m| m.primary_key())
-                        .unwrap_or("id");
-                    let spec =
-                        resolve_named_relation_spec(schema.models(), &parent_model_name, &rel_name)?;
-                    let target_model = schema.models().get(&spec.target);
-                    let query_spec = build_query_spec(
-                        schema,
-                        Some(&graphql_ty),
-                        sub_field,
-                        &arg_set,
-                        target_model,
-                        true,
-                    )?;
-                    let loader: Arc<dyn ModelsLoader> =
-                        Arc::new(CountModelsLoader::new(&parent_model_name, spec, query_spec));
-                    let key = build_batch_key(
-                        &graphql_ty,
-                        sub_field.response_key().as_str(),
-                        &rel_name,
-                        &args,
-                        "count",
-                    );
-                    batch_registry
-                        .prime_cohort(key, loader, &cohort_parents, parent_pk, schema.models())
-                        .await?;
-                    continue;
-                }
-
-                // 2. Sub-field is `@aggregate(relation: "...")`
-                if let Some(agg_dir) = sub_field.definition.directives.get("aggregate")
-                    && let Some(rel_name) = directive_string_arg(agg_dir, "relation")
-                {
-                    let column = directive_string_arg(agg_dir, "column").ok_or_else(|| {
-                        MeridiasBeaconError::directive(format!(
-                            "@aggregate on `{}` requires a `column` argument",
-                            sub_field.name
-                        ))
-                    })?;
-                    let fn_raw = super::schema::directive_enum_or_string_arg(agg_dir, "function")
-                        .ok_or_else(|| {
-                            MeridiasBeaconError::directive(format!(
-                                "@aggregate on `{}` requires a `function` argument",
-                                sub_field.name
-                            ))
-                        })?;
-                    let function = AggregateFunction::from_graphql_name(&fn_raw)?;
-                    let arg_set = prepare_sub_args(
-                        schema,
-                        &graphql_ty,
-                        sub_field,
-                        variables,
-                        context.as_ref(),
-                    )
-                    .await?;
-                    let args = arg_set.to_value_map();
-                    let parent_model_name = resolve_object_model_name(
-                        schema,
-                        &graphql_ty,
-                        cohort_parents[0].as_ref(),
-                    );
-                    let parent_pk = schema
-                        .models()
-                        .get(&parent_model_name)
-                        .map(|m| m.primary_key())
-                        .unwrap_or("id");
-                    let spec =
-                        resolve_named_relation_spec(schema.models(), &parent_model_name, &rel_name)?;
-                    let target_model = schema.models().get(&spec.target);
-                    let query_spec = build_query_spec(
-                        schema,
-                        Some(&graphql_ty),
-                        sub_field,
-                        &arg_set,
-                        target_model,
-                        true,
-                    )?;
-                    let loader: Arc<dyn ModelsLoader> = Arc::new(AggregateModelsLoader::new(
-                        &parent_model_name,
-                        spec,
-                        function,
-                        &column,
-                        query_spec,
-                    ));
-                    let key = build_batch_key(
-                        &graphql_ty,
-                        sub_field.response_key().as_str(),
-                        &rel_name,
-                        &args,
-                        &format!("aggregate:{function:?}:{column}"),
-                    );
-                    batch_registry
-                        .prime_cohort(key, loader, &cohort_parents, parent_pk, schema.models())
-                        .await?;
-                    continue;
-                }
-
-                // Skip pre-priming when auth/policy/cache directives require per-field checks first.
-                let has_auth_or_cache_directive = sub_field.definition.directives.iter().any(|d| {
-                    matches!(
-                        d.name.as_str(),
-                        "guard"
-                            | "auth"
-                            | "whereAuth"
-                            | "can"
-                            | "canFind"
-                            | "canModel"
-                            | "canQuery"
-                            | "canResolved"
-                            | "canRoot"
-                            | "cache"
-                    )
-                });
-                if has_auth_or_cache_directive {
-                    continue;
-                }
-
-                // 3. Sub-field is one of the 11 relation directives (`@belongsTo` .. `@morphedByMany`)
-                if let Some((rel_dir, kind)) = find_relation_directive(&sub_field.definition.directives)
-                {
-                    let arg_set = prepare_sub_args(
-                        schema,
-                        &graphql_ty,
-                        sub_field,
-                        variables,
-                        context.as_ref(),
-                    )
-                    .await?;
-                    let args = arg_set.to_value_map();
-                    let parent_model_name = resolve_object_model_name(
-                        schema,
-                        &graphql_ty,
-                        cohort_parents[0].as_ref(),
-                    );
-                    let parent_pk = schema
-                        .models()
-                        .get(&parent_model_name)
-                        .map(|m| m.primary_key())
-                        .unwrap_or("id");
-
-                    let (rel_name, loader, loader_tag) = build_relation_loader(RelationLoaderParams {
-                        schema,
-                        graphql_parent_type: &graphql_ty,
-                        parent_model_name: &parent_model_name,
-                        field: sub_field,
-                        rel_dir,
-                        kind,
-                        argument_set: &arg_set,
-                        args: &args,
-                        query_auth: None,
-                    })?;
-
-                    // Partition cohort into parents that already have a valid preloaded value on
-                    // `AnnotatedObject` (from `@with` / `@lazyLoad`) and parents that still need loading.
-                    let mut preloaded_children = Vec::new();
-                    let mut to_prime = Vec::new();
-                    for p in &cohort_parents {
-                        if let Some(pre) =
-                            try_preloaded_relation(p.as_ref(), &rel_name, sub_field, rel_dir, &args)
+            let sub_tasks: Vec<_> = fields
+                .into_iter()
+                .filter(|sub_field| {
+                    sub_field.name != "__typename"
+                        && is_field_visible(schema, sub_field)
+                        && !sub_field.definition.directives.has("mock")
+                })
+                .map(|sub_field| {
+                    let graphql_ty = &graphql_ty;
+                    let cohort_parents = &cohort_parents;
+                    async move {
+                        // 1. Sub-field is `@count(relation: "...")`
+                        if let Some(count_dir) = sub_field.definition.directives.get("count")
+                            && let Some(rel_name) = directive_string_arg(count_dir, "relation")
                         {
-                            preloaded_children.extend(collect_cohort_objects(&pre));
-                        } else {
-                            to_prime.push(Arc::clone(p));
-                        }
-                    }
-
-                    let mut next_children = preloaded_children;
-                    if !to_prime.is_empty() {
-                        let key = build_batch_key(
-                            &graphql_ty,
-                            sub_field.response_key().as_str(),
-                            &rel_name,
-                            &args,
-                            &loader_tag,
-                        );
-                        let batch_loader = batch_registry
-                            .prime_cohort(key, loader, &to_prime, parent_pk, schema.models())
+                            let arg_set = prepare_sub_args(
+                                schema,
+                                graphql_ty,
+                                sub_field,
+                                variables,
+                                context.as_ref(),
+                            )
                             .await?;
+                            let args = arg_set.to_value_map();
+                            let parent_model_name = resolve_object_model_name(
+                                schema,
+                                graphql_ty,
+                                cohort_parents[0].as_ref(),
+                            );
+                            let parent_pk = schema
+                                .models()
+                                .get(&parent_model_name)
+                                .map(|m| m.primary_key())
+                                .unwrap_or("id");
+                            let spec = resolve_named_relation_spec(
+                                schema.models(),
+                                &parent_model_name,
+                                &rel_name,
+                            )?;
+                            let target_model = schema.models().get(&spec.target);
+                            let query_spec = build_query_spec(
+                                schema,
+                                Some(graphql_ty),
+                                sub_field,
+                                &arg_set,
+                                target_model,
+                                true,
+                            )?;
+                            let loader: Arc<dyn ModelsLoader> = Arc::new(CountModelsLoader::new(
+                                &parent_model_name,
+                                spec,
+                                query_spec,
+                            ));
+                            let key = build_batch_key(
+                                graphql_ty,
+                                sub_field.response_key().as_str(),
+                                &rel_name,
+                                &args,
+                                "count",
+                            );
+                            batch_registry
+                                .prime_cohort(key, loader, cohort_parents, parent_pk, schema.models())
+                                .await?;
+                            return Ok(());
+                        }
 
-                        // Collect all loaded child objects across this cohort for the next level.
-                        if !sub_field.selection_set.selections.is_empty() {
-                            if loader_tag.starts_with("paginated:") {
-                                // Combine all paginated wrapper values across all parents in this cohort
-                                // so nested child relations (e.g. users -> postsPaginated -> data -> comments)
-                                // still batch across ALL sibling parents in strictly 1 SQL query per level!
-                                let all_paginated_vals: Vec<ResolvedValue> = to_prime
-                                    .iter()
-                                    .filter_map(|p| batch_loader.get(p.as_ref(), parent_pk))
-                                    .filter_map(|loaded| match loaded {
-                                        LoadedRelation::Paginated(val) => Some(val),
-                                        _ => None,
-                                    })
-                                    .collect();
-                                if let Some(combined_wrapper) =
-                                    combine_paginated_wrappers(all_paginated_vals)
-                                {
-                                    prime_selection_cohorts_for_value(
-                                        schema,
-                                        doc,
-                                        &sub_field.selection_set,
-                                        &combined_wrapper,
-                                        variables,
-                                        context,
-                                        batch_registry,
+                        // 2. Sub-field is `@aggregate(relation: "...")`
+                        if let Some(agg_dir) = sub_field.definition.directives.get("aggregate")
+                            && let Some(rel_name) = directive_string_arg(agg_dir, "relation")
+                        {
+                            let column = directive_string_arg(agg_dir, "column").ok_or_else(|| {
+                                MeridiasBeaconError::directive(format!(
+                                    "@aggregate on `{}` requires a `column` argument",
+                                    sub_field.name
+                                ))
+                            })?;
+                            let fn_raw =
+                                super::schema::directive_enum_or_string_arg(agg_dir, "function")
+                                    .ok_or_else(|| {
+                                        MeridiasBeaconError::directive(format!(
+                                            "@aggregate on `{}` requires a `function` argument",
+                                            sub_field.name
+                                        ))
+                                    })?;
+                            let function = AggregateFunction::from_graphql_name(&fn_raw)?;
+                            let arg_set = prepare_sub_args(
+                                schema,
+                                graphql_ty,
+                                sub_field,
+                                variables,
+                                context.as_ref(),
+                            )
+                            .await?;
+                            let args = arg_set.to_value_map();
+                            let parent_model_name = resolve_object_model_name(
+                                schema,
+                                graphql_ty,
+                                cohort_parents[0].as_ref(),
+                            );
+                            let parent_pk = schema
+                                .models()
+                                .get(&parent_model_name)
+                                .map(|m| m.primary_key())
+                                .unwrap_or("id");
+                            let spec = resolve_named_relation_spec(
+                                schema.models(),
+                                &parent_model_name,
+                                &rel_name,
+                            )?;
+                            let target_model = schema.models().get(&spec.target);
+                            let query_spec = build_query_spec(
+                                schema,
+                                Some(graphql_ty),
+                                sub_field,
+                                &arg_set,
+                                target_model,
+                                true,
+                            )?;
+                            let loader: Arc<dyn ModelsLoader> =
+                                Arc::new(AggregateModelsLoader::new(
+                                    &parent_model_name,
+                                    spec,
+                                    function,
+                                    &column,
+                                    query_spec,
+                                ));
+                            let key = build_batch_key(
+                                graphql_ty,
+                                sub_field.response_key().as_str(),
+                                &rel_name,
+                                &args,
+                                &format!("aggregate:{function:?}:{column}"),
+                            );
+                            batch_registry
+                                .prime_cohort(key, loader, cohort_parents, parent_pk, schema.models())
+                                .await?;
+                            return Ok(());
+                        }
+
+                        // Skip pre-priming when auth/policy/cache directives require per-field checks first.
+                        let has_auth_or_cache_directive =
+                            sub_field.definition.directives.iter().any(|d| {
+                                matches!(
+                                    d.name.as_str(),
+                                    "guard"
+                                        | "auth"
+                                        | "whereAuth"
+                                        | "can"
+                                        | "canFind"
+                                        | "canModel"
+                                        | "canQuery"
+                                        | "canResolved"
+                                        | "canRoot"
+                                        | "cache"
+                                )
+                            });
+                        if has_auth_or_cache_directive {
+                            return Ok(());
+                        }
+
+                        // 3. Sub-field is one of the 11 relation directives (`@belongsTo` .. `@morphedByMany`)
+                        if let Some((rel_dir, kind)) =
+                            find_relation_directive(&sub_field.definition.directives)
+                        {
+                            let arg_set = prepare_sub_args(
+                                schema,
+                                graphql_ty,
+                                sub_field,
+                                variables,
+                                context.as_ref(),
+                            )
+                            .await?;
+                            let args = arg_set.to_value_map();
+                            let parent_model_name = resolve_object_model_name(
+                                schema,
+                                graphql_ty,
+                                cohort_parents[0].as_ref(),
+                            );
+                            let parent_pk = schema
+                                .models()
+                                .get(&parent_model_name)
+                                .map(|m| m.primary_key())
+                                .unwrap_or("id");
+
+                            let (rel_name, loader, loader_tag) =
+                                build_relation_loader(RelationLoaderParams {
+                                    schema,
+                                    graphql_parent_type: graphql_ty,
+                                    parent_model_name: &parent_model_name,
+                                    field: sub_field,
+                                    rel_dir,
+                                    kind,
+                                    argument_set: &arg_set,
+                                    args: &args,
+                                    query_auth: None,
+                                })?;
+
+                            let mut preloaded_children = Vec::new();
+                            let mut to_prime = Vec::new();
+                            for p in cohort_parents {
+                                if let Some(pre) = try_preloaded_relation(
+                                    p.as_ref(),
+                                    &rel_name,
+                                    sub_field,
+                                    rel_dir,
+                                    &args,
+                                ) {
+                                    preloaded_children.extend(collect_cohort_objects(&pre));
+                                } else {
+                                    to_prime.push(Arc::clone(p));
+                                }
+                            }
+
+                            let mut next_children = preloaded_children;
+                            if !to_prime.is_empty() {
+                                let key = build_batch_key(
+                                    graphql_ty,
+                                    sub_field.response_key().as_str(),
+                                    &rel_name,
+                                    &args,
+                                    &loader_tag,
+                                );
+                                let batch_loader = batch_registry
+                                    .prime_cohort(
+                                        key,
+                                        loader,
+                                        &to_prime,
+                                        parent_pk,
+                                        schema.models(),
                                     )
                                     .await?;
-                                }
-                            } else {
-                                for p in &to_prime {
-                                    if let Some(loaded) = batch_loader.get(p.as_ref(), parent_pk) {
-                                        match loaded {
-                                            LoadedRelation::Single(Some(obj)) => {
-                                                next_children.push(obj);
+
+                                if !sub_field.selection_set.selections.is_empty() {
+                                    if loader_tag.starts_with("paginated:") {
+                                        let all_paginated_vals: Vec<ResolvedValue> = to_prime
+                                            .iter()
+                                            .filter_map(|p| batch_loader.get(p.as_ref(), parent_pk))
+                                            .filter_map(|loaded| match loaded {
+                                                LoadedRelation::Paginated(val) => Some(val),
+                                                _ => None,
+                                            })
+                                            .collect();
+                                        if let Some(combined_wrapper) =
+                                            combine_paginated_wrappers(all_paginated_vals)
+                                        {
+                                            prime_selection_cohorts_for_value(
+                                                schema,
+                                                doc,
+                                                &sub_field.selection_set,
+                                                &combined_wrapper,
+                                                variables,
+                                                context,
+                                                batch_registry,
+                                            )
+                                            .await?;
+                                        }
+                                    } else {
+                                        for p in &to_prime {
+                                            if let Some(loaded) =
+                                                batch_loader.get(p.as_ref(), parent_pk)
+                                            {
+                                                match loaded {
+                                                    LoadedRelation::Single(Some(obj)) => {
+                                                        next_children.push(obj);
+                                                    }
+                                                    LoadedRelation::Many(items) => {
+                                                        next_children.extend(items);
+                                                    }
+                                                    _ => {}
+                                                }
                                             }
-                                            LoadedRelation::Many(items) => {
-                                                next_children.extend(items);
-                                            }
-                                            _ => {}
                                         }
                                     }
                                 }
                             }
-                        }
-                    }
 
-                    if !next_children.is_empty() && !sub_field.selection_set.selections.is_empty() {
-                        prime_object_cohort(
-                            schema,
-                            doc,
-                            &sub_field.selection_set,
-                            &next_children,
-                            variables,
-                            context,
-                            batch_registry,
-                        )
-                        .await?;
-                    }
-                    continue;
-                }
-
-                // 4. Plain nested field (e.g. `@with(relation: "posts")` without `@hasMany`, or
-                //    nested object field on parent) -> inspect preloaded values across parents and recurse!
-                if !sub_field.selection_set.selections.is_empty() {
-                    let mut nested_children = Vec::new();
-                    for p in &cohort_parents {
-                        if let Ok(Some(val)) = p.resolve_field(sub_field.name.as_str()) {
-                            nested_children.extend(collect_cohort_objects(&val));
+                            if !next_children.is_empty()
+                                && !sub_field.selection_set.selections.is_empty()
+                            {
+                                prime_object_cohort(
+                                    schema,
+                                    doc,
+                                    &sub_field.selection_set,
+                                    &next_children,
+                                    variables,
+                                    context,
+                                    batch_registry,
+                                )
+                                .await?;
+                            }
+                            return Ok(());
                         }
+
+                        // 4. Plain nested field (e.g. `@with(relation: "posts")` without `@hasMany`)
+                        if !sub_field.selection_set.selections.is_empty() {
+                            let mut nested_children = Vec::new();
+                            for p in cohort_parents {
+                                if let Ok(Some(val)) = p.resolve_field(sub_field.name.as_str()) {
+                                    nested_children.extend(collect_cohort_objects(&val));
+                                }
+                            }
+                            if !nested_children.is_empty() {
+                                prime_object_cohort(
+                                    schema,
+                                    doc,
+                                    &sub_field.selection_set,
+                                    &nested_children,
+                                    variables,
+                                    context,
+                                    batch_registry,
+                                )
+                                .await?;
+                            }
+                        }
+                        Ok::<(), MeridiasBeaconError>(())
                     }
-                    if !nested_children.is_empty() {
-                        prime_object_cohort(
-                            schema,
-                            doc,
-                            &sub_field.selection_set,
-                            &nested_children,
-                            variables,
-                            context,
-                            batch_registry,
-                        )
-                        .await?;
-                    }
-                }
-            }
+                })
+                .collect();
+
+            super::concurrency::try_join_all_bounded(sub_tasks, 1).await?;
         }
 
         Ok(())

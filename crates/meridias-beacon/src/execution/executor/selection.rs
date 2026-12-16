@@ -220,6 +220,21 @@ fn merge_repeated_fields(fields: Vec<Node<Field>>) -> Vec<Node<Field>> {
     if fields.len() <= 1 {
         return fields;
     }
+    // Fast path: 99.9% of queries have distinct response keys; skip BTreeMap + String allocations.
+    let mut has_duplicate = false;
+    'outer: for i in 0..fields.len() {
+        let key_i = fields[i].response_key().as_str();
+        for f_j in &fields[(i + 1)..] {
+            if f_j.response_key().as_str() == key_i {
+                has_duplicate = true;
+                break 'outer;
+            }
+        }
+    }
+    if !has_duplicate {
+        return fields;
+    }
+
     let mut order: Vec<String> = Vec::with_capacity(fields.len());
     let mut grouped: BTreeMap<String, Node<Field>> = BTreeMap::new();
     for field in fields {

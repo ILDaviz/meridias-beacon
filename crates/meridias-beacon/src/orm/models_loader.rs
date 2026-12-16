@@ -692,6 +692,93 @@ impl CountModelsLoader {
             spec,
         }
     }
+
+    /// SQL `GROUP BY` fast path for unfiltered `HasMany` / `HasOne` relation counts,
+    /// avoiding hydrating full child models just to count them.
+    async fn try_load_grouped_counts_sql(
+        &self,
+        parents: &[Arc<dyn GraphQLObject>],
+        models: &ModelRegistry,
+    ) -> Result<Option<Vec<LoadedRelation>>> {
+        if !matches!(self.relation.kind, RelationKind::HasMany | RelationKind::HasOne) {
+            return Ok(None);
+        }
+        if !self.spec.filters.is_empty()
+            || !self.spec.scopes.is_empty()
+            || !self.spec.builders.is_empty()
+            || !self.spec.where_conditions.is_empty()
+            || !self.spec.compiled_conditions.0.is_empty()
+        {
+            return Ok(None);
+        }
+
+        let target = resolve_target_model(&self.relation, models)?;
+        if target.soft_delete_column().is_some() {
+            return Ok(None);
+        }
+
+        let parent_meta = models.get(&self.parent_model);
+        let parent_pk = parent_meta.map(|m| m.primary_key()).unwrap_or("id");
+        let local_key = self.relation.effective_local_key(parent_pk);
+        let fk = self.relation.effective_has_fk(&self.parent_model);
+
+        let parent_keys: Vec<JsonValue> = parents
+            .iter()
+            .map(|p| extract_object_field_json(p.as_ref(), local_key))
+            .collect();
+        let unique_keys = dedup_non_null_keys(&parent_keys);
+        if unique_keys.is_empty() {
+            return Ok(Some(vec![LoadedRelation::Count(0); parents.len()]));
+        }
+
+        let db_keys: Vec<_> = unique_keys.iter().map(json_to_db_value).collect();
+        let mut q = table(target.table_name())
+            .select((fk.as_str(), col("*").count().alias("__beacon_cnt")))
+            .filter(col(&fk).is_in(db_keys))
+            .group_by([fk.as_str()]);
+        if let Some(conn) = target.connection_name() {
+            q = q.connection(conn);
+        }
+
+        let rows: Vec<DynamicRow> = match q.get().await {
+            Ok(rows) => rows,
+            Err(_) => return Ok(None),
+        };
+
+        let mut counts_by_fk: HashMap<String, u64> = HashMap::with_capacity(rows.len());
+        for row in rows {
+            if let (Some(fk_val), Some(cnt_val)) =
+                (row.columns.get(&fk), row.columns.get("__beacon_cnt"))
+            {
+                let cnt = cnt_val
+                    .as_u64()
+                    .or_else(|| cnt_val.as_i64().and_then(|n| u64::try_from(n).ok()))
+                    .or_else(|| cnt_val.as_str().and_then(|s| s.parse::<u64>().ok()))
+                    .unwrap_or(0);
+                counts_by_fk.insert(key_to_string(fk_val), cnt);
+            }
+        }
+
+        let out = parent_keys
+            .iter()
+            .map(|pk_val| {
+                if pk_val.is_null() {
+                    LoadedRelation::Count(0)
+                } else {
+                    let count = counts_by_fk
+                        .get(&key_to_string(pk_val))
+                        .copied()
+                        .unwrap_or(0);
+                    LoadedRelation::Count(if self.relation.kind == RelationKind::HasOne {
+                        count.min(1)
+                    } else {
+                        count
+                    })
+                }
+            })
+            .collect();
+        Ok(Some(out))
+    }
 }
 
 #[async_trait]
@@ -701,6 +788,12 @@ impl ModelsLoader for CountModelsLoader {
         parents: &[Arc<dyn GraphQLObject>],
         models: &ModelRegistry,
     ) -> Result<Vec<LoadedRelation>> {
+        if parents.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(fast) = self.try_load_grouped_counts_sql(parents, models).await? {
+            return Ok(fast);
+        }
         let simple = SimpleModelsLoader::new(
             self.parent_model.clone(),
             self.relation.clone(),
