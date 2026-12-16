@@ -117,7 +117,7 @@ type Subscription {
 }
 ```
 
-When a client executes `subscription { postPublished(authorId: 2) { id title } }`, Lighthouse authorizes the subscriber, stores the subscription in `SubscriptionStorage` (`CacheSubscriptionStorage` or `RedisSubscriptionStorage`), and returns `extensions.lighthouse_subscriptions` with the private channel name.
+When a client executes `subscription { postPublished(authorId: 2) { id title } }`, `meridias-beacon` authorizes the subscriber, stores the subscription in `SubscriptionStorage` (`CacheSubscriptionStorage` or `RedisSubscriptionStorage`), and returns `extensions.lighthouse_subscriptions` with the private channel name.
 
 When `createPost` executes, `@broadcast` passes the resolved `Post` to `SubscriptionService`, which matches subscribers by topic + `filter()`, re-executes each subscriber's GraphQL selection set, and emits the projected result to their channel.
 
@@ -159,7 +159,16 @@ type Mutation {
 ```
 
 - Calling `rebuildIndex` over `POST /graphql` enqueues an `AsyncMutationRecord` into `AsyncMutationQueue` (capturing the caller's `GraphQLContext` and arguments) and immediately returns `true`.
-- Draining `AsyncMutationQueue::drain(...)` restores `GraphQLContext`, passes `AsyncRoot` to the underlying resolver, and executes any attached `@event` side effects.
+- Draining `AsyncMutationQueue::drain()` (or `AsyncMutationQueue::drain_with(|job, root, ctx| ...)` for a custom executor) restores `GraphQLContext`, passes `AsyncRoot` to the underlying resolver, re-runs pre-resolution auth checks with `debug: false`, and executes any attached `@event` side effects.
+- Configure dispatch behavior via `AsyncDispatchMode` (`InMemory` for tests, `LaravelQueue` for `laravel::queue` workers, or `Both`) and use `AsyncMutationQueue::production()` (equivalent to `AsyncMutationQueue::with_mode(AsyncDispatchMode::LaravelQueue).strict_production()`) so missing queue contexts fail loudly instead of falling back to an in-memory buffer:
+
+```rust
+use meridias_beacon::async_mutations::AsyncMutationQueue;
+use meridias_beacon::MeridiasBeaconServiceProvider;
+
+let provider = MeridiasBeaconServiceProvider::new()
+    .with_async_mutation_queue(AsyncMutationQueue::production());
+```
 
 <a name="incremental-delivery-defer"></a>
 ## Incremental Delivery (`@defer`)

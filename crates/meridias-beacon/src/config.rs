@@ -1,11 +1,11 @@
-//! Typed configuration for `lighthouse`, matching `config/lighthouse.php`.
+//! Typed configuration for `meridias-beacon`, inspired by `config/lighthouse.php`.
 
 use std::path::PathBuf;
 
 use laravel::config::{Env, Section};
 use serde::{Deserialize, Serialize};
 
-/// Primary configuration section for `lighthouse-rust`.
+/// Primary configuration section for `meridias-beacon`.
 ///
 /// Mirrors `config/lighthouse.php` from `nuwave/lighthouse`, supporting `.env`
 /// overrides and `Application::configure().with_config(...)` customization.
@@ -93,6 +93,16 @@ impl MeridiasBeaconConfig {
     /// GraphQL introspection disabled, bounded query/batch/pagination/cache limits,
     /// webhook signature verification enabled, on-demand `ftv1` tracing disabled,
     /// and strict HTTP body and multipart upload limits.
+    ///
+    /// ```
+    /// use meridias_beacon::MeridiasBeaconConfig;
+    ///
+    /// let cfg = MeridiasBeaconConfig::production();
+    /// assert_eq!(cfg.debug, 0);
+    /// assert!(cfg.security.disable_introspection);
+    /// assert!(cfg.subscriptions.verify_webhook_signature);
+    /// assert!(!cfg.tracing.allow_ftv1_header);
+    /// ```
     #[must_use]
     pub fn production() -> Self {
         Self {

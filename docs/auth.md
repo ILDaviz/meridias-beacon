@@ -178,5 +178,5 @@ type Mutation {
 
 Annotate types or fields with `@cacheControl(maxAge: ..., scope: PUBLIC | PRIVATE, inheritMaxAge: ...)`:
 
-- Lighthouse computes the effective HTTP `Cache-Control` header across all executed fields (taking the minimum `maxAge` and narrowing `PUBLIC` to `PRIVATE` whenever `@guard`, `@auth`, or `@cache(private: true)` runs).
+- `meridias-beacon` computes the effective HTTP `Cache-Control` header across all executed fields (taking the minimum `maxAge` and narrowing `PUBLIC` to `PRIVATE` whenever `@guard`, `@auth`, or `@cache(private: true)` runs).
 - `maxAge: 0` emits `no-cache` (or `no-cache, private` on authenticated/guarded responses).

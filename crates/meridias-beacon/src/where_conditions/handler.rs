@@ -1,5 +1,5 @@
 //! Runtime parsing, column allowlist enforcement, and recursive SQL
-//! [`laravel::db::Condition`] generation for `@whereConditions` and
+//! `laravel::db::Condition` generation for `@whereConditions` and
 //! `@whereHasConditions`.
 
 use std::fmt;
@@ -28,7 +28,7 @@ pub type WhereConditionsHandlerCallback = Arc<
 >;
 
 /// Parses dynamic `@whereConditions` / `@whereHasConditions` GraphQL arguments and
-/// compiles recursive `AND` / `OR` / `HAS` condition trees into SQL [`laravel::db::Condition`]s.
+/// compiles recursive `AND` / `OR` / `HAS` condition trees into SQL `laravel::db::Condition`s.
 ///
 /// Mirrors `Nuwave\Lighthouse\WhereConditions\WhereConditionsHandler`.
 #[derive(Clone)]

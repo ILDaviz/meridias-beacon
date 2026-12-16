@@ -1,4 +1,4 @@
-//! `inventory` auto-discovery registrations and collectors for `lighthouse`.
+//! `inventory` auto-discovery registrations and collectors for `meridias-beacon`.
 
 use std::any::Any;
 use std::fmt;

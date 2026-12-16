@@ -1,6 +1,7 @@
 //! Custom GraphQL scalar `{{struct_name}}` (namespace: `{{namespace}}`).
 
 use meridias_beacon::error::{MeridiasBeaconError, Result};
+use meridias_beacon::execution::ResolvedValue;
 use meridias_beacon::scalars::GraphQLScalar;
 use serde_json::Value;
 
@@ -14,8 +15,8 @@ impl GraphQLScalar for {{struct_name}} {
         "{{struct_name}}"
     }
 
-    fn serialize(&self, value: &Value) -> Result<Value> {
-        Ok(value.clone())
+    fn serialize(&self, value: &ResolvedValue) -> Result<Value> {
+        Ok(value.into_scalar_json())
     }
 
     fn parse_value(&self, value: &Value) -> Result<Value> {

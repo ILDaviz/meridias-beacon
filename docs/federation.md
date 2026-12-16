@@ -55,22 +55,20 @@ use serde_json::{Value as JsonValue, json};
 
 let provider = MeridiasBeaconServiceProvider::new()
     .schema_sdl(sdl)
-    .register_batched_entity_resolver_fn("Product", |reps, _ctx| {
-        Box::pin(async move {
-            let results = reps
-                .into_iter()
-                .map(|rep| {
-                    let id = rep.get("id").and_then(JsonValue::as_str).unwrap_or("0");
-                    ResolvedValue::from_json(json!({
-                        "__typename": "Product",
-                        "id": id,
-                        "sku": format!("SKU-{id}"),
-                        "price": 100
-                    }))
-                })
-                .collect();
-            Ok(results)
-        })
+    .register_batched_entity_resolver_fn("Product", |reps, _ctx| async move {
+        let results = reps
+            .into_iter()
+            .map(|rep| {
+                let id = rep.get("id").and_then(JsonValue::as_str).unwrap_or("0");
+                ResolvedValue::from_json(json!({
+                    "__typename": "Product",
+                    "id": id,
+                    "sku": format!("SKU-{id}"),
+                    "price": 100
+                }))
+            })
+            .collect();
+        Ok(results)
     });
 ```
 
@@ -125,7 +123,27 @@ type Query {
 }
 ```
 
-Register a `SearchEngineAdapter` (`InMemorySearchEngine` for tests or `LaravelSearchableAdapter` for `laravel::search`) and `ScoutEnhancer` callbacks on `MeridiasBeaconServiceProvider` via `register_search_engine`, `with_default_search_engine`, and `register_scout_builder_fn`. `@search` composes seamlessly with `@all` and `@paginate` (`PAGINATOR`, `SIMPLE`, `CONNECTION`).
+Register a `SearchEngineAdapter` (`InMemorySearchEngine` for tests or `LaravelSearchableAdapter<M>` for `laravel::search::Searchable` models) and `ScoutEnhancer` callbacks on `MeridiasBeaconServiceProvider` via `register_search_engine`, `with_default_search_engine`, and `register_scout_builder_fn`. `@search` composes seamlessly with `@all` and `@paginate` (`PAGINATOR`, `SIMPLE`, `CONNECTION`):
+
+```rust
+use meridias_beacon::search::{InMemorySearchEngine, SearchFilter};
+use meridias_beacon::MeridiasBeaconServiceProvider;
+use serde_json::json;
+
+let engine = InMemorySearchEngine::new();
+engine.index_document("articles", json!({ "id": 1, "title": "Rust GraphQL", "published": true }));
+
+let provider = MeridiasBeaconServiceProvider::new()
+    .register_search_engine("articles", engine)
+    .register_scout_builder_fn("onlyPublished", |query, arg, _ctx| {
+        if arg.and_then(|v| v.as_bool()) == Some(true) {
+            query.add_filter(SearchFilter::eq("published", true));
+        }
+        Ok(())
+    });
+```
+
+In production, wire `LaravelSearchableAdapter::<Article>::new()` (and `SearchRegistry::new().strict_production()` when building standalone registries) so missing search engines fail loudly instead of silently returning empty results.
 
 <a name="feature-flags-feature-flags"></a>
 ## Feature Flags (`feature-flags`)
@@ -157,4 +175,30 @@ Enable `tracing` (and optionally `opentelemetry`) to record per-phase and per-re
 
 - **Apollo Tracing (`driver: "apollo"`)**: Populates `extensions.tracing` when `TracingConfig::enabled` is `true` or on fields decorated with `@tracing`.
 - **Federated Tracing (`driver: "federated"` or header `apollo-federation-include-trace: ftv1`)**: Encodes `extensions.ftv1` using the Apollo protobuf wire format (on-demand `ftv1` header tracing is controlled by `TracingConfig::allow_ftv1_header` / `BEACON_TRACING_ALLOW_FTV1_HEADER`, set to `false` in `MeridiasBeaconConfig::production()`).
-- **Native `tracing` & OpenTelemetry**: Use `operation_span`, `field_span`, `record_span_error`, and `OpenTelemetryBridge` (`OpenTelemetryGraphQLConfig`) to export GraphQL spans into `laravel-rust`'s OpenTelemetry pipeline.
+- **Native `tracing` & OpenTelemetry**: Use `operation_span`, `field_span`, `record_span_error`, and `OpenTelemetryBridge` (`OpenTelemetryGraphQLConfig`) to export GraphQL spans into `laravel-rust`'s OpenTelemetry pipeline:
+
+```rust
+use meridias_beacon::config::TracingConfig;
+use meridias_beacon::MeridiasBeaconServiceProvider;
+
+let provider = MeridiasBeaconServiceProvider::new().tracing(TracingConfig {
+    driver: "apollo".to_owned(), // or "federated"
+    enabled: true,
+    allow_ftv1_header: false,
+});
+```
+
+With the `opentelemetry` feature enabled, build an `OpenTelemetryBridge` from Laravel's OpenTelemetry configuration to emit operation and per-resolver child spans over `::tracing`:
+
+```rust
+use laravel::config::Env;
+use meridias_beacon::tracing::{OpenTelemetryBridge, OpenTelemetryGraphQLConfig};
+
+let env = Env::from_iter([
+    ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318"),
+    ("OTEL_SERVICE_NAME", "my-graphql-api"),
+]);
+let otel_cfg = OpenTelemetryGraphQLConfig::from_env(&env);
+let bridge = OpenTelemetryBridge::new(otel_cfg);
+let _span = bridge.start_operation_span("query", Some("GetPosts"), None);
+```

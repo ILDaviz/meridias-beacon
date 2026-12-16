@@ -238,9 +238,43 @@ impl FieldMiddleware for UpperCaseDirective {
 <a name="interfaces-unions--methods"></a>
 ### Interfaces, unions & methods
 
-- `@interface(resolveType: "...")` and `@union(resolveType: "...")`: Register custom `TypeResolver` implementations via `MeridiasBeaconServiceProvider::register_type_resolver(...)`.
-- `@method(name: "...")`: Invoke a field method registered on the parent object.
-- `@event(dispatch: "...")`: Dispatch an async side-effect registered via `MeridiasBeaconServiceProvider::register_event_dispatcher(...)`.
+- **`@interface(resolveType: "...")` & `@union(resolveType: "...")`**: Implement `TypeResolver` and register it with `MeridiasBeaconServiceProvider::register_type_resolver(...)`:
+
+```rust
+use meridias_beacon::directives::TypeResolver;
+use meridias_beacon::execution::{GraphQLContext, ResolvedValue};
+use meridias_beacon::{MeridiasBeaconError, MeridiasBeaconServiceProvider, Result};
+
+#[derive(Debug)]
+pub struct SearchResultTypeResolver;
+
+impl TypeResolver for SearchResultTypeResolver {
+    fn resolve_type(&self, value: &ResolvedValue, _ctx: &dyn GraphQLContext) -> Result<String> {
+        match value {
+            ResolvedValue::Object(obj) => Ok(obj.type_name().to_owned()),
+            _ => Err(MeridiasBeaconError::Execution(
+                "Unable to resolve concrete type for SearchResult".to_owned(),
+            )),
+        }
+    }
+}
+
+let provider = MeridiasBeaconServiceProvider::new()
+    .register_type_resolver("SearchResult", SearchResultTypeResolver);
+```
+
+- **`@method(name: "...")`**: Override `GraphQLObject::call_method` on a custom `GraphQLObject` to expose computed methods directly in SDL (e.g. `fullName: String! @method(name: "full_name")`).
+- **`@event(dispatch: "...")`**: Register an async side-effect callback invoked after the field resolves:
+
+```rust
+use meridias_beacon::MeridiasBeaconServiceProvider;
+
+let provider = MeridiasBeaconServiceProvider::new()
+    .register_event_dispatcher("PostCreated", |resolved, _args| async move {
+        tracing::info!(?resolved, "PostCreated event dispatched");
+        Ok(())
+    });
+```
 
 <a name="argument-transformation-directives"></a>
 ## Argument Transformation Directives
@@ -269,5 +303,31 @@ Transform and normalize `ArgumentSet` values before validation and resolution:
 <a name="lifecycle-events--error-handlers"></a>
 ## Lifecycle Events & Error Handlers
 
-- **Lifecycle Events (`events::LifecycleEventBus`)**: Emits all 12 GraphQL lifecycle events (`StartRequest`, `StartOperationOrOperations`, `StartExecution`, `BuildSchemaString`, `ManipulateAST`, `RegisterDirectiveNamespaces`, `ValidateSchema`, `BuildExtensionsResponse`, `ManipulateResult`, `EndExecution`, `EndOperationOrOperations`, `EndRequest`), integrated with `laravel::event`.
-- **Error Handlers (`execution::ErrorHandler`)**: Configure via `BEACON_ERROR_HANDLERS` or `MeridiasBeaconServiceProvider::register_error_handler(...)`. Built-in handlers include `AuthenticationErrorHandler`, `AuthorizationErrorHandler`, `ValidationErrorHandler`, `ReportingErrorHandler`, `AlwaysReportingErrorHandler`, and `RethrowingErrorHandler`. Non-client-safe `MeridiasBeaconError::Internal` errors are automatically redacted when `BEACON_DEBUG=0`.
+- **Lifecycle Events (`events::LifecycleEventBus`)**: Emits all 12 GraphQL lifecycle events (`StartRequest`, `StartOperationOrOperations`, `StartExecution`, `BuildSchemaString`, `ManipulateAST`, `RegisterDirectiveNamespaces`, `ValidateSchema`, `BuildExtensionsResponse`, `ManipulateResult`, `EndExecution`, `EndOperationOrOperations`, `EndRequest`), integrated with `laravel::event`. Attach a listener or adjust ring-buffer retention (`with_max_recorded(0)` disables recording in high-throughput production):
+
+```rust
+use std::sync::Arc;
+use meridias_beacon::events::LifecycleEventBus;
+use meridias_beacon::MeridiasBeaconServiceProvider;
+
+let bus = LifecycleEventBus::new().with_max_recorded(0);
+bus.listen(Arc::new(|event| {
+    tracing::debug!(event = event.name(), "GraphQL lifecycle event");
+}));
+
+let provider = MeridiasBeaconServiceProvider::new().with_events(bus);
+```
+
+- **Error Handlers (`execution::ErrorHandler`)**: Configure via `BEACON_ERROR_HANDLERS` or `MeridiasBeaconServiceProvider::register_error_handler(...)`. Built-in handlers include `AuthenticationErrorHandler`, `AuthorizationErrorHandler`, `ValidationErrorHandler`, `ReportingErrorHandler`, `AlwaysReportingErrorHandler`, and `RethrowingErrorHandler`. Non-client-safe `MeridiasBeaconError::Internal` errors (`ClientSafe::is_client_safe() == false`) are automatically redacted to `"Internal server error"` when `BEACON_DEBUG=0`:
+
+```rust
+use meridias_beacon::ClientSafe;
+use meridias_beacon::execution::ReportingErrorHandler;
+use meridias_beacon::MeridiasBeaconServiceProvider;
+
+let provider = MeridiasBeaconServiceProvider::new().register_error_handler(
+    ReportingErrorHandler::with_reporter(|err| {
+        tracing::error!(category = err.get_category(), %err, "GraphQL internal failure");
+    }),
+);
+```

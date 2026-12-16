@@ -4,7 +4,7 @@ use std::fmt;
 
 use apollo_compiler::ast::OperationType;
 
-/// The three GraphQL root operation types recognized by Lighthouse.
+/// The three GraphQL root operation types recognized by `meridias-beacon`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RootType {
     /// Root query type (typically `Query`).

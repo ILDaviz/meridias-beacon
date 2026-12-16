@@ -40,6 +40,15 @@ pub trait GlobalId: Send + Sync + fmt::Debug {
 /// Default RFC 4648 base64 [`GlobalId`] encoder/decoder using the standard Relay `"Type:id"` format.
 ///
 /// Mirrors `Nuwave\Lighthouse\GlobalId\Base64GlobalId`.
+///
+/// ```
+/// use meridias_beacon::global_id::{Base64GlobalId, GlobalId};
+///
+/// let codec = Base64GlobalId::new();
+/// let encoded = codec.encode("User", "42");
+/// assert_eq!(codec.decode(&encoded).unwrap(), ("User".to_owned(), "42".to_owned()));
+/// assert_eq!(codec.decode_for_type(&encoded, "User").unwrap(), "42");
+/// ```
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Base64GlobalId;
 

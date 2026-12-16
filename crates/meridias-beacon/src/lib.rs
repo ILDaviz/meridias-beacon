@@ -1,5 +1,75 @@
 #![forbid(unsafe_code)]
-//! `meridias-beacon` (`meridias_beacon`) — SDL-first GraphQL server framework for Laravel Rust, inspired by `nuwave/lighthouse`.
+//! `meridias-beacon` (`meridias_beacon`) — an SDL-first GraphQL server framework for
+//! [Laravel Rust](https://crates.io/crates/laravel-rust) (`laravel-rust = "0.3.0"`),
+//! inspired by [`nuwave/lighthouse`](https://github.com/nuwave/lighthouse).
+//!
+//! Write your GraphQL API in `.graphql` Schema Definition Language (SDL) files annotated
+//! with built-in directives (`@all`, `@find`, `@paginate`, `@create`, `@guard`, `@can*`,
+//! `@rules`, `@whereConditions`, `@orderBy`, `@subscription`, and more), pair them with
+//! zero-ceremony procedural macros (`#[model]`, `#[policy]`, `#[resolver]`, `#[directive]`,
+//! `#[scalar]`, `#[enum_type]`, `#[validator]`, `#[scope]`, `#[subscription]`,
+//! `include_schema!`), and mount [`MeridiasBeaconServiceProvider`] on `laravel::Application`.
+//!
+//! # Quickstart
+//!
+//! ```rust
+//! use meridias_beacon::config::{PaginationConfig, SecurityConfig};
+//! use meridias_beacon::prelude::*;
+//!
+//! let provider = MeridiasBeaconServiceProvider::new()
+//!     .schema_sdl("type Query { hello(name: String = \"world\"): String! }")
+//!     .pagination(PaginationConfig {
+//!         default_count: Some(15),
+//!         max_count: Some(100),
+//!     })
+//!     .security(SecurityConfig {
+//!         max_query_complexity: 250,
+//!         max_query_depth: 10,
+//!         ..Default::default()
+//!     })
+//!     .register_resolver("Query.hello", |args| async move {
+//!         let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("world");
+//!         Ok(serde_json::json!(format!("Hello, {name}!")))
+//!     });
+//!
+//! // Register `provider` inside `laravel::Application::configure().with_providers(...)`.
+//! let _ = provider;
+//! ```
+//!
+//! For everyday imports without shadowing `std::result::Result`, use [`prelude`].
+//! For integration tests, use [`testing::prelude`].
+//!
+//! # Cargo Feature Flags
+//!
+//! `meridias-beacon` enables `database` by default. For application crates, disable default
+//! features and enable only what you use (always pairing `database`, `search`, or `full` with
+//! at least one concrete database driver feature):
+//!
+//! - `database`, `database-sqlite`, `database-postgres`, `database-mysql` — ORM models,
+//!   queries, anti-N+1 batch-loaded relations, pagination, nested mutations, and soft deletes.
+//! - `subscriptions` — `@subscription`, `@broadcast`, Reverb/Pusher/Echo SSE/Log drivers,
+//!   and `/graphql/subscriptions/*` routes.
+//! - `redis` — Live `laravel::redis` persistence for `RedisSubscriptionStorage`.
+//! - `federation` — Apollo Federation v1/v2 (`_service`, `_entities`, `BatchedEntityResolver`).
+//! - `defer` — `@defer` incremental delivery over `multipart/mixed`.
+//! - `async-mutations` — `@async` queued mutations (`AsyncMutationQueue`).
+//! - `tracing` / `opentelemetry` — `@tracing`, `ApolloTracing`, `FederatedTracing` (`ftv1`),
+//!   native `::tracing` spans, and `OpenTelemetryBridge`.
+//! - `search` — `@search`, `@scoutBuilder`, and `LaravelSearchableAdapter`.
+//! - `feature-flags` — `@feature` schema visibility and runtime gating.
+//! - `global-id` — Relay `@globalId`, `@node`, `Base64GlobalId`, and `Query.node`.
+//! - `full` — Enables all non-driver features above.
+//!
+//! # Key Modules
+//!
+//! - [`provider`] — [`MeridiasBeaconServiceProvider`], fluent registrations, and `inventory` discovery.
+//! - [`config`] — [`MeridiasBeaconConfig`] typed configuration (`BEACON_*` env overrides and [`MeridiasBeaconConfig::production`]).
+//! - [`schema`] & [`ast`] — SDL stitching (`#import`), `DocumentAST`, validation, printing, and `ASTCache`.
+//! - [`execution`] & [`http`] — Query executor, `GraphQLContext`, error pipeline, controller, and middleware.
+//! - [`auth`], [`validation`], [`cache`], [`cache_control`] — Guards, policies, validation rules, rate limiting, and caching.
+//! - [`console`] — All 16 `beacon:*` Artisan console commands.
+//! - [`testing`] — In-process HTTP GraphQL helpers, assertions, inline schemas, and `@mock` resolvers.
+//! - [`error`] & [`events`] — [`MeridiasBeaconError`], [`ClientSafe`], and [`LifecycleEventBus`].
 
 pub mod ast;
 #[cfg(feature = "async-mutations")]

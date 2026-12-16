@@ -60,7 +60,7 @@ pub struct Post {
 - `timestamps = true|false`: Override `GraphQLModel::has_timestamps`.
 - `connection = "analytics"`: Override `GraphQLModel::connection_name`.
 
-In SDL, Lighthouse matches the GraphQL type name to the registered model name, or you can specify `@model(class: "Post")` on the object type or field directive (`@all(model: "Post")`).
+In SDL, `meridias-beacon` matches the GraphQL type name to the registered model name, or you can specify `@model(class: "Post")` on the object type or field directive (`@all(model: "Post")`).
 
 <a name="scopes-meridias_beaconscope--builder"></a>
 ### Scopes (`#[meridias_beacon::scope]` & `@builder`)

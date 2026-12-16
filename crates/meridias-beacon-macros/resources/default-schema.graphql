@@ -1,4 +1,4 @@
-# Default built-in GraphQL definitions for lighthouse-rust.
+# Default built-in GraphQL definitions for meridias-beacon.
 # Spec built-in directives (@skip, @include, @deprecated, @specifiedBy, @oneOf)
 # are provided by the GraphQL specification and must not be redeclared here.
 
@@ -278,7 +278,7 @@ directive @complexity(
 
 "Limit the number of requests allowed to a field within a given time window."
 directive @throttle(
-    "Name of a registered rate limiter configured on `LighthouseServiceProvider`."
+    "Name of a registered rate limiter configured on `MeridiasBeaconServiceProvider`."
     name: String
     "Maximum number of attempts allowed in the decay window (inline limiter)."
     maxAttempts: Int
@@ -461,7 +461,7 @@ directive @paginate(
     model: String
     "Apply named scopes to the paginated query."
     scopes: [String!]
-    "Optional custom paginated builder name registered on `LighthouseServiceProvider`."
+    "Optional custom paginated builder name registered on `MeridiasBeaconServiceProvider`."
     builder: String
     "Default page size when `first` is omitted."
     defaultCount: Int
@@ -759,7 +759,7 @@ directive @orderBy(
 
 "Require an authenticated user using one or more authentication guards."
 directive @guard(
-    "Guard names to check in order (defaults to `lighthouse.guards`)."
+    "Guard names to check in order (defaults to `MeridiasBeaconConfig::guards`)."
     with: [String!]
 ) on FIELD_DEFINITION | OBJECT
 

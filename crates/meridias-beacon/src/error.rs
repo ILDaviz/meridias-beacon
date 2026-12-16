@@ -1,4 +1,4 @@
-//! Error hierarchy and client-safe GraphQL error traits for `lighthouse`.
+//! Error hierarchy and client-safe GraphQL error traits for `meridias-beacon`.
 
 use std::collections::BTreeMap;
 
@@ -12,6 +12,18 @@ pub type Result<T, E = MeridiasBeaconError> = std::result::Result<T, E>;
 /// metadata may be exposed to GraphQL clients.
 ///
 /// Mirrors `Nuwave\Lighthouse\Exceptions\ClientSafe` / `GraphQL\Error\ClientAware`.
+///
+/// ```
+/// use meridias_beacon::{ClientSafe, MeridiasBeaconError};
+///
+/// let auth_err = MeridiasBeaconError::authentication("Unauthenticated.");
+/// assert!(auth_err.is_client_safe());
+/// assert_eq!(auth_err.get_category(), "authentication");
+///
+/// let internal_err = MeridiasBeaconError::internal("database connection refused");
+/// assert!(!internal_err.is_client_safe());
+/// assert_eq!(internal_err.get_category(), "internal");
+/// ```
 pub trait ClientSafe {
     /// Returns `true` when the error message is safe to expose to GraphQL clients.
     ///
@@ -28,7 +40,7 @@ pub trait ClientSafe {
     }
 }
 
-/// Unified error type for `lighthouse-rust`, mapping all 9 core PHP Lighthouse
+/// Unified error type for `meridias-beacon`, mapping all 9 core PHP Lighthouse
 /// exception types alongside Rust-native I/O, serialization, and execution errors.
 #[derive(Debug, Error)]
 pub enum MeridiasBeaconError {

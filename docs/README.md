@@ -3,6 +3,7 @@
 - ## Getting Started
   - [Getting Started](getting-started.md)
   - [Schema & Directives](schema.md)
+  - [Directives Quick Reference](directives-reference.md)
 - ## Database & Operations
   - [Models, Relations & Pagination](models.md)
   - [Mutations & Nested Writes](mutations.md)

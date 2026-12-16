@@ -1,4 +1,4 @@
-//! Testing helpers for `lighthouse`: GraphQL HTTP requests, response assertions,
+//! Testing helpers for `meridias-beacon`: GraphQL HTTP requests, response assertions,
 //! inline test schemas, `@mock` resolver helpers, schema cache refreshing, and
 //! [`RethrowingErrorHandler`].
 

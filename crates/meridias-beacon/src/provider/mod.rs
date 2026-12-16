@@ -52,7 +52,7 @@ pub use registry::{
     RegisteredModel, RegisteredPolicy, RegisteredScalar,
 };
 
-/// Laravel service provider for `lighthouse-rust`.
+/// Laravel service provider for `meridias-beacon`.
 ///
 /// Integrates GraphQL configuration, component discovery/registration, and
 /// HTTP route mounting with `laravel::Application`.

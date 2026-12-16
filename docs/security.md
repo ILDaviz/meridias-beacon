@@ -49,7 +49,7 @@ Use `MeridiasBeaconConfig::production()` as the baseline for production deployme
 1. **Cargo Feature Composition (`database`, `search`, `full`)**:
    - Enabling `database`, `search`, or `full` activates upstream `laravel-rust-database` (`0.3.0`), which requires at least one concrete database driver feature (`database-sqlite`, `database-postgres`, or `database-mysql`) to compile. Always pair `database`, `search`, or `full` with the target database driver feature(s) (or `--all-features` during workspace checks).
 2. **In-Memory Fallback Stores vs. Multi-Instance Deployments**:
-   - The built-in in-memory query cache, `@cache` store, and `@throttle` state are **process-local**. For horizontal scaling across multiple workers/pods, configure shared Redis / `laravel-rust` cache and rate-limit stores; otherwise per-instance limits multiply by replica count and cache invalidations (`@cacheTags`) remain local.
+   - The built-in in-memory query cache, `@cache` store, and `@throttle` state are **process-local**. For horizontal scaling across multiple workers/pods, configure shared Redis / `laravel-rust` cache and rate-limit stores; otherwise per-instance limits multiply by replica count and cache invalidations (`@clearCache` / `@cache(tags: [...])`) remain local.
 3. **Transactions, Events & Async Mutations**:
    - Mutation DB transactions wrap ORM writes; model/lifecycle events and queued async mutations execute inside the configured Laravel-compatible runtime abstractions. Failures roll back DB changes and surface redacted internal errors to unprivileged clients.
    - Queued async mutations do **not** inherit developer `debug: true` output and re-run `enforce_pre_resolution_auth` against the captured user context before execution.

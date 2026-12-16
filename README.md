@@ -2,7 +2,7 @@
 
 > PRE - ALPHA
 
-An SDL-first GraphQL server framework for [Laravel for Rust](https://laravel.com/rust) (`laravel-rust = "0.3.0"`), inspired by [`nuwave/lighthouse`](https://github.com/nuwave/lighthouse).
+An SDL-first GraphQL server framework for [Laravel Rust](https://crates.io/crates/laravel-rust) (`laravel-rust = "0.3.0"`), inspired by [`nuwave/lighthouse`](https://github.com/nuwave/lighthouse).
 
 `meridias-beacon` pairs a native schema-first GraphQL engine (built on `apollo-compiler` and Tokio) with Laravel Rust's `ServiceProvider`, `#[model]` ORM, `#[policy]` authorization, validation rules, Reverb broadcasting, caching, queues, and console CLI.
 
@@ -79,6 +79,14 @@ fn main() -> ExitCode {
 
 `MeridiasBeaconServiceProvider` automatically mounts `POST /graphql` and `GET /graphql` (configurable via `MeridiasBeaconConfig` / `BEACON_ROUTE_URI`), loads `.env` overrides, and registers console commands.
 
+Configure `.env` (for example `DB_CONNECTION=sqlite` and `DATABASE_URL=sqlite:database.sqlite?mode=rwc`), run your database migrations (`cargo run -- migrate`), and start the HTTP server:
+
+```shell
+cargo run -- serve
+```
+
+> See [examples/blog-api](examples/blog-api/README.md) for a complete, runnable application with migrations, seeders, authentication, policies, nested mutations, and subscriptions.
+
 ## Cargo Feature Flags
 
 `meridias-beacon` enables `["database"]` by default. For application crates, follow `laravel-rust` conventions by disabling default features and enabling only what you use:
@@ -122,6 +130,7 @@ fn main() -> ExitCode {
 - **Documentation Index**: [docs/README.md](docs/README.md)
   - [Getting Started](docs/getting-started.md)
   - [Schema & Directives](docs/schema.md)
+  - [Directives Quick Reference](docs/directives-reference.md)
   - [Models, Relations & Pagination](docs/models.md)
   - [Mutations & Nested Writes](docs/mutations.md)
   - [Validation, Rate Limiting & Query Security](docs/validation.md)

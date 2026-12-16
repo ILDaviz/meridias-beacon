@@ -9,7 +9,9 @@
 - [Registering the Service Provider](#registering-the-service-provider)
   - [Auto-discovery vs explicit registration](#auto-discovery-vs-explicit-registration)
 - [Your First GraphQL Endpoint](#your-first-graphql-endpoint)
+- [HTTP Middleware & Request Context](#http-middleware--request-context)
 - [Console Commands](#console-commands)
+- [Troubleshooting & Common Pitfalls](#troubleshooting--common-pitfalls)
 
 <a name="introduction"></a>
 ## Introduction
@@ -221,29 +223,60 @@ pub async fn hello(args: HelloArgs) -> Result<String> {
 }
 ```
 
-3. Boot the server (`cargo run`) and send a query to `POST /graphql`:
+3. Boot the server (`cargo run -- serve`) and send a query to `POST /graphql`:
 
 ```shell
 curl -X POST http://127.0.0.1:8000/graphql \
   -H "Content-Type: application/json" \
-  -d '{"query":"{ hello(name: \"Lighthouse\") }"}'
+  -d '{"query":"{ hello(name: \"Beacon\") }"}'
 ```
 
 > [!NOTE]
 > `MeridiasBeaconServiceProvider` mounts both `POST /graphql` and `GET /graphql` directly on Laravel's router without `/api` prefixing or CSRF middleware.
+
+<a name="http-middleware--request-context"></a>
+## HTTP Middleware & Request Context
+
+Configure route middleware with `BEACON_ROUTE_MIDDLEWARE` (or `RouteConfig::middleware`). Built-in middleware:
+
+| Middleware | Behavior |
+| :--- | :--- |
+| `AcceptJson` | Default. Ensures incoming requests declare `Accept: application/json` so Laravel error/auth handlers always respond with JSON. |
+| `AttemptAuthentication` | Resolves the current `laravel::auth` identity or `Authorization: Bearer` token without rejecting guests, attaching `AttemptedAuth` to request extensions. |
+| `EnsureXHR` | Blocks simple cross-site requests unless `X-Requested-With: XMLHttpRequest` or `Content-Type: application/json` (on non-`GET`) is present (`EnsureXHR::strict()` requires `X-Requested-With` on every request). |
+| `LogGraphQLQueries` | Records executed GraphQL requests (method, URI, operation, status, duration) into the container's shared `GraphQLQueryLog` service. |
+
+Resolvers and directives access request headers, method, URI, authenticated user, and arbitrary JSON attributes via `&dyn GraphQLContext` (constructed from `ContextRequest` in `HttpGraphQLContext` / `UserGraphQLContext`), which also powers `@inject(context: "...")` and `@guard`.
 
 <a name="console-commands"></a>
 ## Console Commands
 
 `MeridiasBeaconServiceProvider` registers 16 `beacon:*` commands with `laravel::console`:
 
-- **Schema & caching**: `beacon:validate-schema`, `beacon:print-schema`, `beacon:cache`, `beacon:clear-cache`, `beacon:clear-schema-cache`, `beacon:clear-query-cache`, `beacon:ide-helper`
-- **Code generators**: `beacon:query`, `beacon:mutation`, `beacon:subscription`, `beacon:field`, `beacon:directive`, `beacon:scalar`, `beacon:interface`, `beacon:union`, `beacon:validator`
+- **Schema & caching**:
+  - `beacon:validate-schema [--schema <path>]` — Stitch and validate the GraphQL schema (including Federation checks when `federation` is enabled).
+  - `beacon:print-schema [--federation | -F] [--write | -W] [--output <path>] [--schema <path>]` — Print the compiled SDL (defaults `--output` to `beacon-schema.graphql`).
+  - `beacon:cache [--schema <path>] [--cache-path <path>]` — Compile and warm the persistent `ASTCache` file.
+  - `beacon:clear-cache [--cache-path <path>]` — Clear both the schema AST cache and the executable query cache.
+  - `beacon:clear-schema-cache [--cache-path <path>]` — Clear only the schema AST cache.
+  - `beacon:clear-query-cache` — Clear only the parsed-query and `@cache` result cache.
+  - `beacon:ide-helper [--dir <dir>] [--schema-directives-file <name>] [--ide-helper-file <name>]` — Generate `schema-directives.graphql` (all built-in + custom directives) and `_ide_helper.rs`.
+- **Code generators** (all accept `--dir <path>` and `--force` to overwrite; `beacon:field` also accepts `--type-name <Type>`):
+  - `beacon:query <field>`, `beacon:mutation <field>`, `beacon:subscription <field>`, `beacon:field <Type.field>`, `beacon:directive <Name>`, `beacon:scalar <Name>`, `beacon:interface <Name>`, `beacon:union <Name>`, `beacon:validator <Name>`.
 
-For example, to validate your schema or print the compiled SDL:
+For example, to validate your schema, generate IDE helpers, or scaffold a resolver:
 
 ```shell
 cargo run -- beacon:validate-schema
-cargo run -- beacon:print-schema --write
+cargo run -- beacon:print-schema --write --output schema-compiled.graphql
 cargo run -- beacon:ide-helper
+cargo run -- beacon:query recentPosts
 ```
+
+<a name="troubleshooting--common-pitfalls"></a>
+## Troubleshooting & Common Pitfalls
+
+- **Compile error when enabling `database`, `search`, or `full`**: `laravel-rust/database` requires at least one concrete driver feature. Always pair them with `database-sqlite`, `database-postgres`, or `database-mysql` (e.g. `features = ["full", "database-sqlite"]`).
+- **Field fails to resolve between `camelCase` SDL and `snake_case` Rust**: `meridias-beacon` uses strict 1:1 exact name matching with zero implicit case conversion. Add `@rename(attribute: "created_at")` on the SDL field or argument.
+- **GraphQL responses only show `"Internal server error"`**: `BEACON_DEBUG` defaults to `0` so internal infrastructure errors are redacted in production. Set `BEACON_DEBUG=1` locally (or register `RethrowingErrorHandler` in tests) to inspect full error details.
+- **`no such table` in concurrent SQLite tests**: Plain `sqlite::memory:` creates an isolated database per pooled connection. For concurrent or multi-worker SQLite tests, use a temporary file URL (`sqlite:///path/to/test.sqlite?mode=rwc`).
