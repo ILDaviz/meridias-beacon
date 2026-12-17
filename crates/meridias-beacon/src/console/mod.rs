@@ -1,4 +1,4 @@
-//! Artisan console CLI commands (`beacon:*`) and scaffolding generators built on `laravel::console`.
+//! Artisan console CLI commands (`meridias:*`) and scaffolding generators built on `laravel::console`.
 
 pub mod commands;
 pub mod generator;

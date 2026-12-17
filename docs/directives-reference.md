@@ -1,6 +1,6 @@
 # Directives Quick Reference
 
-`meridias-beacon` ships with **118 built-in directives** in `DEFAULT_SCHEMA` (plus GraphQL's specification directives such as `@deprecated`, `@skip`, `@include`, `@specifiedBy`, and `@oneOf`). Run `cargo run -- beacon:ide-helper` to generate `schema-directives.graphql` with full SDL signatures and docstrings for IDE autocompletion.
+`meridias-beacon` ships with **118 built-in directives** in `DEFAULT_SCHEMA` (plus GraphQL's specification directives such as `@deprecated`, `@skip`, `@include`, `@specifiedBy`, and `@oneOf`). Run `cargo run -- meridias:ide-helper` to generate `schema-directives.graphql` with full SDL signatures and docstrings for IDE autocompletion.
 
 - [Schema, Resolvers & Visibility](#schema-resolvers--visibility)
 - [Argument Transforms & Context Injection](#argument-transforms--context-injection)

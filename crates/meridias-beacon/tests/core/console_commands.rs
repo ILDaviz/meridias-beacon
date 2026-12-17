@@ -1,4 +1,4 @@
-//! Fase 12 integration tests covering all 16 `beacon:*` Artisan console commands,
+//! Fase 12 integration tests covering all 16 `meridias:*` Artisan console commands,
 //! generator base abstractions, and `.stub` templates under both `--all-features` and
 //! `--no-default-features`.
 
@@ -98,7 +98,7 @@ async fn all_16_commands_are_registered_by_service_provider(_app: Application) {
 
 #[laravel::test(app = console_app)]
 async fn validate_schema_command_validates_good_and_rejects_bad_schemas(app: Application) {
-    app.command("beacon:validate-schema")
+    app.command("meridias:validate-schema")
         .await
         .assert_successful()
         .assert_error_output_contains("The GraphQL schema is valid");
@@ -108,7 +108,7 @@ async fn validate_schema_command_validates_good_and_rejects_bad_schemas(app: App
     fs::write(&bad_path, "type Query { broken: MissingUnknownType! }").unwrap();
 
     app.command(&format!(
-        "beacon:validate-schema --schema {}",
+        "meridias:validate-schema --schema {}",
         path_arg(&bad_path)
     ))
     .await
@@ -118,7 +118,7 @@ async fn validate_schema_command_validates_good_and_rejects_bad_schemas(app: App
 #[laravel::test(app = console_app)]
 async fn print_schema_command_supports_stdout_write_and_federation(app: Application) {
     // 1. Print to stdout
-    let stdout_res = app.command("beacon:print-schema").await;
+    let stdout_res = app.command("meridias:print-schema").await;
     stdout_res
         .assert_successful()
         .assert_output_contains("type Query")
@@ -128,7 +128,7 @@ async fn print_schema_command_supports_stdout_write_and_federation(app: Applicat
     let tmp = TempDirGuard::new("print_write");
     let out_file = tmp.path.join("printed.graphql");
     app.command(&format!(
-        "beacon:print-schema --write --output {}",
+        "meridias:print-schema --write --output {}",
         path_arg(&out_file)
     ))
     .await
@@ -138,7 +138,7 @@ async fn print_schema_command_supports_stdout_write_and_federation(app: Applicat
     assert!(written.contains("type User"));
 
     // 3. --federation flag behavior depends on `federation` Cargo feature
-    let fed_res = app.command("beacon:print-schema --federation").await;
+    let fed_res = app.command("meridias:print-schema --federation").await;
     #[cfg(feature = "federation")]
     {
         fed_res
@@ -162,7 +162,7 @@ async fn cache_and_clear_cache_commands_roundtrip(app: Application) {
     let cache_arg = path_arg(&cache_path);
 
     // 1. Warm AST cache
-    app.command(&format!("beacon:cache --cache-path {cache_arg}"))
+    app.command(&format!("meridias:cache --cache-path {cache_arg}"))
         .await
         .assert_successful()
         .assert_error_output_contains("cached successfully");
@@ -176,13 +176,13 @@ async fn cache_and_clear_cache_commands_roundtrip(app: Application) {
 
     // 2. Clear schema cache only
     app.command(&format!(
-        "beacon:clear-schema-cache --cache-path {cache_arg}"
+        "meridias:clear-schema-cache --cache-path {cache_arg}"
     ))
     .await
     .assert_successful();
     assert!(!cache_path.exists());
 
-    // 3. Populate query cache and clear via beacon:clear-query-cache
+    // 3. Populate query cache and clear via meridias:clear-query-cache
     let registry = laravel::resolve::<MeridiasBeaconRegistry>()
         .await
         .expect("registry resolved");
@@ -193,13 +193,13 @@ async fn cache_and_clear_cache_commands_roundtrip(app: Application) {
         .unwrap();
     assert!(registry.query_cache.has("phase12:k1").await.unwrap());
 
-    app.command("beacon:clear-query-cache")
+    app.command("meridias:clear-query-cache")
         .await
         .assert_successful();
     assert!(!registry.query_cache.has("phase12:k1").await.unwrap());
 
-    // 4. Populate both caches and clear together via beacon:clear-cache
-    app.command(&format!("beacon:cache --cache-path {cache_arg}"))
+    // 4. Populate both caches and clear together via meridias:clear-cache
+    app.command(&format!("meridias:cache --cache-path {cache_arg}"))
         .await
         .assert_successful();
     registry
@@ -210,7 +210,7 @@ async fn cache_and_clear_cache_commands_roundtrip(app: Application) {
     assert!(cache_path.exists());
     assert!(registry.query_cache.has("phase12:k2").await.unwrap());
 
-    app.command(&format!("beacon:clear-cache --cache-path {cache_arg}"))
+    app.command(&format!("meridias:clear-cache --cache-path {cache_arg}"))
         .await
         .assert_successful();
     assert!(!cache_path.exists());
@@ -222,7 +222,7 @@ async fn ide_helper_generates_schema_directives_and_rust_helper(app: Application
     let tmp = TempDirGuard::new("ide_helper");
     let dir_arg = path_arg(&tmp.path);
 
-    app.command(&format!("beacon:ide-helper --dir {dir_arg}"))
+    app.command(&format!("meridias:ide-helper --dir {dir_arg}"))
         .await
         .assert_successful()
         .assert_error_output_contains("schema-directives.graphql");
@@ -269,7 +269,7 @@ async fn all_9_generator_commands_scaffold_files_and_enforce_force_flag(app: App
 
     let cases: [(&str, &str, &[&str]); 9] = [
         (
-            "beacon:query recentPosts",
+            "meridias:query recentPosts",
             "recent_posts.rs",
             &[
                 "#[meridias_beacon::resolver(name = \"Query.recentPosts\")]",
@@ -277,7 +277,7 @@ async fn all_9_generator_commands_scaffold_files_and_enforce_force_flag(app: App
             ],
         ),
         (
-            "beacon:mutation createPost",
+            "meridias:mutation createPost",
             "create_post.rs",
             &[
                 "#[meridias_beacon::resolver(name = \"Mutation.createPost\")]",
@@ -285,7 +285,7 @@ async fn all_9_generator_commands_scaffold_files_and_enforce_force_flag(app: App
             ],
         ),
         (
-            "beacon:subscription postUpdated",
+            "meridias:subscription postUpdated",
             "post_updated.rs",
             &[
                 "#[meridias_beacon::subscription(name = \"postUpdated\")]",
@@ -293,7 +293,7 @@ async fn all_9_generator_commands_scaffold_files_and_enforce_force_flag(app: App
             ],
         ),
         (
-            "beacon:field User.fullName",
+            "meridias:field User.fullName",
             "user_full_name.rs",
             &[
                 "#[meridias_beacon::resolver(name = \"User.fullName\")]",
@@ -301,7 +301,7 @@ async fn all_9_generator_commands_scaffold_files_and_enforce_force_flag(app: App
             ],
         ),
         (
-            "beacon:directive UpperCase",
+            "meridias:directive UpperCase",
             "upper_case.rs",
             &[
                 "#[meridias_beacon::directive(name = \"upperCase\")]",
@@ -309,7 +309,7 @@ async fn all_9_generator_commands_scaffold_files_and_enforce_force_flag(app: App
             ],
         ),
         (
-            "beacon:scalar Email",
+            "meridias:scalar Email",
             "email.rs",
             &[
                 "#[meridias_beacon::scalar(name = \"Email\")]",
@@ -317,7 +317,7 @@ async fn all_9_generator_commands_scaffold_files_and_enforce_force_flag(app: App
             ],
         ),
         (
-            "beacon:interface SearchResult",
+            "meridias:interface SearchResult",
             "search_result.rs",
             &[
                 "pub struct SearchResult;",
@@ -325,12 +325,12 @@ async fn all_9_generator_commands_scaffold_files_and_enforce_force_flag(app: App
             ],
         ),
         (
-            "beacon:union FeedItem",
+            "meridias:union FeedItem",
             "feed_item.rs",
             &["pub struct FeedItem;", "impl TypeResolver for FeedItem"],
         ),
         (
-            "beacon:validator CreatePost",
+            "meridias:validator CreatePost",
             "create_post.rs",
             &[
                 "#[meridias_beacon::validator(name = \"CreatePostValidator\")]",
@@ -362,14 +362,14 @@ async fn all_9_generator_commands_scaffold_files_and_enforce_force_flag(app: App
     }
 
     // Verify `--force` protection on duplicate generation
-    app.command(&format!("beacon:query duplicateCheck --dir {dir_arg}"))
+    app.command(&format!("meridias:query duplicateCheck --dir {dir_arg}"))
         .await
         .assert_successful();
-    app.command(&format!("beacon:query duplicateCheck --dir {dir_arg}"))
+    app.command(&format!("meridias:query duplicateCheck --dir {dir_arg}"))
         .await
         .assert_failed();
     app.command(&format!(
-        "beacon:query duplicateCheck --dir {dir_arg} --force"
+        "meridias:query duplicateCheck --dir {dir_arg} --force"
     ))
     .await
     .assert_successful()

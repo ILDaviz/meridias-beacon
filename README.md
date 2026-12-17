@@ -12,7 +12,7 @@ An SDL-first GraphQL server framework for [Laravel Rust](https://crates.io/crate
 - **Strict Exact SDL ↔ Rust Matching**: Field and argument names match Rust structs and models 1:1 with zero implicit case conversion; use `@rename(attribute: "...")` whenever SDL names differ.
 - **Zero-Ceremony Proc-Macros + Explicit Overrides**: Auto-discover components via `#[meridias_beacon::model]`, `#[meridias_beacon::policy]`, `#[meridias_beacon::resolver]`, `#[meridias_beacon::directive]`, `#[meridias_beacon::scalar]`, `#[meridias_beacon::enum_type]`, `#[meridias_beacon::validator]`, `#[meridias_beacon::scope]`, `#[meridias_beacon::subscription]`, and compile-time `include_schema!("...")`, or register/override explicitly on `MeridiasBeaconServiceProvider`.
 - **Full ORM & Anti-N+1 Batching**: `@all`, `@find`, `@first`, `@count`, `@aggregate`, `@paginate` (`PAGINATOR`, `SIMPLE`, `CONNECTION`), all 11 relationship directives (`@belongsTo`, `@hasOne`, `@hasMany`, `@belongsToMany`, `*Through`, `Morph*`) with automatic cohort batch loading, nested mutations (`@create`, `@update`, `@upsert`, `@delete`), and soft deletes (`@softDeletes`, `@trashed`, `@restore`, `@forceDelete`).
-- **Real-Time & Enterprise Ready**: Laravel Reverb / Pusher / Echo SSE / Log subscriptions (`@subscription`, `@broadcast`), `@defer` incremental `multipart/mixed` streaming, `@async` queued mutations, Apollo Federation v1/v2, Relay `@globalId`/`@node`, `@search`, `@feature`, Apollo/Federated `ftv1` tracing & OpenTelemetry, and all 16 `beacon:*` console commands.
+- **Real-Time & Enterprise Ready**: Laravel Reverb / Pusher / Echo SSE / Log subscriptions (`@subscription`, `@broadcast`), `@defer` incremental `multipart/mixed` streaming, `@async` queued mutations, Apollo Federation v1/v2, Relay `@globalId`/`@node`, `@search`, `@feature`, Apollo/Federated `ftv1` tracing & OpenTelemetry, and all 16 `meridias:*` console commands.
 - **Strict Rust Safety**: `edition = "2024"`, `rust-version = "1.99"`, `#![forbid(unsafe_code)]`, `missing_docs`, `missing_debug_implementations`, and Clippy clean.
 
 ## Quickstart
@@ -110,20 +110,20 @@ cargo run -- serve
 | `global-id` | — | Relay `@globalId`, `@node`, `Base64GlobalId`, `NodeRegistry`, `Query.node(id:)` |
 | `full` | All non-driver features above | Enables `database`, `subscriptions`, `redis`, `federation`, `defer`, `async-mutations`, `tracing`, `search`, `feature-flags`, `global-id`, `opentelemetry` |
 
-## Console CLI (`beacon:*`)
+## Console CLI (`meridias:*`)
 
 `MeridiasBeaconServiceProvider` registers 16 `laravel::console` commands for schema inspection, caching, and code generation:
 
 - **Schema & Cache**:
-  - `beacon:validate-schema` — Stitch and validate the GraphQL schema (including Federation rules when `federation` is enabled).
-  - `beacon:print-schema` — Print the compiled SDL (`--federation`, `--write`).
-  - `beacon:cache` — Compile and warm the `ASTCache` file.
-  - `beacon:clear-cache` — Clear both schema AST cache and query cache.
-  - `beacon:clear-schema-cache` — Clear only the schema AST cache.
-  - `beacon:clear-query-cache` — Clear only the executable query cache.
-  - `beacon:ide-helper` — Generate `schema-directives.graphql` (all 119 built-in directives) and `_ide_helper.rs`.
+  - `meridias:validate-schema` — Stitch and validate the GraphQL schema (including Federation rules when `federation` is enabled).
+  - `meridias:print-schema` — Print the compiled SDL (`--federation`, `--write`).
+  - `meridias:cache` — Compile and warm the `ASTCache` file.
+  - `meridias:clear-cache` — Clear both schema AST cache and query cache.
+  - `meridias:clear-schema-cache` — Clear only the schema AST cache.
+  - `meridias:clear-query-cache` — Clear only the executable query cache.
+  - `meridias:ide-helper` — Generate `schema-directives.graphql` (all 119 built-in directives) and `_ide_helper.rs`.
 - **Generators**:
-  - `beacon:query`, `beacon:mutation`, `beacon:subscription`, `beacon:field`, `beacon:directive`, `beacon:scalar`, `beacon:interface`, `beacon:union`, `beacon:validator`.
+  - `meridias:query`, `meridias:mutation`, `meridias:subscription`, `meridias:field`, `meridias:directive`, `meridias:scalar`, `meridias:interface`, `meridias:union`, `meridias:validator`.
 
 ## Documentation & Examples
 

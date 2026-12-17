@@ -251,26 +251,26 @@ Resolvers and directives access request headers, method, URI, authenticated user
 <a name="console-commands"></a>
 ## Console Commands
 
-`MeridiasBeaconServiceProvider` registers 16 `beacon:*` commands with `laravel::console`:
+`MeridiasBeaconServiceProvider` registers 16 `meridias:*` commands with `laravel::console`:
 
 - **Schema & caching**:
-  - `beacon:validate-schema [--schema <path>]` — Stitch and validate the GraphQL schema (including Federation checks when `federation` is enabled).
-  - `beacon:print-schema [--federation | -F] [--write | -W] [--output <path>] [--schema <path>]` — Print the compiled SDL (defaults `--output` to `beacon-schema.graphql`).
-  - `beacon:cache [--schema <path>] [--cache-path <path>]` — Compile and warm the persistent `ASTCache` file.
-  - `beacon:clear-cache [--cache-path <path>]` — Clear both the schema AST cache and the executable query cache.
-  - `beacon:clear-schema-cache [--cache-path <path>]` — Clear only the schema AST cache.
-  - `beacon:clear-query-cache` — Clear only the parsed-query and `@cache` result cache.
-  - `beacon:ide-helper [--dir <dir>] [--schema-directives-file <name>] [--ide-helper-file <name>]` — Generate `schema-directives.graphql` (all built-in + custom directives) and `_ide_helper.rs`.
-- **Code generators** (all accept `--dir <path>` and `--force` to overwrite; `beacon:field` also accepts `--type-name <Type>`):
-  - `beacon:query <field>`, `beacon:mutation <field>`, `beacon:subscription <field>`, `beacon:field <Type.field>`, `beacon:directive <Name>`, `beacon:scalar <Name>`, `beacon:interface <Name>`, `beacon:union <Name>`, `beacon:validator <Name>`.
+  - `meridias:validate-schema [--schema <path>]` — Stitch and validate the GraphQL schema (including Federation checks when `federation` is enabled).
+  - `meridias:print-schema [--federation | -F] [--write | -W] [--output <path>] [--schema <path>]` — Print the compiled SDL (defaults `--output` to `beacon-schema.graphql`).
+  - `meridias:cache [--schema <path>] [--cache-path <path>]` — Compile and warm the persistent `ASTCache` file.
+  - `meridias:clear-cache [--cache-path <path>]` — Clear both the schema AST cache and the executable query cache.
+  - `meridias:clear-schema-cache [--cache-path <path>]` — Clear only the schema AST cache.
+  - `meridias:clear-query-cache` — Clear only the parsed-query and `@cache` result cache.
+  - `meridias:ide-helper [--dir <dir>] [--schema-directives-file <name>] [--ide-helper-file <name>]` — Generate `schema-directives.graphql` (all built-in + custom directives) and `_ide_helper.rs`.
+- **Code generators** (all accept `--dir <path>` and `--force` to overwrite; `meridias:field` also accepts `--type-name <Type>`):
+  - `meridias:query <field>`, `meridias:mutation <field>`, `meridias:subscription <field>`, `meridias:field <Type.field>`, `meridias:directive <Name>`, `meridias:scalar <Name>`, `meridias:interface <Name>`, `meridias:union <Name>`, `meridias:validator <Name>`.
 
 For example, to validate your schema, generate IDE helpers, or scaffold a resolver:
 
 ```shell
-cargo run -- beacon:validate-schema
-cargo run -- beacon:print-schema --write --output schema-compiled.graphql
-cargo run -- beacon:ide-helper
-cargo run -- beacon:query recentPosts
+cargo run -- meridias:validate-schema
+cargo run -- meridias:print-schema --write --output schema-compiled.graphql
+cargo run -- meridias:ide-helper
+cargo run -- meridias:query recentPosts
 ```
 
 <a name="troubleshooting--common-pitfalls"></a>

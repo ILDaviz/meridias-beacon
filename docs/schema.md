@@ -53,7 +53,7 @@ Cargo automatically tracks every imported `.graphql` file and recompiles wheneve
 <a name="schema-caching-astcache"></a>
 ### Schema caching (`ASTCache`)
 
-For runtime `.graphql` loading with large schemas, enable `BEACON_SCHEMA_CACHE_ENABLE=true` (or warm the cache via `beacon:cache`) so `ASTCache` stores the expanded, manipulated SDL and metadata on disk (`bootstrap/cache/beacon-schema.graphql`).
+For runtime `.graphql` loading with large schemas, enable `BEACON_SCHEMA_CACHE_ENABLE=true` (or warm the cache via `meridias:cache`) so `ASTCache` stores the expanded, manipulated SDL and metadata on disk (`bootstrap/cache/beacon-schema.graphql`).
 
 <a name="strict-exact-name-matching"></a>
 ## Strict Exact Name Matching

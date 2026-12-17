@@ -1,4 +1,4 @@
-//! All 16 executable `beacon:*` Artisan console commands (`laravel::console::Command`).
+//! All 16 executable `meridias:*` Artisan console commands (`laravel::console::Command`).
 
 use std::fmt::Write as _;
 use std::fs;
@@ -23,33 +23,33 @@ use super::generator::{
     SubscriptionGenerator, UnionGenerator, ValidatorGenerator,
 };
 
-/// Canonical list of all 16 `beacon:*` CLI commands (100% parity with `nuwave/lighthouse`).
+/// Canonical list of all 16 `meridias:*` CLI commands (100% parity with `nuwave/lighthouse`).
 pub const MERIDIAS_BEACON_CONSOLE_COMMANDS: [&str; 16] = [
-    "beacon:validate-schema",
-    "beacon:print-schema",
-    "beacon:cache",
-    "beacon:clear-cache",
-    "beacon:clear-schema-cache",
-    "beacon:clear-query-cache",
-    "beacon:ide-helper",
-    "beacon:query",
-    "beacon:mutation",
-    "beacon:subscription",
-    "beacon:field",
-    "beacon:directive",
-    "beacon:scalar",
-    "beacon:interface",
-    "beacon:union",
-    "beacon:validator",
+    "meridias:validate-schema",
+    "meridias:print-schema",
+    "meridias:cache",
+    "meridias:clear-cache",
+    "meridias:clear-schema-cache",
+    "meridias:clear-query-cache",
+    "meridias:ide-helper",
+    "meridias:query",
+    "meridias:mutation",
+    "meridias:subscription",
+    "meridias:field",
+    "meridias:directive",
+    "meridias:scalar",
+    "meridias:interface",
+    "meridias:union",
+    "meridias:validator",
 ];
 
-/// Returns all 16 registered `beacon:*` CLI command names.
+/// Returns all 16 registered `meridias:*` CLI command names.
 #[must_use]
 pub const fn all_console_commands() -> &'static [&'static str] {
     &MERIDIAS_BEACON_CONSOLE_COMMANDS
 }
 
-/// Registers all 16 `beacon:*` commands onto `laravel::console::Commands`.
+/// Registers all 16 `meridias:*` commands onto `laravel::console::Commands`.
 pub fn register_console_commands(commands: &mut Commands) {
     commands
         .add::<ValidateSchemaCommand>()
@@ -97,7 +97,7 @@ fn current_config() -> MeridiasBeaconConfig {
 
 /// Validate the GraphQL schema definition (including Apollo Federation checks when enabled).
 #[derive(Debug, clap::Parser)]
-#[command(name = "beacon:validate-schema")]
+#[command(name = "meridias:validate-schema")]
 pub struct ValidateSchemaCommand {
     /// Optional path to a `.graphql` schema file overriding `MeridiasBeaconConfig::schema_path`.
     #[arg(long)]
@@ -130,7 +130,7 @@ impl ValidateSchemaCommand {
 
 /// Compile and print the GraphQL schema SDL (optionally as an Apollo Federation subgraph or written to a file).
 #[derive(Debug, clap::Parser)]
-#[command(name = "beacon:print-schema")]
+#[command(name = "meridias:print-schema")]
 pub struct PrintSchemaCommand {
     /// Print the Apollo Federation subgraph SDL (`_service { sdl }`).
     #[arg(short = 'F', long)]
@@ -172,7 +172,7 @@ impl PrintSchemaCommand {
             #[cfg(not(feature = "federation"))]
             {
                 return Err(map_err(MeridiasBeaconError::Execution(
-                    "`beacon:print-schema --federation` requires the `federation` Cargo feature."
+                    "`meridias:print-schema --federation` requires the `federation` Cargo feature."
                         .to_owned(),
                 )));
             }
@@ -201,7 +201,7 @@ impl PrintSchemaCommand {
 
 /// Compile the GraphQL schema and warm the persistent AST cache.
 #[derive(Debug, clap::Parser)]
-#[command(name = "beacon:cache")]
+#[command(name = "meridias:cache")]
 pub struct CacheCommand {
     /// Optional path to a `.graphql` schema file overriding `MeridiasBeaconConfig::schema_path`.
     #[arg(long)]
@@ -243,7 +243,7 @@ impl CacheCommand {
 
 /// Clear both the GraphQL schema AST cache and the GraphQL query cache.
 #[derive(Debug, clap::Parser)]
-#[command(name = "beacon:clear-cache")]
+#[command(name = "meridias:clear-cache")]
 pub struct ClearCacheCommand {
     /// Optional AST cache file path overriding `MeridiasBeaconConfig::schema_cache.path`.
     #[arg(long)]
@@ -274,7 +274,7 @@ impl ClearCacheCommand {
 
 /// Clear the compiled GraphQL schema AST cache.
 #[derive(Debug, clap::Parser)]
-#[command(name = "beacon:clear-schema-cache")]
+#[command(name = "meridias:clear-schema-cache")]
 pub struct ClearSchemaCacheCommand {
     /// Optional AST cache file path overriding `MeridiasBeaconConfig::schema_cache.path`.
     #[arg(long)]
@@ -303,7 +303,7 @@ impl ClearSchemaCacheCommand {
 
 /// Clear the GraphQL parsed-query and `@cache` result cache.
 #[derive(Debug, clap::Parser)]
-#[command(name = "beacon:clear-query-cache")]
+#[command(name = "meridias:clear-query-cache")]
 pub struct ClearQueryCacheCommand;
 
 #[laravel::console::command]
@@ -321,7 +321,7 @@ impl ClearQueryCacheCommand {
 
 /// Generate `schema-directives.graphql` (all 119 built-in directives) and `_ide_helper.rs` for IDE autocompletion.
 #[derive(Debug, clap::Parser)]
-#[command(name = "beacon:ide-helper")]
+#[command(name = "meridias:ide-helper")]
 pub struct IdeHelperCommand {
     /// Output directory where `schema-directives.graphql` and `_ide_helper.rs` are written.
     #[arg(long, default_value = ".")]
@@ -366,8 +366,8 @@ impl IdeHelperCommand {
 
 fn build_schema_directives_sdl(registry: &MeridiasBeaconRegistry) -> String {
     let mut out = String::from(
-        "# File generated by `beacon:ide-helper`.\n\
-         # Do not edit this file directly; re-run `beacon:ide-helper` to refresh.\n\n\
+        "# File generated by `meridias:ide-helper`.\n\
+         # Do not edit this file directly; re-run `meridias:ide-helper` to refresh.\n\n\
          \"Marks an element of a GraphQL schema as no longer supported (GraphQL spec built-in).\"\n\
          directive @deprecated(\n\
              \"Explains why this element was deprecated.\"\n\
@@ -413,7 +413,7 @@ fn build_ide_helper_rust(registry: &MeridiasBeaconRegistry, directive_count: usi
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "//! File generated by `beacon:ide-helper`.\n\
+        "//! File generated by `meridias:ide-helper`.\n\
          //! Summarizes registered `meridias-beacon` GraphQL components for IDE assistance.\n\
          //!\n\
          //! Built-in + custom directives documented in `schema-directives.graphql`: {directive_count}\n"
@@ -487,7 +487,7 @@ fn run_generator(
 
 /// Create a new GraphQL Query resolver file.
 #[derive(Debug, clap::Parser)]
-#[command(name = "beacon:query")]
+#[command(name = "meridias:query")]
 pub struct QueryCommand {
     /// Exact GraphQL Query field name (e.g. `recentPosts`).
     pub name: String,
@@ -512,7 +512,7 @@ impl QueryCommand {
 
 /// Create a new GraphQL Mutation resolver file.
 #[derive(Debug, clap::Parser)]
-#[command(name = "beacon:mutation")]
+#[command(name = "meridias:mutation")]
 pub struct MutationCommand {
     /// Exact GraphQL Mutation field name (e.g. `createPost`).
     pub name: String,
@@ -537,7 +537,7 @@ impl MutationCommand {
 
 /// Create a new GraphQL Subscription handler file.
 #[derive(Debug, clap::Parser)]
-#[command(name = "beacon:subscription")]
+#[command(name = "meridias:subscription")]
 pub struct SubscriptionCommand {
     /// Exact GraphQL Subscription field name (e.g. `postUpdated`).
     pub name: String,
@@ -562,7 +562,7 @@ impl SubscriptionCommand {
 
 /// Create a new GraphQL Field resolver file for an object type.
 #[derive(Debug, clap::Parser)]
-#[command(name = "beacon:field")]
+#[command(name = "meridias:field")]
 pub struct FieldCommand {
     /// Field coordinate (`Type.field`, e.g. `User.fullName`) or field name with `--type-name`.
     pub name: String,
@@ -593,7 +593,7 @@ impl FieldCommand {
 
 /// Create a new custom GraphQL Directive file.
 #[derive(Debug, clap::Parser)]
-#[command(name = "beacon:directive")]
+#[command(name = "meridias:directive")]
 pub struct DirectiveCommand {
     /// Directive name (e.g. `upper` or `UpperDirective`).
     pub name: String,
@@ -618,7 +618,7 @@ impl DirectiveCommand {
 
 /// Create a new custom GraphQL Scalar file.
 #[derive(Debug, clap::Parser)]
-#[command(name = "beacon:scalar")]
+#[command(name = "meridias:scalar")]
 pub struct ScalarCommand {
     /// Exact GraphQL scalar type name (e.g. `Email`).
     pub name: String,
@@ -643,7 +643,7 @@ impl ScalarCommand {
 
 /// Create a new GraphQL Interface type resolver file.
 #[derive(Debug, clap::Parser)]
-#[command(name = "beacon:interface")]
+#[command(name = "meridias:interface")]
 pub struct InterfaceCommand {
     /// Exact GraphQL interface type name (e.g. `SearchResult`).
     pub name: String,
@@ -668,7 +668,7 @@ impl InterfaceCommand {
 
 /// Create a new GraphQL Union type resolver file.
 #[derive(Debug, clap::Parser)]
-#[command(name = "beacon:union")]
+#[command(name = "meridias:union")]
 pub struct UnionCommand {
     /// Exact GraphQL union type name (e.g. `FeedItem`).
     pub name: String,
@@ -693,7 +693,7 @@ impl UnionCommand {
 
 /// Create a new GraphQL input Validator file.
 #[derive(Debug, clap::Parser)]
-#[command(name = "beacon:validator")]
+#[command(name = "meridias:validator")]
 pub struct ValidatorCommand {
     /// Validator name (e.g. `CreatePost` or `CreatePostValidator`).
     pub name: String,

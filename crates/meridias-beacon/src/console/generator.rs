@@ -1,5 +1,5 @@
 //! Base code-generator abstractions (`MeridiasBeaconGeneratorCommand`, `FieldGeneratorCommand`)
-//! and embedded stub templates for all 9 `beacon:*` scaffolding commands.
+//! and embedded stub templates for all 9 `meridias:*` scaffolding commands.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -9,31 +9,31 @@ use std::path::PathBuf;
 use crate::config::MeridiasBeaconConfig;
 use crate::error::{MeridiasBeaconError, Result};
 
-/// Embedded stub template for `beacon:query`.
+/// Embedded stub template for `meridias:query`.
 pub const QUERY_STUB: &str = include_str!("stubs/query.stub");
 
-/// Embedded stub template for `beacon:mutation`.
+/// Embedded stub template for `meridias:mutation`.
 pub const MUTATION_STUB: &str = include_str!("stubs/mutation.stub");
 
-/// Embedded stub template for `beacon:subscription`.
+/// Embedded stub template for `meridias:subscription`.
 pub const SUBSCRIPTION_STUB: &str = include_str!("stubs/subscription.stub");
 
-/// Embedded stub template for `beacon:field`.
+/// Embedded stub template for `meridias:field`.
 pub const FIELD_STUB: &str = include_str!("stubs/field.stub");
 
-/// Embedded stub template for `beacon:directive`.
+/// Embedded stub template for `meridias:directive`.
 pub const DIRECTIVE_STUB: &str = include_str!("stubs/directive.stub");
 
-/// Embedded stub template for `beacon:scalar`.
+/// Embedded stub template for `meridias:scalar`.
 pub const SCALAR_STUB: &str = include_str!("stubs/scalar.stub");
 
-/// Embedded stub template for `beacon:interface`.
+/// Embedded stub template for `meridias:interface`.
 pub const INTERFACE_STUB: &str = include_str!("stubs/interface.stub");
 
-/// Embedded stub template for `beacon:union`.
+/// Embedded stub template for `meridias:union`.
 pub const UNION_STUB: &str = include_str!("stubs/union.stub");
 
-/// Embedded stub template for `beacon:validator`.
+/// Embedded stub template for `meridias:validator`.
 pub const VALIDATOR_STUB: &str = include_str!("stubs/validator.stub");
 
 /// Options passed to any [`MeridiasBeaconGeneratorCommand`].
@@ -41,7 +41,7 @@ pub const VALIDATOR_STUB: &str = include_str!("stubs/validator.stub");
 pub struct GeneratorOptions {
     /// Component name supplied by the user (e.g. `"CreatePost"`, `"recentPosts"`, `"User.fullName"`).
     pub name: String,
-    /// Optional explicit parent GraphQL type name (used by `beacon:field`).
+    /// Optional explicit parent GraphQL type name (used by `meridias:field`).
     pub type_name: Option<String>,
     /// Optional output directory override (defaults to mapping the configured namespace under `src/`).
     pub directory: Option<PathBuf>,
@@ -71,7 +71,7 @@ impl GeneratorOptions {
         self
     }
 
-    /// Sets an explicit parent GraphQL type name (for `beacon:field`).
+    /// Sets an explicit parent GraphQL type name (for `meridias:field`).
     #[must_use]
     pub fn for_type(mut self, type_name: impl Into<String>) -> Self {
         self.type_name = Some(type_name.into());
@@ -237,7 +237,7 @@ pub trait FieldGeneratorCommand: MeridiasBeaconGeneratorCommand {
     }
 }
 
-/// Generator backing `beacon:query`.
+/// Generator backing `meridias:query`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct QueryGenerator;
 
@@ -273,7 +273,7 @@ impl FieldGeneratorCommand for QueryGenerator {
     }
 }
 
-/// Generator backing `beacon:mutation`.
+/// Generator backing `meridias:mutation`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MutationGenerator;
 
@@ -309,7 +309,7 @@ impl FieldGeneratorCommand for MutationGenerator {
     }
 }
 
-/// Generator backing `beacon:subscription`.
+/// Generator backing `meridias:subscription`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SubscriptionGenerator;
 
@@ -345,7 +345,7 @@ impl FieldGeneratorCommand for SubscriptionGenerator {
     }
 }
 
-/// Generator backing `beacon:field`.
+/// Generator backing `meridias:field`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FieldGenerator;
 
@@ -386,7 +386,7 @@ impl FieldGeneratorCommand for FieldGenerator {
     }
 }
 
-/// Generator backing `beacon:directive`.
+/// Generator backing `meridias:directive`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DirectiveGenerator;
 
@@ -431,7 +431,7 @@ impl MeridiasBeaconGeneratorCommand for DirectiveGenerator {
     }
 }
 
-/// Generator backing `beacon:scalar`.
+/// Generator backing `meridias:scalar`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ScalarGenerator;
 
@@ -461,7 +461,7 @@ impl MeridiasBeaconGeneratorCommand for ScalarGenerator {
     }
 }
 
-/// Generator backing `beacon:interface`.
+/// Generator backing `meridias:interface`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct InterfaceGenerator;
 
@@ -491,7 +491,7 @@ impl MeridiasBeaconGeneratorCommand for InterfaceGenerator {
     }
 }
 
-/// Generator backing `beacon:union`.
+/// Generator backing `meridias:union`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UnionGenerator;
 
@@ -521,7 +521,7 @@ impl MeridiasBeaconGeneratorCommand for UnionGenerator {
     }
 }
 
-/// Generator backing `beacon:validator`.
+/// Generator backing `meridias:validator`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ValidatorGenerator;
 

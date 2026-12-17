@@ -77,7 +77,7 @@ let provider = MeridiasBeaconServiceProvider::new()
 <a name="subgraph-sdl-printing-federationprinter"></a>
 ### Subgraph SDL printing (`FederationPrinter`)
 
-`Query._service { sdl }` (and `beacon:print-schema --federation`) uses `FederationPrinter` to emit clean subgraph SDL preserving `@link` and Federation directives while stripping internal directives and boilerplate (`_Service`, `_Any`, `_Entity`).
+`Query._service { sdl }` (and `meridias:print-schema --federation`) uses `FederationPrinter` to emit clean subgraph SDL preserving `@link` and Federation directives while stripping internal directives and boilerplate (`_Service`, `_Any`, `_Entity`).
 
 <a name="relay-global-object-identification-global-id"></a>
 ## Relay Global Object Identification (`global-id`)

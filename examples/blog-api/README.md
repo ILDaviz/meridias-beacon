@@ -54,7 +54,7 @@ cargo clippy --manifest-path examples/blog-api/Cargo.toml --all-targets -- -D wa
 cd examples/blog-api
 cp .env.example .env
 cargo run -- migrate --seed
-cargo run -- beacon:validate-schema
+cargo run -- meridias:validate-schema
 cargo run -- serve
 ```
 

@@ -217,22 +217,22 @@ fn parity_audit_all_119_directives_present_in_default_schema_and_document_ast() 
 #[test]
 fn parity_audit_all_16_console_commands_registered() {
     let expected: [&str; 16] = [
-        "beacon:validate-schema",
-        "beacon:print-schema",
-        "beacon:cache",
-        "beacon:clear-cache",
-        "beacon:clear-schema-cache",
-        "beacon:clear-query-cache",
-        "beacon:ide-helper",
-        "beacon:query",
-        "beacon:mutation",
-        "beacon:subscription",
-        "beacon:field",
-        "beacon:directive",
-        "beacon:scalar",
-        "beacon:interface",
-        "beacon:union",
-        "beacon:validator",
+        "meridias:validate-schema",
+        "meridias:print-schema",
+        "meridias:cache",
+        "meridias:clear-cache",
+        "meridias:clear-schema-cache",
+        "meridias:clear-query-cache",
+        "meridias:ide-helper",
+        "meridias:query",
+        "meridias:mutation",
+        "meridias:subscription",
+        "meridias:field",
+        "meridias:directive",
+        "meridias:scalar",
+        "meridias:interface",
+        "meridias:union",
+        "meridias:validator",
     ];
 
     let unique_expected: BTreeSet<&str> = expected.iter().copied().collect();

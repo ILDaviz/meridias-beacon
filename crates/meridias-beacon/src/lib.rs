@@ -67,7 +67,7 @@
 //! - [`schema`] & [`ast`] — SDL stitching (`#import`), `DocumentAST`, validation, printing, and `ASTCache`.
 //! - [`execution`] & [`http`] — Query executor, `GraphQLContext`, error pipeline, controller, and middleware.
 //! - [`auth`], [`validation`], [`cache`], [`cache_control`] — Guards, policies, validation rules, rate limiting, and caching.
-//! - [`console`] — All 16 `beacon:*` Artisan console commands.
+//! - [`console`] — All 16 `meridias:*` Artisan console commands.
 //! - [`testing`] — In-process HTTP GraphQL helpers, assertions, inline schemas, and `@mock` resolvers.
 //! - [`error`] & [`events`] — [`MeridiasBeaconError`], [`ClientSafe`], and [`LifecycleEventBus`].
 
