@@ -18,6 +18,7 @@ pub use guards::{
     AuthGuard, AuthenticatedUser, BoxGuardFuture, ContextAuthGuard, FnAuthGuard, GuardFn,
     GuardRegistry,
 };
+pub(crate) use guards::RequestAuthCache;
 pub use policy::{
     BoxAccessFuture, BoxQueryAuthFuture, GateCallback, GraphQLPolicy, PolicyContext,
     PolicyRegistry, QueryAuthorization, QueryPolicyCallback, access_to_result, box_policy,

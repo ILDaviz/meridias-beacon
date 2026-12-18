@@ -14,8 +14,8 @@ use crate::error::{MeridiasBeaconError, Result};
 use crate::execution::{GraphQLObject, ResolvedValue};
 use crate::order_by::OrderByHandler;
 use crate::pagination::{
-    PaginationArgs, PaginationType, ZeroPerPageLengthAwarePaginator, ZeroPerPagePaginator,
-    paginate_slice,
+    ConnectionField, PaginationArgs, PaginationType, PaginatorField, SimplePaginatorField,
+    ZeroPerPageLengthAwarePaginator, ZeroPerPagePaginator, paginate_slice,
 };
 use crate::where_conditions::WhereConditionsHandler;
 
@@ -700,27 +700,29 @@ impl CountModelsLoader {
         parents: &[Arc<dyn GraphQLObject>],
         models: &ModelRegistry,
     ) -> Result<Option<Vec<LoadedRelation>>> {
-        if !matches!(self.relation.kind, RelationKind::HasMany | RelationKind::HasOne) {
-            return Ok(None);
-        }
-        if !self.spec.filters.is_empty()
-            || !self.spec.scopes.is_empty()
-            || !self.spec.builders.is_empty()
-            || !self.spec.where_conditions.is_empty()
-            || !self.spec.compiled_conditions.0.is_empty()
-        {
+        if !matches!(
+            self.relation.kind,
+            RelationKind::HasMany
+                | RelationKind::HasOne
+                | RelationKind::MorphMany
+                | RelationKind::MorphOne
+        ) {
             return Ok(None);
         }
 
         let target = resolve_target_model(&self.relation, models)?;
-        if target.soft_delete_column().is_some() {
-            return Ok(None);
-        }
-
         let parent_meta = models.get(&self.parent_model);
         let parent_pk = parent_meta.map(|m| m.primary_key()).unwrap_or("id");
         let local_key = self.relation.effective_local_key(parent_pk);
-        let fk = self.relation.effective_has_fk(&self.parent_model);
+        let is_morph = matches!(
+            self.relation.kind,
+            RelationKind::MorphMany | RelationKind::MorphOne
+        );
+        let fk = if is_morph {
+            self.relation.effective_morph_id()
+        } else {
+            self.relation.effective_has_fk(&self.parent_model)
+        };
 
         let parent_keys: Vec<JsonValue> = parents
             .iter()
@@ -731,33 +733,67 @@ impl CountModelsLoader {
             return Ok(Some(vec![LoadedRelation::Count(0); parents.len()]));
         }
 
-        let db_keys: Vec<_> = unique_keys.iter().map(json_to_db_value).collect();
-        let mut q = table(target.table_name())
-            .select((fk.as_str(), col("*").count().alias("__beacon_cnt")))
-            .filter(col(&fk).is_in(db_keys))
-            .group_by([fk.as_str()]);
-        if let Some(conn) = target.connection_name() {
-            q = q.connection(conn);
+        let mut count_spec = self.spec.clone();
+        if is_morph {
+            let parent_morph = parent_meta
+                .map(|m| m.morph_name().to_owned())
+                .unwrap_or_else(|| super::relations::to_snake_case(&self.parent_model));
+            count_spec.filters.push(ModelFilter::Eq {
+                column: self.relation.effective_morph_type(),
+                value: JsonValue::String(parent_morph),
+            });
+        }
+        if !count_spec.where_conditions.is_empty() && count_spec.compiled_conditions.0.is_empty() {
+            resolve_where_conditions_into_spec(
+                &mut count_spec,
+                &WhereConditionsHandler::new(),
+                target.as_ref(),
+                models,
+            )?;
         }
 
-        let rows: Vec<DynamicRow> = match q.get().await {
-            Ok(rows) => rows,
-            Err(_) => return Ok(None),
-        };
-
-        let mut counts_by_fk: HashMap<String, u64> = HashMap::with_capacity(rows.len());
-        for row in rows {
-            if let (Some(fk_val), Some(cnt_val)) =
-                (row.columns.get(&fk), row.columns.get("__beacon_cnt"))
-            {
-                let cnt = cnt_val
-                    .as_u64()
-                    .or_else(|| cnt_val.as_i64().and_then(|n| u64::try_from(n).ok()))
-                    .or_else(|| cnt_val.as_str().and_then(|s| s.parse::<u64>().ok()))
-                    .unwrap_or(0);
-                counts_by_fk.insert(key_to_string(fk_val), cnt);
+        let counts_by_fk: HashMap<String, u64> = if count_spec.filters.is_empty()
+            && count_spec.scopes.is_empty()
+            && count_spec.builders.is_empty()
+            && count_spec.where_conditions.is_empty()
+            && count_spec.compiled_conditions.0.is_empty()
+            && target.soft_delete_column().is_none()
+        {
+            let db_keys: Vec<_> = unique_keys.iter().map(json_to_db_value).collect();
+            let mut q = table(target.table_name())
+                .select((fk.as_str(), col("*").count().alias("__beacon_cnt")))
+                .filter(col(&fk).is_in(db_keys))
+                .group_by([fk.as_str()]);
+            if let Some(conn) = target.connection_name() {
+                q = q.connection(conn);
             }
-        }
+            let rows: Vec<DynamicRow> = match q.get().await {
+                Ok(rows) => rows,
+                Err(_) => return Ok(None),
+            };
+            let mut map = HashMap::with_capacity(rows.len());
+            for row in rows {
+                if let (Some(fk_val), Some(cnt_val)) =
+                    (row.columns.get(&fk), row.columns.get("__beacon_cnt"))
+                {
+                    let cnt = cnt_val
+                        .as_u64()
+                        .or_else(|| cnt_val.as_i64().and_then(|n| u64::try_from(n).ok()))
+                        .or_else(|| cnt_val.as_str().and_then(|s| s.parse::<u64>().ok()))
+                        .unwrap_or(0);
+                    map.insert(key_to_string(fk_val), cnt);
+                }
+            }
+            map
+        } else {
+            let Some(map) = target
+                .fetch_partitioned_counts(&fk, &unique_keys, &count_spec)
+                .await?
+            else {
+                return Ok(None);
+            };
+            map
+        };
 
         let out = parent_keys
             .iter()
@@ -769,11 +805,14 @@ impl CountModelsLoader {
                         .get(&key_to_string(pk_val))
                         .copied()
                         .unwrap_or(0);
-                    LoadedRelation::Count(if self.relation.kind == RelationKind::HasOne {
-                        count.min(1)
-                    } else {
-                        count
-                    })
+                    LoadedRelation::Count(
+                        if matches!(self.relation.kind, RelationKind::HasOne | RelationKind::MorphOne)
+                        {
+                            count.min(1)
+                        } else {
+                            count
+                        },
+                    )
                 }
             })
             .collect();
@@ -897,6 +936,257 @@ impl PaginatedModelsLoader {
             pagination,
         }
     }
+
+    /// SQL window-function pushdown (`ROW_NUMBER() OVER (PARTITION BY fk ORDER BY ...)`) for
+    /// forward paginated `HasMany` / `HasOne` / `MorphMany` / `MorphOne` relations so only
+    /// `O(parents * page_size)` rows are transferred from the database instead of all children.
+    async fn try_load_windowed_sql(
+        &self,
+        parents: &[Arc<dyn GraphQLObject>],
+        models: &ModelRegistry,
+    ) -> Result<Option<Vec<LoadedRelation>>> {
+        if self.pagination.last.is_some() {
+            return Ok(None);
+        }
+        if !matches!(
+            self.relation.kind,
+            RelationKind::HasMany
+                | RelationKind::HasOne
+                | RelationKind::MorphMany
+                | RelationKind::MorphOne
+        ) {
+            return Ok(None);
+        }
+        if OrderByHandler::has_relation_clauses(&self.spec.order_by) {
+            return Ok(None);
+        }
+
+        let target = resolve_target_model(&self.relation, models)?;
+        let parent_meta = models.get(&self.parent_model);
+        let parent_pk = parent_meta.map(|m| m.primary_key()).unwrap_or("id");
+        let local_key = self.relation.effective_local_key(parent_pk);
+        let is_morph = matches!(
+            self.relation.kind,
+            RelationKind::MorphMany | RelationKind::MorphOne
+        );
+        let fk = if is_morph {
+            self.relation.effective_morph_id()
+        } else {
+            self.relation.effective_has_fk(&self.parent_model)
+        };
+
+        let window = self.pagination.resolve_window(None)?;
+        let parent_keys: Vec<JsonValue> = parents
+            .iter()
+            .map(|p| extract_object_field_json(p.as_ref(), local_key))
+            .collect();
+        let unique_keys = dedup_non_null_keys(&parent_keys);
+
+        if unique_keys.is_empty() {
+            let empty_val = match self.pagination.pagination_type {
+                PaginationType::Simple => SimplePaginatorField::build(
+                    Vec::new(),
+                    false,
+                    self.pagination.per_page(),
+                    window.current_page,
+                ),
+                PaginationType::Paginator => PaginatorField::build(
+                    Vec::new(),
+                    0,
+                    self.pagination.per_page(),
+                    window.current_page,
+                ),
+                PaginationType::Connection => ConnectionField::build(
+                    Vec::new(),
+                    window.offset,
+                    0,
+                    self.pagination.per_page(),
+                    window.current_page,
+                    false,
+                    window.offset > 0,
+                ),
+            };
+            return Ok(Some(vec![LoadedRelation::Paginated(empty_val); parents.len()]));
+        }
+
+        let mut batch_spec = self.spec.clone();
+        batch_spec.limit = None;
+        if is_morph {
+            let parent_morph = parent_meta
+                .map(|m| m.morph_name().to_owned())
+                .unwrap_or_else(|| super::relations::to_snake_case(&self.parent_model));
+            batch_spec.filters.push(ModelFilter::Eq {
+                column: self.relation.effective_morph_type(),
+                value: JsonValue::String(parent_morph),
+            });
+        }
+        if !batch_spec.where_conditions.is_empty() && batch_spec.compiled_conditions.0.is_empty() {
+            resolve_where_conditions_into_spec(
+                &mut batch_spec,
+                &WhereConditionsHandler::new(),
+                target.as_ref(),
+                models,
+            )?;
+        }
+
+        let needs_total = self.pagination.needs_total
+            && self.pagination.pagination_type != PaginationType::Simple;
+
+        let fetch_limit = if window.limit == 0 {
+            0
+        } else if needs_total {
+            window.limit
+        } else {
+            window.limit.saturating_add(1)
+        };
+
+        let (rows, totals_by_fk) = if fetch_limit == 0 {
+            let totals = if needs_total {
+                match target
+                    .fetch_partitioned_counts(&fk, &unique_keys, &batch_spec)
+                    .await?
+                {
+                    Some(map) => Some(map),
+                    None => return Ok(None),
+                }
+            } else {
+                None
+            };
+            (Vec::new(), totals)
+        } else {
+            let Some((rows, mut totals)) = target
+                .fetch_partitioned_page(
+                    &fk,
+                    &unique_keys,
+                    &batch_spec,
+                    window.offset,
+                    fetch_limit,
+                    needs_total,
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+
+            // On page > 1 (offset > 0), a parent with 0 < total <= offset yields no rows in the
+            // window slice, so its partition total isn't present in `totals`. Issue a targeted
+            // GROUP BY COUNT(*) only for those missing parent keys.
+            if needs_total && window.offset > 0 {
+                let missing_keys: Vec<JsonValue> = unique_keys
+                    .iter()
+                    .filter(|k| !totals.contains_key(&key_to_string(k)))
+                    .cloned()
+                    .collect();
+                if !missing_keys.is_empty()
+                    && let Some(extra_totals) = target
+                        .fetch_partitioned_counts(&fk, &missing_keys, &batch_spec)
+                        .await?
+                {
+                    totals.extend(extra_totals);
+                }
+            }
+
+            (rows, needs_total.then_some(totals))
+        };
+
+        let mut grouped: HashMap<String, Vec<Arc<dyn GraphQLObject>>> = HashMap::new();
+        for item in rows {
+            let k = key_to_string(&extract_object_field_json(item.as_ref(), &fk));
+            grouped.entry(k).or_default().push(item);
+        }
+
+        let mut out = Vec::with_capacity(parents.len());
+        for pk_val in &parent_keys {
+            let key_str = if pk_val.is_null() {
+                None
+            } else {
+                Some(key_to_string(pk_val))
+            };
+            let mut bucket = key_str
+                .as_deref()
+                .and_then(|k| grouped.get(k))
+                .cloned()
+                .unwrap_or_default();
+
+            let page_val = match self.pagination.pagination_type {
+                PaginationType::Simple => {
+                    let has_more = bucket.len() > window.limit;
+                    if has_more {
+                        bucket.truncate(window.limit);
+                    }
+                    let items: Vec<ResolvedValue> =
+                        bucket.into_iter().map(ResolvedValue::Object).collect();
+                    SimplePaginatorField::build(
+                        items,
+                        has_more,
+                        self.pagination.per_page(),
+                        window.current_page,
+                    )
+                }
+                PaginationType::Paginator => {
+                    let total = if let Some(ref counts) = totals_by_fk {
+                        key_str
+                            .as_deref()
+                            .and_then(|k| counts.get(k))
+                            .copied()
+                            .unwrap_or(0) as usize
+                    } else {
+                        let has_more = bucket.len() > window.limit;
+                        if has_more {
+                            bucket.truncate(window.limit);
+                        }
+                        window
+                            .offset
+                            .saturating_add(bucket.len())
+                            .saturating_add(usize::from(has_more))
+                    };
+                    let items: Vec<ResolvedValue> =
+                        bucket.into_iter().map(ResolvedValue::Object).collect();
+                    PaginatorField::build(
+                        items,
+                        total,
+                        self.pagination.per_page(),
+                        window.current_page,
+                    )
+                }
+                PaginationType::Connection => {
+                    let (total, has_next) = if let Some(ref counts) = totals_by_fk {
+                        let t = key_str
+                            .as_deref()
+                            .and_then(|k| counts.get(k))
+                            .copied()
+                            .unwrap_or(0) as usize;
+                        let hn = window.offset.saturating_add(bucket.len()) < t;
+                        (t, hn)
+                    } else {
+                        let hn = bucket.len() > window.limit;
+                        if hn {
+                            bucket.truncate(window.limit);
+                        }
+                        let t = window
+                            .offset
+                            .saturating_add(bucket.len())
+                            .saturating_add(usize::from(hn));
+                        (t, hn)
+                    };
+                    let items: Vec<ResolvedValue> =
+                        bucket.into_iter().map(ResolvedValue::Object).collect();
+                    ConnectionField::build(
+                        items,
+                        window.offset,
+                        total,
+                        self.pagination.per_page(),
+                        window.current_page,
+                        has_next,
+                        window.offset > 0,
+                    )
+                }
+            };
+            out.push(LoadedRelation::Paginated(page_val));
+        }
+
+        Ok(Some(out))
+    }
 }
 
 #[async_trait]
@@ -910,7 +1200,7 @@ impl ModelsLoader for PaginatedModelsLoader {
             return Ok(Vec::new());
         }
 
-        // Zero-per-page fast path (`first: 0`): skip row fetches for Simple, or use CountModelsLoader for totals.
+        // Zero-per-page fast path (`first: 0`): skip row fetches for Simple/no-total, or use CountModelsLoader for totals.
         if self.pagination.is_zero_per_page() {
             if self.pagination.pagination_type == PaginationType::Simple {
                 return Ok((0..parents.len())
@@ -918,6 +1208,19 @@ impl ModelsLoader for PaginatedModelsLoader {
                         LoadedRelation::Paginated(
                             ZeroPerPagePaginator::new(self.pagination.page).to_resolved_value(),
                         )
+                    })
+                    .collect());
+            }
+
+            if !self.pagination.needs_total {
+                return Ok((0..parents.len())
+                    .map(|_| {
+                        let pag = ZeroPerPageLengthAwarePaginator::new(0, self.pagination.page);
+                        let val = match self.pagination.pagination_type {
+                            PaginationType::Connection => pag.to_connection_value(),
+                            _ => pag.to_paginator_value(),
+                        };
+                        LoadedRelation::Paginated(val)
                     })
                     .collect());
             }
@@ -943,6 +1246,12 @@ impl ModelsLoader for PaginatedModelsLoader {
                     LoadedRelation::Paginated(val)
                 })
                 .collect());
+        }
+
+        // Fast SQL window-function path (`ROW_NUMBER() OVER (PARTITION BY ...)`): avoids loading
+        // all children per parent into memory when paginating relations.
+        if let Some(windowed) = self.try_load_windowed_sql(parents, models).await? {
+            return Ok(windowed);
         }
 
         let simple = SimpleModelsLoader::new(

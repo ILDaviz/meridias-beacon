@@ -21,6 +21,7 @@
 //!     .pagination(PaginationConfig {
 //!         default_count: Some(15),
 //!         max_count: Some(100),
+//!         ..Default::default()
 //!     })
 //!     .security(SecurityConfig {
 //!         max_query_complexity: 250,

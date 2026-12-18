@@ -27,6 +27,13 @@ pub(in crate::execution) async fn prepare_field_arguments(
     variables: &JsonMap<String, JsonValue>,
     context: &dyn GraphQLContext,
 ) -> Result<ArgumentSet> {
+    if field.arguments.is_empty()
+        && field.definition.arguments.is_empty()
+        && field.definition.directives.is_empty()
+    {
+        return Ok(ArgumentSet::new());
+    }
+
     let mut set = ArgumentSetFactory::from_field(schema.schema(), field, variables)?;
 
     let mut raw_map = JsonMap::new();

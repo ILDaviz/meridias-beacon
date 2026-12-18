@@ -334,6 +334,7 @@ mod search_tests {
             default_count: None,
             max_count: None,
             needs_total: true,
+            cursor_mode: Default::default(),
         };
         let paginator_val = registry
             .search_registry
@@ -357,6 +358,7 @@ mod search_tests {
             default_count: None,
             max_count: None,
             needs_total: false,
+            cursor_mode: Default::default(),
         };
         let simple_val = registry
             .search_registry
@@ -379,6 +381,7 @@ mod search_tests {
             default_count: None,
             max_count: None,
             needs_total: true,
+            cursor_mode: Default::default(),
         };
         let conn_val = registry
             .search_registry

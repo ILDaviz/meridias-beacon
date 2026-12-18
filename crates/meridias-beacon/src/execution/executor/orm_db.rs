@@ -6,6 +6,8 @@ use std::sync::Arc;
 use apollo_compiler::ast::{Directive, Type as AstType};
 use apollo_compiler::executable::Field;
 use apollo_compiler::schema::ExtendedType;
+use apollo_compiler::validation::Valid;
+use apollo_compiler::ExecutableDocument;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::error::{MeridiasBeaconError, Result};
@@ -154,11 +156,13 @@ pub(super) async fn resolve_count_directive(
 ) -> Result<ResolvedValue> {
     let OrmResolveParams {
         schema,
+        doc: _,
         parent_type,
         field,
         parent,
         argument_set,
         args,
+        variables: _,
         query_auth,
         batch_registry,
     } = params;
@@ -200,11 +204,13 @@ pub(super) async fn resolve_aggregate_directive(
 ) -> Result<ResolvedValue> {
     let OrmResolveParams {
         schema,
+        doc: _,
         parent_type,
         field,
         parent,
         argument_set,
         args,
+        variables: _,
         query_auth,
         batch_registry,
     } = params;
@@ -256,22 +262,27 @@ pub(super) async fn resolve_aggregate_directive(
     Ok(ResolvedValue::from_json(value))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_paginate_directive(
     schema: &ExecutableSchema,
+    doc: Option<&Valid<ExecutableDocument>>,
     field: &Field,
     paginate_dir: &Directive,
     argument_set: &ArgumentSet,
     args: &ArgumentMap,
-    query_auth: &QueryAuthContext,
+    variables: &JsonMap<String, JsonValue>,
+    query_auth: Option<&QueryAuthContext>,
     context: &dyn GraphQLContext,
 ) -> Result<ResolvedValue> {
     crate::execution::batching::resolve_paginate_directive(
         schema,
+        doc,
         field,
         paginate_dir,
         argument_set,
         args,
-        Some(query_auth),
+        variables,
+        query_auth,
         context,
     )
     .await
@@ -390,11 +401,13 @@ pub(super) async fn try_resolve_relation_directive(
 ) -> Result<Option<ResolvedValue>> {
     let OrmResolveParams {
         schema,
+        doc,
         parent_type,
         field,
         parent,
         argument_set,
         args,
+        variables,
         query_auth,
         batch_registry,
     } = params;
@@ -405,6 +418,7 @@ pub(super) async fn try_resolve_relation_directive(
     };
     crate::execution::batching::resolve_relation_directive(RelationResolveParams {
         schema,
+        doc,
         graphql_parent_type: parent_type,
         field,
         rel_dir,
@@ -412,6 +426,7 @@ pub(super) async fn try_resolve_relation_directive(
         parent,
         argument_set,
         args,
+        variables,
         batch_registry,
         query_auth: Some(query_auth),
     })

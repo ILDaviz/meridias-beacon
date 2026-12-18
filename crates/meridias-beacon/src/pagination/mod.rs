@@ -14,4 +14,4 @@ pub use fields::{
     json_list_to_resolved, paginate_slice,
 };
 pub use manipulator::{PAGINATION_DIRECTIVES, PaginationManipulator};
-pub use types::{PaginationArgs, PaginationType, PaginationWindow};
+pub use types::{CursorMode, PaginationArgs, PaginationType, PaginationWindow};

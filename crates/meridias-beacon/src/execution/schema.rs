@@ -17,7 +17,7 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use crate::ast::{ASTBuilder, DocumentAST};
 use crate::auth::{
     AuthGuard, AuthenticatedUser, AuthenticationErrorHandler, AuthorizationErrorHandler,
-    GraphQLPolicy, GuardRegistry, PolicyRegistry,
+    GraphQLPolicy, GuardRegistry, PolicyRegistry, RequestAuthCache,
 };
 use crate::cache::{CacheKeyAndTags, CacheKeyAndTagsGenerator, QueryCache};
 use crate::config::{
@@ -157,6 +157,99 @@ impl ResolveInfo {
 pub type FieldResolverFn =
     Arc<dyn Fn(ResolvedValue, ResolveInfo) -> BoxFieldFuture<'static> + Send + Sync + 'static>;
 
+/// Precomputed schema-wide presence flags so leaf field execution skips
+/// O(schema/directive) checks when a feature directive is never used anywhere in the SDL.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SchemaFastFlags {
+    pub(crate) has_visibility_directives: bool,
+    pub(crate) has_feature_directives: bool,
+    pub(crate) has_global_id_directives: bool,
+    pub(crate) has_tracing_directives: bool,
+    pub(crate) has_cache_control_directives: bool,
+    pub(crate) has_object_guard_directives: bool,
+    pub(crate) has_object_namespace_directives: bool,
+    pub(crate) has_complexity_directives: bool,
+}
+
+impl SchemaFastFlags {
+    fn compute(schema: &Schema) -> Self {
+        let mut flags = Self::default();
+        for ty in schema.types.values() {
+            let td = ty.directives();
+            if td.has("hide") || td.has("show") {
+                flags.has_visibility_directives = true;
+            }
+            if td.has("feature") {
+                flags.has_feature_directives = true;
+            }
+            if td.has("tracing") {
+                flags.has_tracing_directives = true;
+            }
+            if td.has("cacheControl") {
+                flags.has_cache_control_directives = true;
+            }
+            if td.has("guard") {
+                flags.has_object_guard_directives = true;
+            }
+            if td.has("namespace") || td.has("namespaced") {
+                flags.has_object_namespace_directives = true;
+            }
+            match ty {
+                ExtendedType::Object(obj) => {
+                    for f in obj.fields.values() {
+                        if f.directives.has("hide") || f.directives.has("show") {
+                            flags.has_visibility_directives = true;
+                        }
+                        if f.directives.has("feature")
+                            || f.arguments.iter().any(|a| a.directives.has("feature"))
+                        {
+                            flags.has_feature_directives = true;
+                        }
+                        if f.directives.has("globalId") {
+                            flags.has_global_id_directives = true;
+                        }
+                        if f.directives.has("tracing") {
+                            flags.has_tracing_directives = true;
+                        }
+                        if f.directives.has("cacheControl") {
+                            flags.has_cache_control_directives = true;
+                        }
+                        if f.directives.has("complexity") {
+                            flags.has_complexity_directives = true;
+                        }
+                    }
+                }
+                ExtendedType::Interface(iface) => {
+                    for f in iface.fields.values() {
+                        if f.directives.has("hide") || f.directives.has("show") {
+                            flags.has_visibility_directives = true;
+                        }
+                        if f.directives.has("feature")
+                            || f.arguments.iter().any(|a| a.directives.has("feature"))
+                        {
+                            flags.has_feature_directives = true;
+                        }
+                        if f.directives.has("globalId") {
+                            flags.has_global_id_directives = true;
+                        }
+                        if f.directives.has("tracing") {
+                            flags.has_tracing_directives = true;
+                        }
+                        if f.directives.has("cacheControl") {
+                            flags.has_cache_control_directives = true;
+                        }
+                        if f.directives.has("complexity") {
+                            flags.has_complexity_directives = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        flags
+    }
+}
+
 /// Compiled and validated GraphQL executable schema backed by `apollo-compiler 1.33.1`.
 #[derive(Clone)]
 pub struct ExecutableSchema {
@@ -202,6 +295,7 @@ pub struct ExecutableSchema {
     query_cache: QueryCache,
     cache_key_generator: Arc<dyn CacheKeyAndTags>,
     schema_fingerprint: String,
+    schema_flags: SchemaFastFlags,
     #[cfg(feature = "subscriptions")]
     subscription_service: SubscriptionService,
     #[cfg(feature = "async-mutations")]
@@ -308,6 +402,7 @@ impl ExecutableSchema {
             !registry.guards.is_empty() && registry.guards != vec!["web".to_owned()];
         let policies = PolicyRegistry::from_meridias_beacon_registry(registry);
         let schema_fingerprint = compute_schema_fingerprint(&schema);
+        let schema_flags = SchemaFastFlags::compute(&schema);
 
         Self {
             schema,
@@ -352,6 +447,7 @@ impl ExecutableSchema {
             query_cache: registry.query_cache.clone(),
             cache_key_generator: Arc::clone(&registry.cache_key_generator),
             schema_fingerprint,
+            schema_flags,
             #[cfg(feature = "subscriptions")]
             subscription_service: SubscriptionService::from_config_and_registry(
                 &registry.subscriptions_config,
@@ -395,6 +491,7 @@ impl ExecutableSchema {
         let async_validation_rules = BTreeMap::new();
         let validation_engine = build_validation_engine(&validators, &async_validation_rules);
         let schema_fingerprint = compute_schema_fingerprint(&schema);
+        let schema_flags = SchemaFastFlags::compute(&schema);
 
         Ok(Self {
             schema,
@@ -443,6 +540,7 @@ impl ExecutableSchema {
             query_cache: QueryCache::default(),
             cache_key_generator: Arc::new(CacheKeyAndTagsGenerator::new()),
             schema_fingerprint,
+            schema_flags,
             #[cfg(feature = "subscriptions")]
             subscription_service: SubscriptionService::from_config_and_registry(
                 &crate::config::SubscriptionsConfig::default(),
@@ -719,6 +817,18 @@ impl ExecutableSchema {
         provider
     }
 
+    /// Returns registered custom [`QueryValidationRule`]s without cloning or allocating.
+    #[must_use]
+    pub(crate) fn custom_validation_rules(&self) -> &[Arc<dyn QueryValidationRule>] {
+        &self.validation_rules
+    }
+
+    /// Returns precomputed schema-wide directive presence flags for hot-path execution.
+    #[must_use]
+    pub(crate) const fn fast_flags(&self) -> SchemaFastFlags {
+        self.schema_flags
+    }
+
     /// Appends a custom [`QueryValidationRule`].
     pub fn register_validation_rule(&mut self, rule: Arc<dyn QueryValidationRule>) {
         self.validation_rules.push(rule);
@@ -955,19 +1065,33 @@ impl ExecutableSchema {
         ctx: &dyn GraphQLContext,
         requested_guards: Option<&[String]>,
     ) -> Result<Option<AuthenticatedUser>> {
+        self.authenticate_for_guards_cached(ctx, requested_guards, None)
+            .await
+    }
+
+    /// Authenticates `ctx` against `requested_guards` using an optional per-request [`RequestAuthCache`].
+    pub(crate) async fn authenticate_for_guards_cached(
+        &self,
+        ctx: &dyn GraphQLContext,
+        requested_guards: Option<&[String]>,
+        cache: Option<&RequestAuthCache>,
+    ) -> Result<Option<AuthenticatedUser>> {
         if let Some(list) = requested_guards
             && !list.is_empty()
         {
-            return self.guards.authenticate(ctx, Some(list)).await;
+            return self.guards.authenticate_cached(ctx, Some(list), cache).await;
         }
         if !self.guards_overridden
             && laravel::context::Context::current().is_some()
             && let Some(cfg) = laravel::config().get::<MeridiasBeaconConfig>()
             && !cfg.guards.is_empty()
         {
-            return self.guards.authenticate(ctx, Some(&cfg.guards)).await;
+            return self
+                .guards
+                .authenticate_cached(ctx, Some(&cfg.guards), cache)
+                .await;
         }
-        self.guards.authenticate(ctx, None).await
+        self.guards.authenticate_cached(ctx, None, cache).await
     }
 
     /// Returns the active [`PolicyRegistry`].
@@ -1224,6 +1348,7 @@ impl ExecutableSchema {
         self.schema = inner
             .validate()
             .map_err(|with_errs| diagnostics_to_schema_error(&with_errs.errors))?;
+        self.schema_flags = SchemaFastFlags::compute(&self.schema);
         Ok(())
     }
 

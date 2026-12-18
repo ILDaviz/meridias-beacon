@@ -1,12 +1,14 @@
 //! Per-request anti-N+1 batch loading infrastructure: [`BatchKey`],
 //! [`RelationBatchLoader`], and [`BatchLoaderRegistry`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+use serde_json::Value as JsonValue;
+
 use crate::error::{MeridiasBeaconError, Result};
-use crate::execution::GraphQLObject;
+use crate::execution::{GraphQLObject, ResolvedValue};
 
 use super::ModelRegistry;
 use super::models_loader::{LoadedRelation, ModelsLoader};
@@ -135,6 +137,32 @@ impl RelationBatchLoader {
             .and_then(|guard| guard.get(&key).cloned())
     }
 
+    /// Looks up a previously batch-loaded result for `parent` and converts it directly into
+    /// [`ResolvedValue`] without allocating an intermediate cloned `Vec<Arc<dyn GraphQLObject>>`.
+    #[must_use]
+    pub(crate) fn get_resolved(
+        &self,
+        parent: &dyn GraphQLObject,
+        parent_key_col: &str,
+    ) -> Option<ResolvedValue> {
+        let key = parent_cache_key(parent, parent_key_col);
+        let guard = self.cache.lock().ok()?;
+        let entry = guard.get(&key)?;
+        Some(match entry {
+            LoadedRelation::Single(Some(obj)) => ResolvedValue::Object(Arc::clone(obj)),
+            LoadedRelation::Single(None) => ResolvedValue::Null,
+            LoadedRelation::Many(items) => ResolvedValue::List(
+                items
+                    .iter()
+                    .map(|obj| ResolvedValue::Object(Arc::clone(obj)))
+                    .collect(),
+            ),
+            LoadedRelation::Count(count) => ResolvedValue::Scalar(JsonValue::from(*count)),
+            LoadedRelation::Aggregate(value) => ResolvedValue::from_json(value.clone()),
+            LoadedRelation::Paginated(value) => value.clone(),
+        })
+    }
+
     /// Returns a cached result for `parent`, or falls back to loading `[parent]` on cache miss.
     pub async fn load_one(
         &self,
@@ -152,6 +180,27 @@ impl RelationBatchLoader {
                 "RelationBatchLoader returned no entry for loaded parent.".to_owned(),
             )
         })
+    }
+
+    /// Like [`Self::load_one`], returning a [`ResolvedValue`] directly without intermediate
+    /// `Vec<Arc<dyn GraphQLObject>>` cloning on cache hits.
+    pub(crate) async fn load_one_resolved(
+        &self,
+        parent: Arc<dyn GraphQLObject>,
+        parent_key_col: &str,
+        models: &ModelRegistry,
+    ) -> Result<ResolvedValue> {
+        if let Some(hit) = self.get_resolved(parent.as_ref(), parent_key_col) {
+            return Ok(hit);
+        }
+        self.load_cohort(std::slice::from_ref(&parent), parent_key_col, models)
+            .await?;
+        self.get_resolved(parent.as_ref(), parent_key_col)
+            .ok_or_else(|| {
+                MeridiasBeaconError::Execution(
+                    "RelationBatchLoader returned no entry for loaded parent.".to_owned(),
+                )
+            })
     }
 
     /// Returns all currently cached child objects across loaded parents (useful for priming
@@ -178,7 +227,8 @@ impl RelationBatchLoader {
 /// Mirrors `Nuwave\Lighthouse\Execution\BatchLoader\BatchLoaderRegistry`.
 #[derive(Clone, Default)]
 pub struct BatchLoaderRegistry {
-    loaders: Arc<Mutex<BTreeMap<BatchKey, Arc<RelationBatchLoader>>>>,
+    loaders: Arc<Mutex<HashMap<BatchKey, Arc<RelationBatchLoader>>>>,
+    primed_selections: Arc<Mutex<HashSet<(usize, String, String)>>>,
 }
 
 impl fmt::Debug for BatchLoaderRegistry {
@@ -195,6 +245,55 @@ impl BatchLoaderRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Filters `parents` down to those not yet primed for `(selection_ptr, graphql_ty, pk)`.
+    /// Objects without a resolvable primary key are always retained so priming is never skipped unsafely.
+    pub(crate) fn filter_unprimed_cohort(
+        &self,
+        selection_ptr: usize,
+        graphql_ty: &str,
+        parents: &[Arc<dyn GraphQLObject>],
+        parent_pk: &str,
+    ) -> Vec<Arc<dyn GraphQLObject>> {
+        let Ok(guard) = self.primed_selections.lock() else {
+            return parents.to_vec();
+        };
+        if guard.is_empty() {
+            return parents.to_vec();
+        }
+        let mut out = Vec::with_capacity(parents.len());
+        let ty_owned = graphql_ty.to_owned();
+        for p in parents {
+            let pk = extract_object_field_json(p.as_ref(), parent_pk);
+            if !pk.is_null() {
+                let key = (selection_ptr, ty_owned.clone(), key_to_string(&pk));
+                if guard.contains(&key) {
+                    continue;
+                }
+            }
+            out.push(Arc::clone(p));
+        }
+        out
+    }
+
+    /// Marks `parents` as primed for `(selection_ptr, graphql_ty, pk)`.
+    pub(crate) fn mark_cohort_primed(
+        &self,
+        selection_ptr: usize,
+        graphql_ty: &str,
+        parents: &[Arc<dyn GraphQLObject>],
+        parent_pk: &str,
+    ) {
+        let Ok(mut guard) = self.primed_selections.lock() else {
+            return;
+        };
+        for p in parents {
+            let pk = extract_object_field_json(p.as_ref(), parent_pk);
+            if !pk.is_null() {
+                guard.insert((selection_ptr, graphql_ty.to_owned(), key_to_string(&pk)));
+            }
+        }
     }
 
     /// Returns the shared [`RelationBatchLoader`] for `key`, creating it via `factory` on first access.
@@ -241,6 +340,9 @@ impl BatchLoaderRegistry {
     /// Clears all loaders from this registry.
     pub fn clear(&self) {
         if let Ok(mut guard) = self.loaders.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.primed_selections.lock() {
             guard.clear();
         }
     }

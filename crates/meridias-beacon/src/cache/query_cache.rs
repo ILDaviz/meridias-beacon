@@ -1,9 +1,10 @@
 //! Query document cache and tagged field-result cache backed by `laravel::cache`
 //! with an integrated tag index and in-memory fallback store.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use apollo_compiler::validation::{Valid, WithErrors};
@@ -15,15 +16,42 @@ use serde::de::DeserializeOwned;
 use crate::config::QueryCacheConfig;
 use crate::error::{MeridiasBeaconError, Result};
 
-use super::key_and_tags::fnv1a_128_hex;
-
 const DEFAULT_INDEFINITE_TTL: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
-#[derive(Clone)]
 struct CachedDocumentEntry {
-    document: Valid<ExecutableDocument>,
+    document: Arc<Valid<ExecutableDocument>>,
     expires_at: Option<Instant>,
-    access_seq: u64,
+    access_seq: AtomicU64,
+}
+
+#[derive(Default)]
+struct DocumentCacheState {
+    documents: HashMap<u128, CachedDocumentEntry>,
+    seq_counter: AtomicU64,
+}
+
+impl DocumentCacheState {
+    fn next_seq(&self) -> u64 {
+        self.seq_counter.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
+
+    fn prune_expired_documents(&mut self, now: Instant) -> usize {
+        let before = self.documents.len();
+        self.documents
+            .retain(|_, entry| !entry.expires_at.is_some_and(|exp| now >= exp));
+        before.saturating_sub(self.documents.len())
+    }
+
+    fn evict_lru_document(&mut self) {
+        if let Some(oldest_key) = self
+            .documents
+            .iter()
+            .min_by_key(|(_, entry)| entry.access_seq.load(Ordering::Relaxed))
+            .map(|(k, _)| *k)
+        {
+            self.documents.remove(&oldest_key);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -35,10 +63,9 @@ struct FallbackEntry {
 
 #[derive(Default)]
 struct QueryCacheState {
-    documents: BTreeMap<String, CachedDocumentEntry>,
-    fallback_entries: BTreeMap<String, FallbackEntry>,
-    tag_to_keys: BTreeMap<String, BTreeSet<String>>,
-    key_to_tags: BTreeMap<String, BTreeSet<String>>,
+    fallback_entries: HashMap<String, FallbackEntry>,
+    tag_to_keys: HashMap<String, BTreeSet<String>>,
+    key_to_tags: HashMap<String, BTreeSet<String>>,
     all_keys: BTreeSet<String>,
     seq_counter: u64,
 }
@@ -47,13 +74,6 @@ impl QueryCacheState {
     fn next_seq(&mut self) -> u64 {
         self.seq_counter = self.seq_counter.wrapping_add(1);
         self.seq_counter
-    }
-
-    fn prune_expired_documents(&mut self, now: Instant) -> usize {
-        let before = self.documents.len();
-        self.documents
-            .retain(|_, entry| !entry.expires_at.is_some_and(|exp| now >= exp));
-        before.saturating_sub(self.documents.len())
     }
 
     fn prune_expired_fallback_entries(&mut self, now: Instant) -> usize {
@@ -68,17 +88,6 @@ impl QueryCacheState {
             self.remove_key(&key);
         }
         count
-    }
-
-    fn evict_lru_document(&mut self) {
-        if let Some(oldest_key) = self
-            .documents
-            .iter()
-            .min_by_key(|(_, entry)| entry.access_seq)
-            .map(|(k, _)| k.clone())
-        {
-            self.documents.remove(&oldest_key);
-        }
     }
 
     fn evict_lru_fallback_entry(&mut self) {
@@ -187,12 +196,13 @@ pub struct QueryCache {
     config: QueryCacheConfig,
     repository: Option<laravel::cache::Repository>,
     fallback_mode: CacheFallbackMode,
+    docs: Arc<RwLock<DocumentCacheState>>,
     state: Arc<Mutex<QueryCacheState>>,
 }
 
 impl fmt::Debug for QueryCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let doc_count = self.state.lock().map_or(0, |s| s.documents.len());
+        let doc_count = self.docs.read().map_or(0, |s| s.documents.len());
         let key_count = self.state.lock().map_or(0, |s| s.all_keys.len());
         f.debug_struct("QueryCache")
             .field("config", &self.config)
@@ -218,6 +228,7 @@ impl QueryCache {
             config,
             repository: None,
             fallback_mode: CacheFallbackMode::AllowInMemoryFallback,
+            docs: Arc::new(RwLock::new(DocumentCacheState::default())),
             state: Arc::new(Mutex::new(QueryCacheState::default())),
         }
     }
@@ -230,6 +241,7 @@ impl QueryCache {
             config,
             repository: None,
             fallback_mode: CacheFallbackMode::StrictContext,
+            docs: Arc::new(RwLock::new(DocumentCacheState::default())),
             state: Arc::new(Mutex::new(QueryCacheState::default())),
         }
     }
@@ -262,6 +274,7 @@ impl QueryCache {
             config,
             repository: Some(repository),
             fallback_mode: CacheFallbackMode::AllowInMemoryFallback,
+            docs: Arc::new(RwLock::new(DocumentCacheState::default())),
             state: Arc::new(Mutex::new(QueryCacheState::default())),
         }
     }
@@ -324,25 +337,43 @@ impl QueryCache {
         schema_fingerprint: &str,
         query: &str,
     ) -> Option<Valid<ExecutableDocument>> {
+        self.get_document_arc(schema_fingerprint, query)
+            .map(|arc| (*arc).clone())
+    }
+
+    /// Zero-clone `Arc` lookup for a cached [`Valid<ExecutableDocument>`] using a shared read lock.
+    #[must_use]
+    pub(crate) fn get_document_arc(
+        &self,
+        schema_fingerprint: &str,
+        query: &str,
+    ) -> Option<Arc<Valid<ExecutableDocument>>> {
         if !self.config.enable {
             return None;
         }
         let doc_key = document_cache_key(schema_fingerprint, query);
-        let mut guard = self.state.lock().ok()?;
-        let now = Instant::now();
-        let expired = guard
-            .documents
-            .get(&doc_key)
-            .is_some_and(|entry| entry.expires_at.is_some_and(|exp| now >= exp));
-        if expired {
-            guard.documents.remove(&doc_key);
-            return None;
-        }
-        if guard.documents.contains_key(&doc_key) {
-            let seq = guard.next_seq();
-            if let Some(entry) = guard.documents.get_mut(&doc_key) {
-                entry.access_seq = seq;
-                return Some(entry.document.clone());
+        let expired = {
+            let guard = self.docs.read().ok()?;
+            let entry = guard.documents.get(&doc_key)?;
+            if entry
+                .expires_at
+                .is_some_and(|exp| Instant::now() >= exp)
+            {
+                true
+            } else {
+                let seq = guard.next_seq();
+                entry.access_seq.store(seq, Ordering::Relaxed);
+                return Some(Arc::clone(&entry.document));
+            }
+        };
+        if expired && let Ok(mut guard) = self.docs.write() {
+            let now = Instant::now();
+            if guard
+                .documents
+                .get(&doc_key)
+                .is_some_and(|e| e.expires_at.is_some_and(|exp| now >= exp))
+            {
+                guard.documents.remove(&doc_key);
             }
         }
         None
@@ -357,6 +388,16 @@ impl QueryCache {
         query: &str,
         document: Valid<ExecutableDocument>,
     ) {
+        self.put_document_arc(schema_fingerprint, query, Arc::new(document));
+    }
+
+    /// Stores a shared `Arc<Valid<ExecutableDocument>>` in the document cache.
+    pub(crate) fn put_document_arc(
+        &self,
+        schema_fingerprint: &str,
+        query: &str,
+        document: Arc<Valid<ExecutableDocument>>,
+    ) {
         if !self.config.enable {
             return;
         }
@@ -367,9 +408,9 @@ impl QueryCache {
         let now = Instant::now();
         let expires_at = ttl.map(|d| now + d);
         let doc_key = document_cache_key(schema_fingerprint, query);
-        if let Ok(mut guard) = self.state.lock() {
-            guard.prune_expired_documents(now);
-            if self.config.max_documents > 0 {
+        if let Ok(mut guard) = self.docs.write() {
+            if self.config.max_documents > 0 && guard.documents.len() >= self.config.max_documents {
+                guard.prune_expired_documents(now);
                 while !guard.documents.contains_key(&doc_key)
                     && guard.documents.len() >= self.config.max_documents
                 {
@@ -382,7 +423,7 @@ impl QueryCache {
                 CachedDocumentEntry {
                     document,
                     expires_at,
-                    access_seq: seq,
+                    access_seq: AtomicU64::new(seq),
                 },
             );
         }
@@ -414,7 +455,7 @@ impl QueryCache {
 
     /// Clears all cached parsed executable documents.
     pub fn clear_documents(&self) {
-        if let Ok(mut guard) = self.state.lock() {
+        if let Ok(mut guard) = self.docs.write() {
             guard.documents.clear();
         }
     }
@@ -422,19 +463,22 @@ impl QueryCache {
     /// Actively prunes all expired documents and fallback entries, returning the number removed.
     #[must_use]
     pub fn purge_expired(&self) -> usize {
-        let Ok(mut guard) = self.state.lock() else {
-            return 0;
-        };
         let now = Instant::now();
-        let docs = guard.prune_expired_documents(now);
-        let fallback = guard.prune_expired_fallback_entries(now);
+        let docs = self
+            .docs
+            .write()
+            .map_or(0, |mut guard| guard.prune_expired_documents(now));
+        let fallback = self
+            .state
+            .lock()
+            .map_or(0, |mut guard| guard.prune_expired_fallback_entries(now));
         docs + fallback
     }
 
     /// Returns the number of currently stored non-expired parsed documents.
     #[must_use]
     pub fn document_count(&self) -> usize {
-        self.state.lock().map_or(0, |mut guard| {
+        self.docs.write().map_or(0, |mut guard| {
             guard.prune_expired_documents(Instant::now());
             guard.documents.len()
         })
@@ -621,10 +665,12 @@ impl QueryCache {
     /// Clears all cached documents and all tracked field-result entries.
     pub async fn clear(&self) -> Result<()> {
         let use_laravel = self.should_use_laravel_backend("clear", false)?;
+        if let Ok(mut doc_guard) = self.docs.write() {
+            doc_guard.documents.clear();
+        }
         let keys = {
             let mut guard = self.lock_state()?;
             let keys: Vec<String> = guard.all_keys.iter().cloned().collect();
-            guard.documents.clear();
             guard.fallback_entries.clear();
             guard.tag_to_keys.clear();
             guard.key_to_tags.clear();
@@ -730,12 +776,21 @@ impl QueryCache {
     }
 }
 
-fn document_cache_key(schema_fingerprint: &str, query: &str) -> String {
-    format!(
-        "doc:{}:{}",
-        fnv1a_128_hex(schema_fingerprint.as_bytes()),
-        fnv1a_128_hex(query.as_bytes())
-    )
+fn document_cache_key(schema_fingerprint: &str, query: &str) -> u128 {
+    const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET_BASIS;
+    for &b in schema_fingerprint.as_bytes() {
+        hash ^= u128::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash ^= 0xff;
+    hash = hash.wrapping_mul(PRIME);
+    for &b in query.as_bytes() {
+        hash ^= u128::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
 }
 
 fn map_cache_err(err: laravel::Error) -> MeridiasBeaconError {

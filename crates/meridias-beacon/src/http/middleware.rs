@@ -1,6 +1,7 @@
 //! HTTP middleware for Lighthouse GraphQL endpoints (`AcceptJson`, `AttemptAuthentication`,
 //! `EnsureXHR`, and `LogGraphQLQueries`).
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -145,10 +146,15 @@ pub struct LoggedGraphQLQuery {
     pub duration_ms: u64,
 }
 
-/// Thread-safe in-memory log of GraphQL HTTP requests recorded by [`LogGraphQLQueries`].
+const DEFAULT_MAX_LOGGED_QUERIES: usize = 1024;
+
+/// Thread-safe bounded in-memory log of GraphQL HTTP requests recorded by [`LogGraphQLQueries`].
+///
+/// Retains the most recent [`DEFAULT_MAX_LOGGED_QUERIES`] entries (`1024`) to prevent unbounded
+/// memory growth under long-running production workloads.
 #[derive(Debug, Clone, Default)]
 pub struct GraphQLQueryLog {
-    entries: Arc<Mutex<Vec<LoggedGraphQLQuery>>>,
+    entries: Arc<Mutex<VecDeque<LoggedGraphQLQuery>>>,
 }
 
 impl GraphQLQueryLog {
@@ -158,12 +164,16 @@ impl GraphQLQueryLog {
         Self::default()
     }
 
-    /// Appends a [`LoggedGraphQLQuery`] entry.
+    /// Appends a [`LoggedGraphQLQuery`] entry, evicting the oldest entry when full.
     pub fn push(&self, entry: LoggedGraphQLQuery) {
-        self.entries
+        let mut guard = self
+            .entries
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(entry);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= DEFAULT_MAX_LOGGED_QUERIES {
+            guard.pop_front();
+        }
+        guard.push_back(entry);
     }
 
     /// Returns a snapshot of all logged GraphQL HTTP requests.
@@ -172,7 +182,9 @@ impl GraphQLQueryLog {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Clears all recorded entries.

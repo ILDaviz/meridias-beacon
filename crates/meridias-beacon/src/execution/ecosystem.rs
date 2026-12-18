@@ -131,6 +131,9 @@ pub(crate) fn encode_global_id_field_value(
     field: &Field,
     json: JsonValue,
 ) -> Result<JsonValue> {
+    if !schema.fast_flags().has_global_id_directives {
+        return Ok(json);
+    }
     let dir = field.definition.directives.get("globalId").or_else(|| {
         let ExtendedType::Object(obj) = schema.schema().types.get(parent_type)? else {
             return None;
@@ -442,6 +445,9 @@ pub(crate) async fn enforce_field_feature_flags(
     field: &Field,
     context: &Arc<dyn GraphQLContext>,
 ) -> Result<()> {
+    if !schema.fast_flags().has_feature_directives {
+        return Ok(());
+    }
     #[cfg(feature = "feature-flags")]
     {
         if let Some(ty) = schema.schema().types.get(parent_type) {
@@ -541,31 +547,32 @@ async fn find_first_disabled_flag(
 
 /// Computes an [`IntrospectionFilter`] incorporating active `@feature` exclusions for `operation`.
 #[cfg(feature = "feature-flags")]
-pub(crate) async fn effective_introspection_filter(
-    schema: &ExecutableSchema,
+pub(crate) async fn effective_introspection_filter<'a>(
+    schema: &'a ExecutableSchema,
     doc: &Valid<ExecutableDocument>,
     operation: &Operation,
     context: &Arc<dyn GraphQLContext>,
-) -> Result<IntrospectionFilter> {
-    let mut filter = schema.introspection_filter().clone();
+) -> Result<std::borrow::Cow<'a, IntrospectionFilter>> {
     let has_introspection = operation
         .root_fields(doc)
         .any(|f| matches!(f.name.as_str(), "__schema" | "__type"));
-    if has_introspection {
-        let vis = schema
-            .feature_flags()
-            .compute_visibility(schema.schema(), Arc::clone(context))
-            .await?;
-        filter.apply_feature_visibility(&vis);
+    if !has_introspection || !schema.fast_flags().has_feature_directives {
+        return Ok(std::borrow::Cow::Borrowed(schema.introspection_filter()));
     }
-    Ok(filter)
+    let mut filter = schema.introspection_filter().clone();
+    let vis = schema
+        .feature_flags()
+        .compute_visibility(schema.schema(), Arc::clone(context))
+        .await?;
+    filter.apply_feature_visibility(&vis);
+    Ok(std::borrow::Cow::Owned(filter))
 }
 
 /// Coordinates per-operation tracing (`ApolloTracing`, `FederatedTracing`, `@tracing`, `::tracing`, OTel).
 #[derive(Debug, Clone)]
 pub(crate) struct OperationTraceHandle {
     #[cfg(feature = "tracing")]
-    collector: TraceCollector,
+    collector: Option<TraceCollector>,
     #[cfg(feature = "tracing")]
     trace_all: bool,
     #[cfg(feature = "tracing")]
@@ -575,14 +582,14 @@ pub(crate) struct OperationTraceHandle {
     #[cfg(feature = "tracing")]
     config: crate::config::TracingConfig,
     #[cfg(feature = "tracing")]
-    saw_tracing_directive: Arc<AtomicBool>,
+    saw_tracing_directive: Option<Arc<AtomicBool>>,
 }
 
 #[cfg(feature = "tracing")]
 impl OperationTraceHandle {
     /// Creates an [`OperationTraceHandle`] initialized before parsing/validation/execution.
     pub(crate) fn start(schema: &ExecutableSchema, context: &dyn GraphQLContext) -> Self {
-        let config = schema.tracing_config().clone();
+        let config = schema.tracing_config();
         let explicit_driver = schema.tracing_driver().cloned();
         let has_ftv1_header = (config.allow_ftv1_header || config.enabled)
             && context
@@ -591,28 +598,40 @@ impl OperationTraceHandle {
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.eq_ignore_ascii_case(FEDERATED_TRACING_HEADER_VALUE));
         let trace_all = config.enabled || explicit_driver.is_some() || has_ftv1_header;
+        let may_trace = trace_all || schema.fast_flags().has_tracing_directives;
 
         Self {
-            collector: TraceCollector::start(),
+            collector: may_trace.then(TraceCollector::start),
             trace_all,
             has_ftv1_header,
             explicit_driver,
-            config,
-            saw_tracing_directive: Arc::new(AtomicBool::new(false)),
+            config: if may_trace {
+                config.clone()
+            } else {
+                crate::config::TracingConfig::default()
+            },
+            saw_tracing_directive: may_trace.then(|| Arc::new(AtomicBool::new(false))),
         }
     }
 
+    pub(crate) const fn is_active(&self) -> bool {
+        self.collector.is_some()
+    }
+
     pub(crate) fn elapsed_ns(&self) -> u64 {
-        self.collector.elapsed_ns()
+        self.collector.as_ref().map_or(0, TraceCollector::elapsed_ns)
     }
 
     pub(crate) fn record_parsing(&self, start_offset_ns: u64, duration_ns: u64) {
-        self.collector.record_parsing(start_offset_ns, duration_ns);
+        if let Some(collector) = &self.collector {
+            collector.record_parsing(start_offset_ns, duration_ns);
+        }
     }
 
     pub(crate) fn record_validation(&self, start_offset_ns: u64, duration_ns: u64) {
-        self.collector
-            .record_validation(start_offset_ns, duration_ns);
+        if let Some(collector) = &self.collector {
+            collector.record_validation(start_offset_ns, duration_ns);
+        }
     }
 
     pub(crate) fn start_field_span(
@@ -622,19 +641,24 @@ impl OperationTraceHandle {
         field: &Field,
         path: &[JsonValue],
     ) -> Option<ResolverSpanGuard> {
-        let directive_present = field.definition.directives.has("tracing")
-            || schema
-                .schema()
-                .types
-                .get(parent_type)
-                .is_some_and(|ty| ty.directives().has("tracing"));
-        if directive_present {
-            self.saw_tracing_directive.store(true, Ordering::Relaxed);
+        let collector = self.collector.as_ref()?;
+        let directive_present = if schema.fast_flags().has_tracing_directives {
+            field.definition.directives.has("tracing")
+                || schema
+                    .schema()
+                    .types
+                    .get(parent_type)
+                    .is_some_and(|ty| ty.directives().has("tracing"))
+        } else {
+            false
+        };
+        if directive_present && let Some(flag) = &self.saw_tracing_directive {
+            flag.store(true, Ordering::Relaxed);
         }
         if !self.trace_all && !directive_present {
             return None;
         }
-        Some(self.collector.start_resolver(
+        Some(collector.start_resolver(
             path.to_vec(),
             parent_type,
             field.name.as_str(),
@@ -649,12 +673,18 @@ impl OperationTraceHandle {
         op_type: &str,
         op_name: Option<&str>,
     ) -> Result<()> {
-        let selective = self.saw_tracing_directive.load(Ordering::Relaxed);
+        let Some(collector) = self.collector else {
+            return Ok(());
+        };
+        let selective = self
+            .saw_tracing_directive
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed));
         if !self.trace_all && !selective {
             return Ok(());
         }
 
-        let snapshot = self.collector.finish();
+        let snapshot = collector.finish();
         let attrs = build_span_attributes(&snapshot, op_type, op_name);
         ::tracing::debug!(?attrs, "Completed GraphQL execution trace");
 
@@ -691,6 +721,10 @@ impl OperationTraceHandle {
 impl OperationTraceHandle {
     pub(crate) fn start(_schema: &ExecutableSchema, _context: &dyn GraphQLContext) -> Self {
         Self {}
+    }
+
+    pub(crate) const fn is_active(&self) -> bool {
+        false
     }
 
     pub(crate) const fn elapsed_ns(&self) -> u64 {

@@ -115,6 +115,25 @@ impl ResolvedValue {
             Self::Object(obj) => JsonValue::String(format!("<{}>", obj.type_name())),
         }
     }
+
+    /// Consumes `self` and converts scalar/list/map values to `serde_json::Value`
+    /// without cloning inner `JsonValue` strings or numbers.
+    #[must_use]
+    pub fn into_scalar_json_owned(self) -> JsonValue {
+        match self {
+            Self::Null => JsonValue::Null,
+            Self::Scalar(v) => v,
+            Self::List(items) => {
+                JsonValue::Array(items.into_iter().map(Self::into_scalar_json_owned).collect())
+            }
+            Self::Map(map) => JsonValue::Object(
+                map.into_iter()
+                    .map(|(k, v)| (k, v.into_scalar_json_owned()))
+                    .collect(),
+            ),
+            Self::Object(obj) => JsonValue::String(format!("<{}>", obj.type_name())),
+        }
+    }
 }
 
 impl From<JsonValue> for ResolvedValue {

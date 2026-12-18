@@ -5,12 +5,16 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use apollo_compiler::ExecutableDocument;
 use apollo_compiler::ast::NamedType;
 #[cfg(feature = "subscriptions")]
 use apollo_compiler::ast::OperationType;
 use apollo_compiler::executable::Field;
 use apollo_compiler::schema::ExtendedType;
+use apollo_compiler::validation::Valid;
 use serde_json::{Map as JsonMap, Value as JsonValue};
+
+use crate::auth::RequestAuthCache;
 
 use crate::directives::contracts::{FieldMiddleware, FieldValue, NextField};
 use crate::directives::mock::MockDirective;
@@ -37,6 +41,7 @@ use crate::execution::value::{Resolved, ResolvedValue};
 
 pub(in crate::execution) struct FieldPipelineParams<'a> {
     pub(in crate::execution) schema: &'a ExecutableSchema,
+    pub(in crate::execution) doc: Option<&'a Valid<ExecutableDocument>>,
     pub(in crate::execution) parent_selection_ty: &'a NamedType,
     pub(in crate::execution) runtime_type: &'a str,
     pub(in crate::execution) field: &'a Field,
@@ -46,6 +51,7 @@ pub(in crate::execution) struct FieldPipelineParams<'a> {
     pub(in crate::execution) args: ArgumentMap,
     pub(in crate::execution) query_auth: QueryAuthContext,
     pub(in crate::execution) pre_auth_user: Option<&'a crate::auth::AuthenticatedUser>,
+    pub(in crate::execution) auth_cache: Option<&'a RequestAuthCache>,
     pub(in crate::execution) context: &'a Arc<dyn GraphQLContext>,
     pub(in crate::execution) field_path: &'a [JsonValue],
     #[cfg(feature = "database")]
@@ -56,6 +62,7 @@ pub(in crate::execution) struct FieldPipelineParams<'a> {
 
 struct MiddlewareCallParams<'a> {
     schema: &'a ExecutableSchema,
+    doc: Option<&'a Valid<ExecutableDocument>>,
     parent_type: &'a NamedType,
     field: &'a Field,
     parent: &'a ResolvedValue,
@@ -63,6 +70,7 @@ struct MiddlewareCallParams<'a> {
     argument_set: ArgumentSet,
     args: ArgumentMap,
     query_auth: QueryAuthContext,
+    auth_cache: Option<&'a RequestAuthCache>,
     context: &'a Arc<dyn GraphQLContext>,
     path: &'a [JsonValue],
     #[cfg(feature = "database")]
@@ -72,10 +80,12 @@ struct MiddlewareCallParams<'a> {
 
 struct MiddlewareChainState<'a> {
     schema: &'a ExecutableSchema,
+    doc: Option<&'a Valid<ExecutableDocument>>,
     parent_type: &'a NamedType,
     field: &'a Field,
     info_template: ResolveInfo,
     query_auth: QueryAuthContext,
+    auth_cache: Option<&'a RequestAuthCache>,
     #[cfg(feature = "database")]
     batch_registry: Option<&'a BatchLoaderRegistry>,
     broadcast_root: Option<&'a JsonValue>,
@@ -83,6 +93,7 @@ struct MiddlewareChainState<'a> {
 
 struct TerminalResolveParams<'a> {
     schema: &'a ExecutableSchema,
+    doc: Option<&'a Valid<ExecutableDocument>>,
     parent_type: &'a NamedType,
     field: &'a Field,
     parent: &'a ResolvedValue,
@@ -91,6 +102,7 @@ struct TerminalResolveParams<'a> {
     variables: &'a JsonMap<String, JsonValue>,
     client_directives: Vec<crate::directives::types::ClientDirective>,
     query_auth: QueryAuthContext,
+    auth_cache: Option<&'a RequestAuthCache>,
     #[cfg(feature = "database")]
     bound_models: BTreeMap<String, ModelBinding>,
     #[cfg(feature = "database")]
@@ -105,6 +117,7 @@ pub(in crate::execution) async fn execute_resolved_field_pipeline(
 ) -> Result<ResolvedValue> {
     let FieldPipelineParams {
         schema,
+        doc,
         parent_selection_ty,
         runtime_type,
         field,
@@ -114,6 +127,7 @@ pub(in crate::execution) async fn execute_resolved_field_pipeline(
         args,
         query_auth,
         pre_auth_user,
+        auth_cache,
         context,
         field_path,
         #[cfg(feature = "database")]
@@ -122,7 +136,9 @@ pub(in crate::execution) async fn execute_resolved_field_pipeline(
         debug,
     } = params;
 
-    if field.definition.directives.has("async") {
+    let has_field_directives = !field.definition.directives.is_empty();
+
+    if has_field_directives && field.definition.directives.has("async") {
         #[cfg(feature = "async-mutations")]
         if let Some(dispatched) =
             crate::execution::async_subscriptions::maybe_dispatch_async_mutation(
@@ -146,15 +162,27 @@ pub(in crate::execution) async fn execute_resolved_field_pipeline(
         }
     }
 
+    let need_post_args = has_field_directives
+        && (field.definition.directives.has("canResolved")
+            || field.definition.directives.has("event")
+            || field.definition.directives.has("clearCache"));
+    let post_args = if need_post_args {
+        Some(args.clone())
+    } else {
+        None
+    };
+
     let resolved = resolve_field_with_middleware(MiddlewareCallParams {
         schema,
+        doc,
         parent_type: parent_selection_ty,
         field,
         parent,
         variables,
         argument_set,
-        args: args.clone(),
+        args,
         query_auth,
+        auth_cache,
         context,
         path: field_path,
         #[cfg(feature = "database")]
@@ -163,42 +191,50 @@ pub(in crate::execution) async fn execute_resolved_field_pipeline(
     })
     .await?;
 
-    let resolved_user;
-    let auth_user = if let Some(u) = pre_auth_user {
-        Some(u)
-    } else {
-        resolved_user = schema
-            .authenticate_for_guards(context.as_ref(), None)
-            .await
-            .ok()
-            .flatten();
-        resolved_user.as_ref()
-    };
+    if has_field_directives {
+        if let Some(ref args_ref) = post_args {
+            if field.definition.directives.has("canResolved") {
+                let resolved_user;
+                let auth_user = if let Some(u) = pre_auth_user {
+                    Some(u)
+                } else {
+                    resolved_user = schema
+                        .authenticate_for_guards_cached(context.as_ref(), None, auth_cache)
+                        .await
+                        .ok()
+                        .flatten();
+                    resolved_user.as_ref()
+                };
 
-    enforce_can_resolved(
-        schema,
-        runtime_type,
-        field,
-        &resolved,
-        &args,
-        auth_user,
-        context.as_ref(),
-    )
-    .await?;
+                enforce_can_resolved(
+                    schema,
+                    runtime_type,
+                    field,
+                    &resolved,
+                    args_ref,
+                    auth_user,
+                    context.as_ref(),
+                )
+                .await?;
+            }
 
-    dispatch_field_events(schema, runtime_type, field, &resolved, &args).await?;
-    invalidate_clear_cache(schema, field, &args, &resolved, !debug).await?;
+            dispatch_field_events(schema, runtime_type, field, &resolved, args_ref).await?;
+            invalidate_clear_cache(schema, field, args_ref, &resolved, !debug).await?;
+        }
 
-    if field.definition.directives.has("broadcast") {
-        #[cfg(feature = "subscriptions")]
-        crate::execution::async_subscriptions::broadcast_mutation_field(schema, field, &resolved)
+        if field.definition.directives.has("broadcast") {
+            #[cfg(feature = "subscriptions")]
+            crate::execution::async_subscriptions::broadcast_mutation_field(
+                schema, field, &resolved,
+            )
             .await?;
-        #[cfg(not(feature = "subscriptions"))]
-        if !field.definition.directives.has("mock") {
-            return Err(MeridiasBeaconError::directive(format!(
-                "@broadcast on field `{}` requires the `subscriptions` feature on `meridias-beacon`",
-                field.name
-            )));
+            #[cfg(not(feature = "subscriptions"))]
+            if !field.definition.directives.has("mock") {
+                return Err(MeridiasBeaconError::directive(format!(
+                    "@broadcast on field `{}` requires the `subscriptions` feature on `meridias-beacon`",
+                    field.name
+                )));
+            }
         }
     }
 
@@ -213,6 +249,13 @@ pub(super) async fn check_throttle_and_validation(
     args: &ArgumentMap,
     context: &dyn GraphQLContext,
 ) -> Result<()> {
+    if field.definition.directives.is_empty()
+        && argument_set.arguments.is_empty()
+        && schema.validation_engine().validators().is_empty()
+    {
+        return Ok(());
+    }
+
     for dir in &field.definition.directives {
         if dir.name == "throttle" {
             let throttle_dir = ThrottleDirective::from_ast(dir)?;
@@ -245,6 +288,7 @@ pub(super) async fn check_throttle_and_validation(
 async fn resolve_field_with_middleware(params: MiddlewareCallParams<'_>) -> Result<ResolvedValue> {
     let MiddlewareCallParams {
         schema,
+        doc,
         parent_type,
         field,
         parent,
@@ -252,6 +296,7 @@ async fn resolve_field_with_middleware(params: MiddlewareCallParams<'_>) -> Resu
         argument_set,
         args,
         query_auth,
+        auth_cache,
         context,
         path,
         #[cfg(feature = "database")]
@@ -260,10 +305,13 @@ async fn resolve_field_with_middleware(params: MiddlewareCallParams<'_>) -> Resu
     } = params;
 
     #[cfg(feature = "database")]
-    let bound_models = if !field.definition.directives.has("mock") {
-        resolve_bindings(&field.definition.directives, &argument_set, schema.models()).await?
-    } else {
+    let bound_models = if (field.definition.directives.is_empty()
+        && argument_set.arguments.is_empty())
+        || field.definition.directives.has("mock")
+    {
         BTreeMap::new()
+    } else {
+        resolve_bindings(&field.definition.directives, &argument_set, schema.models()).await?
     };
 
     #[cfg(not(feature = "database"))]
@@ -280,8 +328,11 @@ async fn resolve_field_with_middleware(params: MiddlewareCallParams<'_>) -> Resu
         )));
     }
 
-    let client_directives =
-        extract_client_directives(&field.directives, ClientDirectiveLocation::Field);
+    let client_directives = if field.directives.is_empty() {
+        Vec::new()
+    } else {
+        extract_client_directives(&field.directives, ClientDirectiveLocation::Field)
+    };
 
     let mut middlewares: Vec<Arc<dyn FieldMiddleware>> = schema.field_middlewares().to_vec();
     for dir in &field.definition.directives {
@@ -296,6 +347,7 @@ async fn resolve_field_with_middleware(params: MiddlewareCallParams<'_>) -> Resu
     if middlewares.is_empty() {
         resolve_terminal_field(TerminalResolveParams {
             schema,
+            doc,
             parent_type,
             field,
             parent,
@@ -304,6 +356,7 @@ async fn resolve_field_with_middleware(params: MiddlewareCallParams<'_>) -> Resu
             variables,
             client_directives,
             query_auth,
+            auth_cache,
             #[cfg(feature = "database")]
             bound_models,
             #[cfg(feature = "database")]
@@ -352,10 +405,12 @@ async fn resolve_field_with_middleware(params: MiddlewareCallParams<'_>) -> Resu
             field_value,
             MiddlewareChainState {
                 schema,
+                doc,
                 parent_type,
                 field,
                 info_template,
                 query_auth,
+                auth_cache,
                 #[cfg(feature = "database")]
                 batch_registry,
                 broadcast_root,
@@ -378,6 +433,7 @@ fn run_middleware_chain<'a>(
             state.info_template.args = field_value.args.clone();
             resolve_terminal_field(TerminalResolveParams {
                 schema: state.schema,
+                doc: state.doc,
                 parent_type: state.parent_type,
                 field: state.field,
                 parent: &field_value.root,
@@ -386,6 +442,7 @@ fn run_middleware_chain<'a>(
                 variables: &state.info_template.variable_values,
                 client_directives: state.info_template.client_directives.clone(),
                 query_auth: state.query_auth,
+                auth_cache: state.auth_cache,
                 #[cfg(feature = "database")]
                 bound_models: state.info_template.bound_models,
                 #[cfg(feature = "database")]
@@ -404,6 +461,7 @@ fn run_middleware_chain<'a>(
 async fn resolve_terminal_field(params: TerminalResolveParams<'_>) -> Resolved {
     let TerminalResolveParams {
         schema,
+        doc,
         parent_type,
         field,
         parent,
@@ -412,6 +470,7 @@ async fn resolve_terminal_field(params: TerminalResolveParams<'_>) -> Resolved {
         variables,
         client_directives,
         query_auth,
+        auth_cache,
         #[cfg(feature = "database")]
         bound_models,
         #[cfg(feature = "database")]
@@ -420,8 +479,10 @@ async fn resolve_terminal_field(params: TerminalResolveParams<'_>) -> Resolved {
         path,
         broadcast_root,
     } = params;
+    let has_directives = !field.definition.directives.is_empty();
+
     // 1. `@mock` directive takes precedence when present (testing support)
-    if let Some(mock_dir) = field.definition.directives.get("mock") {
+    if has_directives && let Some(mock_dir) = field.definition.directives.get("mock") {
         let key = MockDirective::extract_key(mock_dir);
         let fv = FieldValue::new(
             parent.clone(),
@@ -475,39 +536,6 @@ async fn resolve_terminal_field(params: TerminalResolveParams<'_>) -> Resolved {
     #[cfg(not(feature = "subscriptions"))]
     let _ = broadcast_root;
 
-    // 2. `@method(name: "...")` invokes a method on the parent `GraphQLObject`
-    if let Some(method_dir) = field.definition.directives.get("method") {
-        let Some(parsed) = MethodDirective::from_directive(method_dir) else {
-            return Resolved::sync(Err(MeridiasBeaconError::directive(format!(
-                "@method on `{}.{}` requires a `name` argument",
-                parent_type, field.name
-            ))));
-        };
-        let res = match parent {
-            ResolvedValue::Object(obj) => {
-                match obj.call_method(&parsed.method_name, &argument_set, context.as_ref()) {
-                    Ok(Some(val)) => Ok(val),
-                    Ok(None) => Err(MeridiasBeaconError::Execution(format!(
-                        "Method `{}` does not exist on Rust object `{}`",
-                        parsed.method_name,
-                        obj.type_name()
-                    ))),
-                    Err(err) => Err(err),
-                }
-            }
-            _ => Err(MeridiasBeaconError::Execution(format!(
-                "@method(name: \"{}\") on `{}.{}` requires a typed GraphQLObject parent",
-                parsed.method_name, parent_type, field.name
-            ))),
-        };
-        return Resolved::sync(res);
-    }
-
-    // 2b. `@auth(guard: "...")` returns the currently authenticated user or null
-    if let Some(auth_dir) = field.definition.directives.get("auth") {
-        return Resolved::sync(resolve_auth_directive(schema, auth_dir, context.as_ref()).await);
-    }
-
     let make_info = |args_map: ArgumentMap| ResolveInfo {
         parent_type: parent_type.to_string(),
         field_name: field.name.to_string(),
@@ -527,143 +555,194 @@ async fn resolve_terminal_field(params: TerminalResolveParams<'_>) -> Resolved {
         context: Arc::clone(context),
     };
 
-    // 3. Explicit `@field(resolver: "...")` directive (with `@namespace` / `@namespaced`)
-    if let Some(field_dir) = field.definition.directives.get("field")
-        && let Some(resolver_name) = directive_string_arg(field_dir, "resolver")
-    {
-        let Some(resolver) =
-            resolve_namespaced_resolver(schema, parent_type.as_str(), field, &resolver_name)
-        else {
-            return Resolved::sync(Err(MeridiasBeaconError::directive(format!(
-                "Resolver `{resolver_name}` referenced by @field on `{}.{}` is not registered",
-                parent_type, field.name
-            ))));
-        };
-        let info = make_info(args);
-        return Resolved::sync(resolver(parent.clone(), info).await);
+    if has_directives {
+        // 2. `@method(name: "...")` invokes a method on the parent `GraphQLObject`
+        if let Some(method_dir) = field.definition.directives.get("method") {
+            let Some(parsed) = MethodDirective::from_directive(method_dir) else {
+                return Resolved::sync(Err(MeridiasBeaconError::directive(format!(
+                    "@method on `{}.{}` requires a `name` argument",
+                    parent_type, field.name
+                ))));
+            };
+            let res = match parent {
+                ResolvedValue::Object(obj) => {
+                    match obj.call_method(&parsed.method_name, &argument_set, context.as_ref()) {
+                        Ok(Some(val)) => Ok(val),
+                        Ok(None) => Err(MeridiasBeaconError::Execution(format!(
+                            "Method `{}` does not exist on Rust object `{}`",
+                            parsed.method_name,
+                            obj.type_name()
+                        ))),
+                        Err(err) => Err(err),
+                    }
+                }
+                _ => Err(MeridiasBeaconError::Execution(format!(
+                    "@method(name: \"{}\") on `{}.{}` requires a typed GraphQLObject parent",
+                    parsed.method_name, parent_type, field.name
+                ))),
+            };
+            return Resolved::sync(res);
+        }
+
+        // 2b. `@auth(guard: "...")` returns the currently authenticated user or null
+        if let Some(auth_dir) = field.definition.directives.get("auth") {
+            return Resolved::sync(
+                resolve_auth_directive(schema, auth_dir, context.as_ref(), auth_cache).await,
+            );
+        }
+
+        // 3. Explicit `@field(resolver: "...")` directive (with `@namespace` / `@namespaced`)
+        if let Some(field_dir) = field.definition.directives.get("field")
+            && let Some(resolver_name) = directive_string_arg(field_dir, "resolver")
+        {
+            let Some(resolver) =
+                resolve_namespaced_resolver(schema, parent_type.as_str(), field, &resolver_name)
+            else {
+                return Resolved::sync(Err(MeridiasBeaconError::directive(format!(
+                    "Resolver `{resolver_name}` referenced by @field on `{}.{}` is not registered",
+                    parent_type, field.name
+                ))));
+            };
+            let info = make_info(args);
+            return Resolved::sync(resolver(parent.clone(), info).await);
+        }
     }
 
     // 4. ORM query, pagination, mutation, and relation directives
     #[cfg(not(feature = "search"))]
-    if let Err(err) = crate::execution::ecosystem::check_search_disabled(field, &argument_set) {
+    if (has_directives || !argument_set.arguments.is_empty())
+        && let Err(err) = crate::execution::ecosystem::check_search_disabled(field, &argument_set)
+    {
         return Resolved::sync(Err(err));
     }
 
-    if let Some(all_dir) = field.definition.directives.get("all") {
-        return Resolved::sync(
-            orm_resolvers::resolve_all_directive(
-                schema,
-                parent_type.as_str(),
-                field,
-                all_dir,
-                &argument_set,
-                &query_auth,
-                context.as_ref(),
-            )
-            .await,
-        );
-    }
-    if let Some(find_dir) = field.definition.directives.get("find") {
-        return Resolved::sync(
-            orm_resolvers::resolve_find_directive(
-                schema,
-                parent_type.as_str(),
-                field,
-                find_dir,
-                &argument_set,
-                &query_auth,
-            )
-            .await,
-        );
-    }
-    if let Some(first_dir) = field.definition.directives.get("first") {
-        return Resolved::sync(
-            orm_resolvers::resolve_first_directive(
-                schema,
-                parent_type.as_str(),
-                field,
-                first_dir,
-                &argument_set,
-                &query_auth,
-            )
-            .await,
-        );
-    }
-    if let Some(count_dir) = field.definition.directives.get("count") {
-        return Resolved::sync(
-            orm_resolvers::resolve_count_directive(
-                count_dir,
-                OrmResolveParams {
+    if has_directives {
+        if let Some(all_dir) = field.definition.directives.get("all") {
+            return Resolved::sync(
+                orm_resolvers::resolve_all_directive(
                     schema,
-                    parent_type: parent_type.as_str(),
+                    parent_type.as_str(),
                     field,
-                    parent,
-                    argument_set: &argument_set,
-                    args: &args,
-                    query_auth: &query_auth,
-                    #[cfg(feature = "database")]
-                    batch_registry,
-                },
-            )
-            .await,
-        );
-    }
-    if let Some(agg_dir) = field.definition.directives.get("aggregate") {
-        return Resolved::sync(
-            orm_resolvers::resolve_aggregate_directive(
-                agg_dir,
-                OrmResolveParams {
+                    all_dir,
+                    &argument_set,
+                    &query_auth,
+                    context.as_ref(),
+                )
+                .await,
+            );
+        }
+        if let Some(find_dir) = field.definition.directives.get("find") {
+            return Resolved::sync(
+                orm_resolvers::resolve_find_directive(
                     schema,
-                    parent_type: parent_type.as_str(),
+                    parent_type.as_str(),
                     field,
-                    parent,
-                    argument_set: &argument_set,
-                    args: &args,
-                    query_auth: &query_auth,
-                    #[cfg(feature = "database")]
-                    batch_registry,
-                },
-            )
-            .await,
-        );
-    }
-    if let Some(paginate_dir) = field.definition.directives.get("paginate") {
-        return Resolved::sync(
-            orm_resolvers::resolve_paginate_directive(
-                schema,
-                field,
-                paginate_dir,
-                &argument_set,
-                &args,
-                &query_auth,
-                context.as_ref(),
-            )
-            .await,
-        );
-    }
+                    find_dir,
+                    &argument_set,
+                    &query_auth,
+                )
+                .await,
+            );
+        }
+        if let Some(first_dir) = field.definition.directives.get("first") {
+            return Resolved::sync(
+                orm_resolvers::resolve_first_directive(
+                    schema,
+                    parent_type.as_str(),
+                    field,
+                    first_dir,
+                    &argument_set,
+                    &query_auth,
+                )
+                .await,
+            );
+        }
+        if let Some(count_dir) = field.definition.directives.get("count") {
+            return Resolved::sync(
+                orm_resolvers::resolve_count_directive(
+                    count_dir,
+                    OrmResolveParams {
+                        schema,
+                        doc,
+                        parent_type: parent_type.as_str(),
+                        field,
+                        parent,
+                        argument_set: &argument_set,
+                        args: &args,
+                        variables,
+                        query_auth: &query_auth,
+                        #[cfg(feature = "database")]
+                        batch_registry,
+                    },
+                )
+                .await,
+            );
+        }
+        if let Some(agg_dir) = field.definition.directives.get("aggregate") {
+            return Resolved::sync(
+                orm_resolvers::resolve_aggregate_directive(
+                    agg_dir,
+                    OrmResolveParams {
+                        schema,
+                        doc,
+                        parent_type: parent_type.as_str(),
+                        field,
+                        parent,
+                        argument_set: &argument_set,
+                        args: &args,
+                        variables,
+                        query_auth: &query_auth,
+                        #[cfg(feature = "database")]
+                        batch_registry,
+                    },
+                )
+                .await,
+            );
+        }
+        if let Some(paginate_dir) = field.definition.directives.get("paginate") {
+            return Resolved::sync(
+                orm_resolvers::resolve_paginate_directive(
+                    schema,
+                    doc,
+                    field,
+                    paginate_dir,
+                    &argument_set,
+                    &args,
+                    variables,
+                    Some(&query_auth),
+                    context.as_ref(),
+                )
+                .await,
+            );
+        }
 
-    match orm_resolvers::try_resolve_mutation_directive(schema, field, &argument_set, &args).await {
-        Ok(Some(val)) => return Resolved::sync(Ok(val)),
-        Ok(None) => {}
-        Err(err) => return Resolved::sync(Err(err)),
-    }
+        match orm_resolvers::try_resolve_mutation_directive(schema, field, &argument_set, &args)
+            .await
+        {
+            Ok(Some(val)) => return Resolved::sync(Ok(val)),
+            Ok(None) => {}
+            Err(err) => return Resolved::sync(Err(err)),
+        }
 
-    match orm_resolvers::try_resolve_relation_directive(OrmResolveParams {
-        schema,
-        parent_type: parent_type.as_str(),
-        field,
-        parent,
-        argument_set: &argument_set,
-        args: &args,
-        query_auth: &query_auth,
-        #[cfg(feature = "database")]
-        batch_registry,
-    })
-    .await
-    {
-        Ok(Some(val)) => return Resolved::sync(Ok(val)),
-        Ok(None) => {}
-        Err(err) => return Resolved::sync(Err(err)),
+        match orm_resolvers::try_resolve_relation_directive(OrmResolveParams {
+            schema,
+            doc,
+            parent_type: parent_type.as_str(),
+            field,
+            parent,
+            argument_set: &argument_set,
+            args: &args,
+            variables,
+            query_auth: &query_auth,
+            #[cfg(feature = "database")]
+            batch_registry,
+        })
+        .await
+        {
+            Ok(Some(val)) => return Resolved::sync(Ok(val)),
+            Ok(None) => {}
+            Err(err) => return Resolved::sync(Err(err)),
+        }
     }
 
     // 5. Registered custom resolver by namespace, coordinate (`Type.field`), or field name
@@ -675,36 +754,40 @@ async fn resolve_terminal_field(params: TerminalResolveParams<'_>) -> Resolved {
     }
 
     // 5b. Ecosystem automatic resolvers: Federation `_service` / `_entities`, Relay `Query.node`, and standalone `@search`
-    match crate::execution::ecosystem::try_resolve_federation_field(
-        schema,
-        parent_type.as_str(),
-        field,
-        &args,
-        context,
-    )
-    .await
-    {
-        Ok(Some(val)) => return Resolved::sync(Ok(val)),
-        Ok(None) => {}
-        Err(err) => return Resolved::sync(Err(err)),
+    if matches!(field.name.as_str(), "_service" | "_entities") {
+        match crate::execution::ecosystem::try_resolve_federation_field(
+            schema,
+            parent_type.as_str(),
+            field,
+            &args,
+            context,
+        )
+        .await
+        {
+            Ok(Some(val)) => return Resolved::sync(Ok(val)),
+            Ok(None) => {}
+            Err(err) => return Resolved::sync(Err(err)),
+        }
     }
 
-    match crate::execution::ecosystem::try_resolve_node_field(
-        schema,
-        parent_type.as_str(),
-        field,
-        &args,
-        context,
-    )
-    .await
-    {
-        Ok(Some(val)) => return Resolved::sync(Ok(val)),
-        Ok(None) => {}
-        Err(err) => return Resolved::sync(Err(err)),
+    if field.name.as_str() == "node" {
+        match crate::execution::ecosystem::try_resolve_node_field(
+            schema,
+            parent_type.as_str(),
+            field,
+            &args,
+            context,
+        )
+        .await
+        {
+            Ok(Some(val)) => return Resolved::sync(Ok(val)),
+            Ok(None) => {}
+            Err(err) => return Resolved::sync(Err(err)),
+        }
     }
 
     #[cfg(feature = "search")]
-    {
+    if !argument_set.arguments.is_empty() {
         let search_model = crate::execution::ecosystem::infer_search_model_name(schema, field);
         match crate::execution::ecosystem::try_resolve_search_list(
             schema,
@@ -723,15 +806,19 @@ async fn resolve_terminal_field(params: TerminalResolveParams<'_>) -> Resolved {
 
     // 6. Default property resolution on parent with strict exact name matching
     //    (unless overridden explicitly with `@rename(attribute: "...")`).
-    let rust_attr = field
-        .definition
-        .directives
-        .get("rename")
-        .and_then(|dir| directive_string_arg(dir, "attribute"))
-        .unwrap_or_else(|| field.name.as_str().to_owned());
+    let renamed = if has_directives {
+        field
+            .definition
+            .directives
+            .get("rename")
+            .and_then(|dir| directive_string_arg(dir, "attribute"))
+    } else {
+        None
+    };
+    let rust_attr = renamed.as_deref().unwrap_or(field.name.as_str());
 
     let res = match parent {
-        ResolvedValue::Object(obj) => match obj.resolve_field(&rust_attr) {
+        ResolvedValue::Object(obj) => match obj.resolve_field(rust_attr) {
             Ok(Some(val)) => Ok(val),
             Ok(None) => Err(MeridiasBeaconError::Execution(format!(
                 "Field `{rust_attr}` does not exist on Rust object `{}` (exact match required; use @rename to map differing names)",
@@ -739,7 +826,7 @@ async fn resolve_terminal_field(params: TerminalResolveParams<'_>) -> Resolved {
             ))),
             Err(err) => Err(err),
         },
-        ResolvedValue::Map(map) => Ok(map.get(&rust_attr).cloned().unwrap_or(ResolvedValue::Null)),
+        ResolvedValue::Map(map) => Ok(map.get(rust_attr).cloned().unwrap_or(ResolvedValue::Null)),
         _ => Ok(ResolvedValue::Null),
     };
     Resolved::sync(res)
@@ -751,6 +838,11 @@ fn resolve_namespaced_resolver<'a>(
     field: &Field,
     base_name: &str,
 ) -> Option<&'a FieldResolverFn> {
+    if field.definition.directives.is_empty() && !schema.fast_flags().has_object_namespace_directives
+    {
+        return schema.find_resolver(parent_type, base_name);
+    }
+
     let obj_directives = match schema.schema().types.get(parent_type) {
         Some(ExtendedType::Object(obj)) => Some(&obj.directives),
         _ => None,

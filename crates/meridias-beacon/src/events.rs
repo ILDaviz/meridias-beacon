@@ -301,6 +301,12 @@ impl LifecycleEventBus {
         self.active.store(true, Ordering::Release);
     }
 
+    /// Returns `true` when in-memory recording or local listeners are active.
+    #[must_use]
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
     /// Records `event` and notifies local listeners.
     pub fn record(&self, event: LifecycleEvent) {
         if !self.active.load(Ordering::Acquire) {

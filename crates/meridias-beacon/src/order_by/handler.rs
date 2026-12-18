@@ -24,12 +24,19 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 #[cfg(feature = "database")]
-use laravel::db::{Builder, col};
+use laravel::db::{AssertSqlSafe, Builder, Driver, Raw, SqlSafeStr as _, col, sub, table};
 
 #[cfg(feature = "database")]
 use crate::execution::{GraphQLObject, ResolvedValue};
 #[cfg(feature = "database")]
-use crate::orm::{LoadedRelation, ModelRegistry, ModelsLoader, QuerySpec, SimpleModelsLoader};
+use crate::orm::{
+    ErasedModel, LoadedRelation, ModelRegistry, ModelsLoader, QuerySpec, RelationKind,
+    SimpleModelsLoader,
+};
+
+/// Default safety cap on rows loaded into memory when an `@orderBy` relation clause cannot be
+/// pushed down to SQL (e.g. polymorphic `@morphTo`, `*Through`, or cross-connection relations).
+pub const DEFAULT_MAX_IN_MEMORY_ORDER_BY_ROWS: usize = 50_000;
 
 /// Runtime handler for `@orderBy` arguments.
 #[derive(Debug, Clone, Copy, Default)]
@@ -156,6 +163,520 @@ impl OrderByHandler {
         query
     }
 
+    /// Attempts to push all `@orderBy` clauses (columns, relation columns, and relation
+    /// aggregates) down into SQL using `LEFT JOIN` / grouped derived subqueries or correlated
+    /// scalar subqueries so `ORDER BY`, `LIMIT`, and `OFFSET` execute inside the database engine.
+    ///
+    /// Returns `Ok(Some(query))` when every clause was successfully pushed down to SQL, or
+    /// `Ok(None)` when a clause requires the in-memory fallback (e.g. `@morphTo`, `*Through`,
+    /// or cross-connection relations).
+    #[cfg(feature = "database")]
+    pub(crate) fn try_apply_sql_orders<M>(
+        clauses: &[OrderByClause],
+        parent_meta: &dyn ErasedModel,
+        models: &ModelRegistry,
+        mut query: Builder<M>,
+        driver: Option<Driver>,
+        allow_joins: bool,
+    ) -> Result<Option<Builder<M>>> {
+        if clauses.is_empty() {
+            return Ok(Some(query));
+        }
+
+        let parent_table = parent_meta.table_name();
+        let parent_pk = parent_meta.primary_key();
+        let parent_conn = parent_meta.connection_name();
+        let parent_morph = parent_meta.morph_name();
+        let is_postgres = matches!(driver, Some(Driver::Postgres));
+
+        // Pre-validate every clause before mutating `query`.
+        for clause in clauses {
+            match clause {
+                OrderByClause::Column { column, .. } => {
+                    if !is_safe_sql_ident(column) {
+                        return Ok(None);
+                    }
+                }
+                OrderByClause::RelationColumn { relation, column, .. } => {
+                    if !is_safe_sql_ident(column) {
+                        return Ok(None);
+                    }
+                    let Some(rel_spec) = parent_meta.relation_spec(relation) else {
+                        return Ok(None);
+                    };
+                    if !matches!(
+                        rel_spec.kind,
+                        RelationKind::BelongsTo
+                            | RelationKind::HasOne
+                            | RelationKind::HasMany
+                            | RelationKind::MorphOne
+                            | RelationKind::MorphMany
+                            | RelationKind::BelongsToMany
+                            | RelationKind::MorphToMany
+                    ) {
+                        return Ok(None);
+                    }
+                    let Some(target) = models.get(&rel_spec.target) else {
+                        return Ok(None);
+                    };
+                    if target.connection_name() != parent_conn {
+                        return Ok(None);
+                    }
+                }
+                OrderByClause::RelationAggregate {
+                    relation,
+                    aggregate,
+                    column,
+                    ..
+                } => {
+                    if let Some(c) = column
+                        && c != "*"
+                        && !is_safe_sql_ident(c)
+                    {
+                        return Ok(None);
+                    }
+                    if *aggregate != OrderByAggregate::Count && column.is_none() {
+                        return Ok(None);
+                    }
+                    let Some(rel_spec) = parent_meta.relation_spec(relation) else {
+                        return Ok(None);
+                    };
+                    if !matches!(
+                        rel_spec.kind,
+                        RelationKind::BelongsTo
+                            | RelationKind::HasOne
+                            | RelationKind::HasMany
+                            | RelationKind::MorphOne
+                            | RelationKind::MorphMany
+                            | RelationKind::BelongsToMany
+                            | RelationKind::MorphToMany
+                    ) {
+                        return Ok(None);
+                    }
+                    let Some(target) = models.get(&rel_spec.target) else {
+                        return Ok(None);
+                    };
+                    if target.connection_name() != parent_conn {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+
+        for (idx, clause) in clauses.iter().enumerate() {
+            let alias = format!("__beacon_ob_{idx}");
+            match clause {
+                OrderByClause::Column { column, direction } => {
+                    let qcol = if column.contains('.') {
+                        column.clone()
+                    } else {
+                        format!("{parent_table}.{column}")
+                    };
+                    query = apply_directed_col_order(query, &qcol, *direction);
+                }
+                OrderByClause::RelationColumn {
+                    relation,
+                    column,
+                    direction,
+                } => {
+                    let rel_spec = parent_meta
+                        .relation_spec(relation)
+                        .expect("validated above");
+                    let target = models.get(&rel_spec.target).expect("validated above");
+                    let target_table = target.table_name();
+                    let target_del = target.soft_delete_column();
+
+                    match rel_spec.kind {
+                        RelationKind::BelongsTo => {
+                            let fk = rel_spec.effective_belongs_to_fk();
+                            let owner_key = rel_spec.effective_owner_key(target.primary_key());
+                            if allow_joins && owner_key == target.primary_key() {
+                                let join_src = format!("{target_table} as {alias}");
+                                let mut on = col(format!("{alias}.{owner_key}"))
+                                    .eq(col(format!("{parent_table}.{fk}")));
+                                if let Some(del_col) = target_del {
+                                    on &= col(format!("{alias}.{del_col}")).is_null();
+                                }
+                                query = query.left_join(join_src, on);
+                                if is_postgres {
+                                    query = apply_pg_nulls_smallest(
+                                        query,
+                                        &alias,
+                                        column,
+                                        *direction,
+                                    );
+                                }
+                                query = apply_directed_col_order(
+                                    query,
+                                    &format!("{alias}.{column}"),
+                                    *direction,
+                                );
+                            } else {
+                                let mut subq = table(format!("{target_table} as {alias}"))
+                                    .select([col(format!("{alias}.{column}"))])
+                                    .filter(
+                                        col(format!("{alias}.{owner_key}"))
+                                            .eq(col(format!("{parent_table}.{fk}"))),
+                                    )
+                                    .limit(1);
+                                if let Some(del_col) = target_del {
+                                    subq = subq.filter(col(format!("{alias}.{del_col}")).is_null());
+                                }
+                                if is_postgres {
+                                    // Without LEFT JOIN we fall back to in-memory if PG null ordering on subquery is needed.
+                                    return Ok(None);
+                                }
+                                query = match direction {
+                                    SortDirection::Asc => query.order_by(subq.asc()),
+                                    SortDirection::Desc => query.order_by(subq.desc()),
+                                };
+                            }
+                        }
+                        RelationKind::HasOne
+                        | RelationKind::HasMany
+                        | RelationKind::MorphOne
+                        | RelationKind::MorphMany => {
+                            let local_key = rel_spec.effective_local_key(parent_pk);
+                            let fk = if matches!(
+                                rel_spec.kind,
+                                RelationKind::MorphOne | RelationKind::MorphMany
+                            ) {
+                                rel_spec.effective_morph_id()
+                            } else {
+                                rel_spec.effective_has_fk(parent_meta.model_name())
+                            };
+                            let agg_expr = match direction {
+                                SortDirection::Asc => col(column).min(),
+                                SortDirection::Desc => col(column).max(),
+                            };
+                            if allow_joins {
+                                let mut derived = table(target_table)
+                                    .select((
+                                        col(&fk).alias("__ob_fk"),
+                                        agg_expr.alias("__ob_val"),
+                                    ))
+                                    .group_by([fk.as_str()]);
+                                if matches!(
+                                    rel_spec.kind,
+                                    RelationKind::MorphOne | RelationKind::MorphMany
+                                ) {
+                                    let mt = rel_spec.effective_morph_type();
+                                    derived = derived.filter(col(&mt).eq(parent_morph));
+                                }
+                                if let Some(del_col) = target_del {
+                                    derived = derived.filter(col(del_col).is_null());
+                                }
+                                query = query.left_join(
+                                    sub(derived, &alias),
+                                    col(format!("{alias}.__ob_fk"))
+                                        .eq(col(format!("{parent_table}.{local_key}"))),
+                                );
+                                if is_postgres {
+                                    query = apply_pg_nulls_smallest(
+                                        query,
+                                        &alias,
+                                        "__ob_val",
+                                        *direction,
+                                    );
+                                }
+                                query = apply_directed_col_order(
+                                    query,
+                                    &format!("{alias}.__ob_val"),
+                                    *direction,
+                                );
+                            } else {
+                                if is_postgres {
+                                    return Ok(None);
+                                }
+                                let mut subq = table(format!("{target_table} as {alias}"))
+                                    .select([match direction {
+                                        SortDirection::Asc => {
+                                            col(format!("{alias}.{column}")).min()
+                                        }
+                                        SortDirection::Desc => {
+                                            col(format!("{alias}.{column}")).max()
+                                        }
+                                    }])
+                                    .filter(
+                                        col(format!("{alias}.{fk}"))
+                                            .eq(col(format!("{parent_table}.{local_key}"))),
+                                    );
+                                if matches!(
+                                    rel_spec.kind,
+                                    RelationKind::MorphOne | RelationKind::MorphMany
+                                ) {
+                                    let mt = rel_spec.effective_morph_type();
+                                    subq = subq
+                                        .filter(col(format!("{alias}.{mt}")).eq(parent_morph));
+                                }
+                                if let Some(del_col) = target_del {
+                                    subq = subq.filter(col(format!("{alias}.{del_col}")).is_null());
+                                }
+                                query = match direction {
+                                    SortDirection::Asc => query.order_by(subq.asc()),
+                                    SortDirection::Desc => query.order_by(subq.desc()),
+                                };
+                            }
+                        }
+                        RelationKind::BelongsToMany | RelationKind::MorphToMany => {
+                            if !allow_joins {
+                                return Ok(None);
+                            }
+                            let local_key = rel_spec.effective_local_key(parent_pk);
+                            let owner_key = rel_spec.effective_owner_key(target.primary_key());
+                            let pivot_table = rel_spec.effective_pivot_table(
+                                parent_meta.model_name(),
+                                target.model_name(),
+                            );
+                            let foreign_pivot =
+                                rel_spec.effective_foreign_pivot_key(parent_meta.model_name());
+                            let related_pivot =
+                                rel_spec.effective_related_pivot_key(target.model_name());
+                            let p_alias = format!("__ob_p_{idx}");
+                            let t_alias = format!("__ob_t_{idx}");
+                            let agg_expr = match direction {
+                                SortDirection::Asc => col(format!("{t_alias}.{column}")).min(),
+                                SortDirection::Desc => col(format!("{t_alias}.{column}")).max(),
+                            };
+                            let mut derived = table(format!("{pivot_table} as {p_alias}"))
+                                .join(
+                                    format!("{target_table} as {t_alias}"),
+                                    col(format!("{t_alias}.{owner_key}"))
+                                        .eq(col(format!("{p_alias}.{related_pivot}"))),
+                                )
+                                .select((
+                                    col(format!("{p_alias}.{foreign_pivot}")).alias("__ob_fk"),
+                                    agg_expr.alias("__ob_val"),
+                                ))
+                                .group_by([format!("{p_alias}.{foreign_pivot}")]);
+                            if rel_spec.kind == RelationKind::MorphToMany {
+                                let mt = rel_spec.effective_morph_type();
+                                derived = derived
+                                    .filter(col(format!("{p_alias}.{mt}")).eq(parent_morph));
+                            }
+                            if let Some(del_col) = target_del {
+                                derived =
+                                    derived.filter(col(format!("{t_alias}.{del_col}")).is_null());
+                            }
+                            query = query.left_join(
+                                sub(derived, &alias),
+                                col(format!("{alias}.__ob_fk"))
+                                    .eq(col(format!("{parent_table}.{local_key}"))),
+                            );
+                            if is_postgres {
+                                query = apply_pg_nulls_smallest(
+                                    query,
+                                    &alias,
+                                    "__ob_val",
+                                    *direction,
+                                );
+                            }
+                            query = apply_directed_col_order(
+                                query,
+                                &format!("{alias}.__ob_val"),
+                                *direction,
+                            );
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                OrderByClause::RelationAggregate {
+                    relation,
+                    aggregate,
+                    column,
+                    direction,
+                } => {
+                    let rel_spec = parent_meta
+                        .relation_spec(relation)
+                        .expect("validated above");
+                    let target = models.get(&rel_spec.target).expect("validated above");
+                    let target_table = target.table_name();
+                    let target_del = target.soft_delete_column();
+                    let col_name = column.as_deref().unwrap_or("*");
+
+                    if !allow_joins {
+                        // Correlated subquery path for COUNT (never NULL, safe with scopes).
+                        if *aggregate != OrderByAggregate::Count && is_postgres {
+                            return Ok(None);
+                        }
+                        let (join_cond, morph_cond) = match rel_spec.kind {
+                            RelationKind::BelongsTo => {
+                                let fk = rel_spec.effective_belongs_to_fk();
+                                let owner_key = rel_spec.effective_owner_key(target.primary_key());
+                                (
+                                    col(format!("{alias}.{owner_key}"))
+                                        .eq(col(format!("{parent_table}.{fk}"))),
+                                    None,
+                                )
+                            }
+                            RelationKind::HasOne | RelationKind::HasMany => {
+                                let local_key = rel_spec.effective_local_key(parent_pk);
+                                let fk = rel_spec.effective_has_fk(parent_meta.model_name());
+                                (
+                                    col(format!("{alias}.{fk}"))
+                                        .eq(col(format!("{parent_table}.{local_key}"))),
+                                    None,
+                                )
+                            }
+                            RelationKind::MorphOne | RelationKind::MorphMany => {
+                                let local_key = rel_spec.effective_local_key(parent_pk);
+                                let fk = rel_spec.effective_morph_id();
+                                let mt = rel_spec.effective_morph_type();
+                                (
+                                    col(format!("{alias}.{fk}"))
+                                        .eq(col(format!("{parent_table}.{local_key}"))),
+                                    Some(col(format!("{alias}.{mt}")).eq(parent_morph)),
+                                )
+                            }
+                            _ => return Ok(None),
+                        };
+                        let agg_col = if col_name == "*" {
+                            col("*")
+                        } else {
+                            col(format!("{alias}.{col_name}"))
+                        };
+                        let agg_expr = build_agg_expr(agg_col, *aggregate);
+                        let mut subq = table(format!("{target_table} as {alias}"))
+                            .select([agg_expr])
+                            .filter(join_cond);
+                        if let Some(mc) = morph_cond {
+                            subq = subq.filter(mc);
+                        }
+                        if let Some(del_col) = target_del {
+                            subq = subq.filter(col(format!("{alias}.{del_col}")).is_null());
+                        }
+                        query = match direction {
+                            SortDirection::Asc => query.order_by(subq.asc()),
+                            SortDirection::Desc => query.order_by(subq.desc()),
+                        };
+                        continue;
+                    }
+
+                    // Grouped derived LEFT JOIN path (single grouped pass, 1:1 per parent key).
+                    match rel_spec.kind {
+                        RelationKind::BelongsTo
+                        | RelationKind::HasOne
+                        | RelationKind::HasMany
+                        | RelationKind::MorphOne
+                        | RelationKind::MorphMany => {
+                            let (group_col, parent_join_col, morph_cond) = match rel_spec.kind {
+                                RelationKind::BelongsTo => (
+                                    rel_spec.effective_owner_key(target.primary_key()).to_owned(),
+                                    rel_spec.effective_belongs_to_fk(),
+                                    None,
+                                ),
+                                RelationKind::HasOne | RelationKind::HasMany => (
+                                    rel_spec.effective_has_fk(parent_meta.model_name()),
+                                    rel_spec.effective_local_key(parent_pk).to_owned(),
+                                    None,
+                                ),
+                                RelationKind::MorphOne | RelationKind::MorphMany => {
+                                    let mt = rel_spec.effective_morph_type();
+                                    (
+                                        rel_spec.effective_morph_id(),
+                                        rel_spec.effective_local_key(parent_pk).to_owned(),
+                                        Some(col(&mt).eq(parent_morph)),
+                                    )
+                                }
+                                _ => unreachable!(),
+                            };
+                            let agg_expr = build_agg_expr(col(col_name), *aggregate);
+                            let mut derived = table(target_table)
+                                .select((
+                                    col(&group_col).alias("__ob_fk"),
+                                    agg_expr.alias("__ob_val"),
+                                ))
+                                .group_by([group_col.as_str()]);
+                            if let Some(mc) = morph_cond {
+                                derived = derived.filter(mc);
+                            }
+                            if let Some(del_col) = target_del {
+                                derived = derived.filter(col(del_col).is_null());
+                            }
+                            query = query.left_join(
+                                sub(derived, &alias),
+                                col(format!("{alias}.__ob_fk"))
+                                    .eq(col(format!("{parent_table}.{parent_join_col}"))),
+                            );
+                        }
+                        RelationKind::BelongsToMany | RelationKind::MorphToMany => {
+                            let local_key = rel_spec.effective_local_key(parent_pk);
+                            let owner_key = rel_spec.effective_owner_key(target.primary_key());
+                            let pivot_table = rel_spec.effective_pivot_table(
+                                parent_meta.model_name(),
+                                target.model_name(),
+                            );
+                            let foreign_pivot =
+                                rel_spec.effective_foreign_pivot_key(parent_meta.model_name());
+                            let related_pivot =
+                                rel_spec.effective_related_pivot_key(target.model_name());
+                            let p_alias = format!("__ob_p_{idx}");
+                            let t_alias = format!("__ob_t_{idx}");
+                            let agg_col = if col_name == "*" {
+                                col("*")
+                            } else {
+                                col(format!("{t_alias}.{col_name}"))
+                            };
+                            let agg_expr = build_agg_expr(agg_col, *aggregate);
+                            let mut derived = table(format!("{pivot_table} as {p_alias}"))
+                                .join(
+                                    format!("{target_table} as {t_alias}"),
+                                    col(format!("{t_alias}.{owner_key}"))
+                                        .eq(col(format!("{p_alias}.{related_pivot}"))),
+                                )
+                                .select((
+                                    col(format!("{p_alias}.{foreign_pivot}")).alias("__ob_fk"),
+                                    agg_expr.alias("__ob_val"),
+                                ))
+                                .group_by([format!("{p_alias}.{foreign_pivot}")]);
+                            if rel_spec.kind == RelationKind::MorphToMany {
+                                let mt = rel_spec.effective_morph_type();
+                                derived = derived
+                                    .filter(col(format!("{p_alias}.{mt}")).eq(parent_morph));
+                            }
+                            if let Some(del_col) = target_del {
+                                derived =
+                                    derived.filter(col(format!("{t_alias}.{del_col}")).is_null());
+                            }
+                            query = query.left_join(
+                                sub(derived, &alias),
+                                col(format!("{alias}.__ob_fk"))
+                                    .eq(col(format!("{parent_table}.{local_key}"))),
+                            );
+                        }
+                        _ => return Ok(None),
+                    }
+
+                    if *aggregate == OrderByAggregate::Count {
+                        // Parents with zero related rows have NULL from LEFT JOIN -> treat as 0.
+                        let quoted_expr = match driver {
+                            Some(Driver::MySql | Driver::MariaDb) => {
+                                format!("COALESCE(`{alias}`.`__ob_val`, 0)")
+                            }
+                            _ => format!("COALESCE(\"{alias}\".\"__ob_val\", 0)"),
+                        };
+                        let raw = Raw::__verbatim(AssertSqlSafe(quoted_expr).into_sql_str());
+                        query = match direction {
+                            SortDirection::Asc => query.order_by(raw.asc()),
+                            SortDirection::Desc => query.order_by(raw.desc()),
+                        };
+                    } else {
+                        if is_postgres {
+                            query = apply_pg_nulls_smallest(query, &alias, "__ob_val", *direction);
+                        }
+                        query = apply_directed_col_order(
+                            query,
+                            &format!("{alias}.__ob_val"),
+                            *direction,
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok(Some(query))
+    }
+
     /// Computes batched relation column and aggregate (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`)
     /// sort keys across all 11 relation kinds (respecting soft deletes) and applies a stable
     /// multi-key sort to `objects`.
@@ -166,8 +687,36 @@ impl OrderByHandler {
         clauses: &[OrderByClause],
         models: &ModelRegistry,
     ) -> Result<()> {
+        Self::sort_objects_by_relations_with_limit(
+            objects,
+            parent_model,
+            clauses,
+            models,
+            Some(DEFAULT_MAX_IN_MEMORY_ORDER_BY_ROWS),
+        )
+        .await
+    }
+
+    /// Variant of [`Self::sort_objects_by_relations`] enforcing an optional maximum row cap
+    /// (`max_rows`) to guard against unbounded memory growth on unpushable fallback sorts.
+    #[cfg(feature = "database")]
+    pub async fn sort_objects_by_relations_with_limit(
+        objects: &mut Vec<Arc<dyn GraphQLObject>>,
+        parent_model: &str,
+        clauses: &[OrderByClause],
+        models: &ModelRegistry,
+        max_rows: Option<usize>,
+    ) -> Result<()> {
         if objects.is_empty() || clauses.is_empty() {
             return Ok(());
+        }
+        if let Some(cap) = max_rows
+            && objects.len() > cap
+        {
+            return Err(MeridiasBeaconError::Execution(format!(
+                "In-memory @orderBy relation fallback on `{parent_model}` refused to sort {} rows (limit: {cap}).",
+                objects.len()
+            )));
         }
 
         let needs_relations = Self::has_relation_clauses(clauses);
@@ -843,5 +1392,53 @@ fn relation_aggregate_sort_key(
             }
             best.unwrap_or(SortKey::Null)
         }
+    }
+}
+
+#[cfg(feature = "database")]
+fn is_safe_sql_ident(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .split('.')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+}
+
+#[cfg(feature = "database")]
+fn apply_directed_col_order<M>(
+    query: Builder<M>,
+    column: &str,
+    direction: SortDirection,
+) -> Builder<M> {
+    match direction {
+        SortDirection::Asc => query.order_by(col(column).asc()),
+        SortDirection::Desc => query.order_by(col(column).desc()),
+    }
+}
+
+#[cfg(feature = "database")]
+fn apply_pg_nulls_smallest<M>(
+    query: Builder<M>,
+    alias: &str,
+    column: &str,
+    direction: SortDirection,
+) -> Builder<M> {
+    // Match SQLite/MySQL/in-memory `cmp_sort_key` semantics: NULL sorts smallest
+    // (NULLS FIRST in ASC, NULLS LAST in DESC).
+    let sql = format!("CASE WHEN \"{alias}\".\"{column}\" IS NULL THEN 0 ELSE 1 END");
+    let raw = Raw::__verbatim(AssertSqlSafe(sql).into_sql_str());
+    match direction {
+        SortDirection::Asc => query.order_by(raw.asc()),
+        SortDirection::Desc => query.order_by(raw.desc()),
+    }
+}
+
+#[cfg(feature = "database")]
+fn build_agg_expr(expr: laravel::db::Expr, aggregate: OrderByAggregate) -> laravel::db::Expr {
+    match aggregate {
+        OrderByAggregate::Count => expr.count(),
+        OrderByAggregate::Sum => expr.sum(),
+        OrderByAggregate::Avg => expr.avg(),
+        OrderByAggregate::Min => expr.min(),
+        OrderByAggregate::Max => expr.max(),
     }
 }

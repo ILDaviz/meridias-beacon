@@ -460,6 +460,38 @@ pub trait ErasedModel: Send + Sync + fmt::Debug {
         spec: &QuerySpec,
     ) -> Result<Vec<Arc<dyn GraphQLObject>>>;
 
+    /// Batch-fetches a per-parent sliced window (`offset`, `limit`) for all `partition_values`
+    /// in a single SQL query using `ROW_NUMBER() OVER (PARTITION BY partition_col ORDER BY ...)`.
+    ///
+    /// When `include_totals` is `true`, the same window query also computes
+    /// `COUNT(*) OVER (PARTITION BY partition_col)` so per-parent totals are returned alongside
+    /// the sliced rows without issuing a second `GROUP BY` query.
+    ///
+    /// Returns `Ok(None)` when the model/query cannot be pushed down (e.g. relation `@orderBy`),
+    /// allowing [`super::PaginatedModelsLoader`] to fall back cleanly.
+    async fn fetch_partitioned_page(
+        &self,
+        _partition_col: &str,
+        _partition_values: &[JsonValue],
+        _spec: &QuerySpec,
+        _offset: usize,
+        _limit: usize,
+        _include_totals: bool,
+    ) -> Result<Option<(Vec<Arc<dyn GraphQLObject>>, std::collections::HashMap<String, u64>)>> {
+        Ok(None)
+    }
+
+    /// Batch-fetches per-parent `COUNT(*)` totals for `partition_col IN (partition_values)`
+    /// honoring all filters, scopes, soft deletes, and `@whereConditions` in `spec`.
+    async fn fetch_partitioned_counts(
+        &self,
+        _partition_col: &str,
+        _partition_values: &[JsonValue],
+        _spec: &QuerySpec,
+    ) -> Result<Option<std::collections::HashMap<String, u64>>> {
+        Ok(None)
+    }
+
     /// Executes a paginated query (`PAGINATOR`, `SIMPLE`, or `CONNECTION`), honoring `first: 0`
     /// zero-per-page fast paths without fetching rows.
     async fn fetch_paginated(

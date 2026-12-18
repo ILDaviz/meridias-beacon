@@ -238,6 +238,7 @@ fn handler_enforces_column_allowlists_and_provider_config() {
         .where_conditions(allowed_cfg.clone())
         .order_by(OrderByConfig {
             most_recent_column: "published_at".to_owned(),
+            ..Default::default()
         })
         .register_where_operator(Arc::new(CustomContainsOperator))
         .register_where_conditions_handler("custom_scope", |node: WhereConditionNode, _cfg| {

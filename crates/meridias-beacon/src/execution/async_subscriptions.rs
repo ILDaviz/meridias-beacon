@@ -290,6 +290,7 @@ pub(crate) fn schedule_deferred_specs(
                             variables: &variables_owned,
                             introspection_root_fields: &empty_intro,
                             context: &context_owned,
+                            auth_cache: None,
                             path: &path_owned,
                             error_pool: &error_pool,
                             cache_control: None,
@@ -381,6 +382,7 @@ pub(crate) fn schedule_deferred_specs(
                                 variables: &variables_owned,
                                 introspection_root_fields: &empty_intro,
                                 context: &context_owned,
+                                auth_cache: None,
                                 path: &path_owned,
                                 error_pool: &error_pool,
                                 cache_control: None,
@@ -485,6 +487,7 @@ pub async fn execute_queued_async_mutation(
         &parent_value,
         &args_map,
         context.as_ref(),
+        None,
     )
     .await?;
 
@@ -510,6 +513,7 @@ pub async fn execute_queued_async_mutation(
 
     execute_resolved_field_pipeline(FieldPipelineParams {
         schema,
+        doc: None,
         parent_selection_ty: &rt_named,
         runtime_type: &job.parent_type,
         field: &field_node,
@@ -519,6 +523,7 @@ pub async fn execute_queued_async_mutation(
         args: args_map,
         query_auth: pre_auth.query_auth,
         pre_auth_user: pre_auth.auth_user.as_ref(),
+        auth_cache: None,
         context: worker_context,
         field_path: &path,
         #[cfg(feature = "database")]
@@ -694,6 +699,7 @@ pub(crate) async fn execute_subscription_handshake(
             &ResolvedValue::Map(BTreeMap::new()),
             &args,
             context.as_ref(),
+            None,
         )
         .await
         {
@@ -783,5 +789,5 @@ pub async fn execute_subscription_broadcast(
         Some(&broadcast_root),
     )
     .await;
-    Ok(response.into_single().to_json())
+    Ok(response.into_single().into_json())
 }

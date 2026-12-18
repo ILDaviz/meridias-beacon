@@ -222,6 +222,7 @@ async fn schema_builder_applies_pagination_manipulator_to_roots_and_relations() 
         pagination: PaginationConfig {
             default_count: Some(10),
             max_count: Some(25),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -637,6 +638,7 @@ mod db_tests {
                         .pagination(PaginationConfig {
                             default_count: Some(3),
                             max_count: Some(10),
+                            ..Default::default()
                         })
                         // Register clean non-morph HasManyThrough target on P6iUser
                         .register_relation::<P6iUser>(

@@ -65,13 +65,28 @@ pub fn apply_trashed_filter<M>(
     soft_delete_column: Option<&str>,
     mode: TrashedMode,
 ) -> Builder<M> {
+    apply_trashed_filter_qualified(query, None, soft_delete_column, mode)
+}
+
+/// Applies [`TrashedMode`] filtering onto `query`, optionally qualifying the soft-delete column
+/// with `table_name` so `LEFT JOIN`s never cause ambiguous column references.
+pub(crate) fn apply_trashed_filter_qualified<M>(
+    query: Builder<M>,
+    table_name: Option<&str>,
+    soft_delete_column: Option<&str>,
+    mode: TrashedMode,
+) -> Builder<M> {
     let Some(deleted_col) = soft_delete_column else {
         return query;
     };
+    let qualified = match table_name {
+        Some(tbl) if !deleted_col.contains('.') => std::borrow::Cow::Owned(format!("{tbl}.{deleted_col}")),
+        _ => std::borrow::Cow::Borrowed(deleted_col),
+    };
     match mode {
-        TrashedMode::Without => query.filter(col(deleted_col).is_null()),
+        TrashedMode::Without => query.filter(col(qualified.as_ref()).is_null()),
         TrashedMode::With => query,
-        TrashedMode::Only => query.filter(col(deleted_col).is_not_null()),
+        TrashedMode::Only => query.filter(col(qualified.as_ref()).is_not_null()),
     }
 }
 

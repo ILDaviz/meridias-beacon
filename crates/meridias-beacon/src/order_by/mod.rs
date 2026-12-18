@@ -5,7 +5,7 @@ pub mod handler;
 pub mod manipulator;
 pub mod types;
 
-pub use handler::OrderByHandler;
+pub use handler::{DEFAULT_MAX_IN_MEMORY_ORDER_BY_ROWS, OrderByHandler};
 pub use manipulator::OrderByManipulator;
 pub use types::{
     OrderByAggregate, OrderByClause, OrderByDirectiveConfig, OrderByMetadata,

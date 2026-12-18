@@ -94,6 +94,14 @@ enum PaginationType {
     CONNECTION
 }
 
+"Relay connection cursor strategy (`OFFSET` default, `KEYSET` opt-in for O(log N) deep pagination)."
+enum CursorMode {
+    "Traditional 0-based offset cursors (`OFFSET N`)."
+    OFFSET
+    "Keyset / seek cursors encoding `(order_columns..., pk)` tuples without `OFFSET`."
+    KEYSET
+}
+
 "Map a GraphQL object type to a Rust model struct."
 directive @model(
     "The Rust model name (exact match) if different from the GraphQL type name."
@@ -469,6 +477,8 @@ directive @paginate(
     maxCount: Int
     "Optional custom edge type name for `CONNECTION` pagination."
     edgeType: String
+    "Optional Relay cursor strategy (`OFFSET` default, `KEYSET` opt-in)."
+    cursorMode: CursorMode
 ) on FIELD_DEFINITION
 
 "Resolve a `BelongsTo` relation with anti-N+1 batch loading."

@@ -19,7 +19,7 @@ use crate::orm::{
     ScopeInvocation, SimpleModelsLoader, extract_query_spec_with_context, normalize_auth_user_id,
     resolve_where_conditions_into_spec,
 };
-use crate::pagination::{PaginationArgs, PaginationType};
+use crate::pagination::{CursorMode, PaginationArgs, PaginationType};
 use crate::where_conditions::{HasCondition, WhereConditionNode};
 
 use super::arguments::{ArgumentSet, ArgumentSetFactory};
@@ -262,52 +262,155 @@ fn sanitize_connection_args<'a>(
 
 /// Returns `true` when the GraphQL field selection set requires an exact `COUNT(*)` query.
 ///
-/// Conservatively returns `true` whenever a named fragment spread is present so fragment-selected
-/// `total`/`paginatorInfo` fields are never missed.
-fn selection_needs_total(pag_type: PaginationType, field: &Field) -> bool {
+/// Inspects direct selections, aliases, inline fragments, and named fragment spreads while
+/// evaluating `@skip` / `@include` directives against `variables`. Only `total` and `lastPage`
+/// on `paginatorInfo` (`PAGINATOR`) or `pageInfo` (`CONNECTION`) require a `COUNT(*)` query;
+/// `hasMorePages` / `hasNextPage` and page bounds are computed via `LIMIT (first + 1)`.
+fn selection_needs_total(
+    pag_type: PaginationType,
+    doc: Option<&Valid<ExecutableDocument>>,
+    field: &Field,
+    variables: &JsonMap<String, JsonValue>,
+) -> bool {
+    let mut visited = std::collections::HashSet::new();
     match pag_type {
         PaginationType::Simple => false,
-        PaginationType::Paginator => selection_set_mentions(&field.selection_set, &["paginatorInfo"]),
-        PaginationType::Connection => selection_set_connection_needs_total(&field.selection_set),
+        PaginationType::Paginator => selection_set_wrapper_needs_total(
+            doc,
+            &field.selection_set,
+            "paginatorInfo",
+            variables,
+            &mut visited,
+        ),
+        PaginationType::Connection => selection_set_wrapper_needs_total(
+            doc,
+            &field.selection_set,
+            "pageInfo",
+            variables,
+            &mut visited,
+        ),
     }
 }
 
-fn selection_set_mentions(set: &SelectionSet, names: &[&str]) -> bool {
+fn selection_set_mentions<'doc>(
+    doc: Option<&'doc Valid<ExecutableDocument>>,
+    set: &'doc SelectionSet,
+    names: &[&str],
+    variables: &JsonMap<String, JsonValue>,
+    visited: &mut std::collections::HashSet<&'doc str>,
+) -> bool {
     use apollo_compiler::executable::Selection;
     for sel in &set.selections {
         match sel {
             Selection::Field(f) => {
+                if !super::executor::should_include(&f.directives, variables) {
+                    continue;
+                }
                 if names.iter().any(|n| f.name == *n) {
                     return true;
                 }
             }
             Selection::InlineFragment(inline) => {
-                if selection_set_mentions(&inline.selection_set, names) {
+                if !super::executor::should_include(&inline.directives, variables) {
+                    continue;
+                }
+                if selection_set_mentions(doc, &inline.selection_set, names, variables, visited) {
                     return true;
                 }
             }
-            Selection::FragmentSpread(_) => return true,
+            Selection::FragmentSpread(spread) => {
+                if !super::executor::should_include(&spread.directives, variables) {
+                    continue;
+                }
+                let Some(doc_ref) = doc else {
+                    return true;
+                };
+                let frag_name = spread.fragment_name.as_str();
+                if let Some(frag) = doc_ref.fragments.get(frag_name)
+                    && visited.insert(frag_name)
+                {
+                    let found = selection_set_mentions(
+                        doc,
+                        &frag.selection_set,
+                        names,
+                        variables,
+                        visited,
+                    );
+                    visited.remove(frag_name);
+                    if found {
+                        return true;
+                    }
+                }
+            }
         }
     }
     false
 }
 
-fn selection_set_connection_needs_total(set: &SelectionSet) -> bool {
+fn selection_set_wrapper_needs_total<'doc>(
+    doc: Option<&'doc Valid<ExecutableDocument>>,
+    set: &'doc SelectionSet,
+    info_field_name: &str,
+    variables: &JsonMap<String, JsonValue>,
+    visited: &mut std::collections::HashSet<&'doc str>,
+) -> bool {
     use apollo_compiler::executable::Selection;
     for sel in &set.selections {
         match sel {
-            Selection::Field(f) if f.name == "pageInfo" => {
-                if selection_set_mentions(&f.selection_set, &["total", "lastPage"]) {
+            Selection::Field(f) if f.name == info_field_name => {
+                if !super::executor::should_include(&f.directives, variables) {
+                    continue;
+                }
+                let mut inner_visited = std::collections::HashSet::new();
+                if selection_set_mentions(
+                    doc,
+                    &f.selection_set,
+                    &["total", "lastPage"],
+                    variables,
+                    &mut inner_visited,
+                ) {
                     return true;
                 }
             }
             Selection::Field(_) => {}
             Selection::InlineFragment(inline) => {
-                if selection_set_connection_needs_total(&inline.selection_set) {
+                if !super::executor::should_include(&inline.directives, variables) {
+                    continue;
+                }
+                if selection_set_wrapper_needs_total(
+                    doc,
+                    &inline.selection_set,
+                    info_field_name,
+                    variables,
+                    visited,
+                ) {
                     return true;
                 }
             }
-            Selection::FragmentSpread(_) => return true,
+            Selection::FragmentSpread(spread) => {
+                if !super::executor::should_include(&spread.directives, variables) {
+                    continue;
+                }
+                let Some(doc_ref) = doc else {
+                    return true;
+                };
+                let frag_name = spread.fragment_name.as_str();
+                if let Some(frag) = doc_ref.fragments.get(frag_name)
+                    && visited.insert(frag_name)
+                {
+                    let found = selection_set_wrapper_needs_total(
+                        doc,
+                        &frag.selection_set,
+                        info_field_name,
+                        variables,
+                        visited,
+                    );
+                    visited.remove(frag_name);
+                    if found {
+                        return true;
+                    }
+                }
+            }
         }
     }
     false
@@ -315,12 +418,15 @@ fn selection_set_connection_needs_total(set: &SelectionSet) -> bool {
 
 /// Resolves a root `@paginate` query field (`PAGINATOR`, `SIMPLE`, `CONNECTION`,
 /// `first: 0`, `after`/`before`/`last`, `defaultCount`/`maxCount`, or custom `builder: "..."`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_paginate_directive(
     schema: &ExecutableSchema,
+    doc: Option<&Valid<ExecutableDocument>>,
     field: &Field,
     paginate_dir: &Directive,
     argument_set: &ArgumentSet,
     args: &ArgumentMap,
+    variables: &JsonMap<String, JsonValue>,
     query_auth: Option<&QueryAuthContext>,
     context: &dyn GraphQLContext,
 ) -> Result<ResolvedValue> {
@@ -330,16 +436,22 @@ pub(crate) async fn resolve_paginate_directive(
     };
     let directive_default = directive_usize_arg(paginate_dir, "defaultCount");
     let directive_max = directive_usize_arg(paginate_dir, "maxCount");
+    let directive_cursor_mode = super::schema::directive_enum_or_string_arg(paginate_dir, "cursorMode")
+        .map(|raw| CursorMode::from_graphql_name(&raw))
+        .transpose()?;
     let pag_cfg = schema.effective_pagination();
     let effective_args = sanitize_connection_args(pag_type, field, args);
-    let pag_args = PaginationArgs::from_args(
+    let mut pag_args = PaginationArgs::from_args(
         pag_type,
         effective_args.as_ref(),
         directive_default,
         directive_max,
         &pag_cfg,
     )?
-    .with_needs_total(selection_needs_total(pag_type, field));
+    .with_needs_total(selection_needs_total(pag_type, doc, field, variables));
+    if let Some(mode) = directive_cursor_mode {
+        pag_args = pag_args.with_cursor_mode(mode);
+    }
 
     if let Some(builder_name) = directive_string_arg(paginate_dir, "builder") {
         let builder_fn = schema
@@ -444,7 +556,11 @@ fn build_batch_key(
     args: &ArgumentMap,
     loader_tag: &str,
 ) -> BatchKey {
-    let canonical_args = serde_json::to_string(args).unwrap_or_default();
+    let canonical_args = if args.is_empty() {
+        "{}".to_owned()
+    } else {
+        serde_json::to_string(args).unwrap_or_default()
+    };
     BatchKey::new(
         parent_type,
         field_name,
@@ -456,6 +572,7 @@ fn build_batch_key(
 
 struct RelationLoaderParams<'a> {
     schema: &'a ExecutableSchema,
+    doc: Option<&'a Valid<ExecutableDocument>>,
     graphql_parent_type: &'a str,
     parent_model_name: &'a str,
     field: &'a Field,
@@ -463,11 +580,13 @@ struct RelationLoaderParams<'a> {
     kind: RelationKind,
     argument_set: &'a ArgumentSet,
     args: &'a ArgumentMap,
+    variables: &'a JsonMap<String, JsonValue>,
     query_auth: Option<&'a QueryAuthContext>,
 }
 
 pub(crate) struct RelationResolveParams<'a> {
     pub(crate) schema: &'a ExecutableSchema,
+    pub(crate) doc: Option<&'a Valid<ExecutableDocument>>,
     pub(crate) graphql_parent_type: &'a str,
     pub(crate) field: &'a Field,
     pub(crate) rel_dir: &'a Directive,
@@ -475,6 +594,7 @@ pub(crate) struct RelationResolveParams<'a> {
     pub(crate) parent: &'a ResolvedValue,
     pub(crate) argument_set: &'a ArgumentSet,
     pub(crate) args: &'a ArgumentMap,
+    pub(crate) variables: &'a JsonMap<String, JsonValue>,
     pub(crate) batch_registry: Option<&'a BatchLoaderRegistry>,
     pub(crate) query_auth: Option<&'a QueryAuthContext>,
 }
@@ -531,14 +651,13 @@ async fn dispatch_relation_loader(
             dispatch.loader_tag,
         );
         let batch_loader = reg.instance(key, || dispatch.loader);
-        let loaded = batch_loader
-            .load_one(
+        batch_loader
+            .load_one_resolved(
                 Arc::clone(dispatch.parent_obj),
                 dispatch.parent_pk,
                 dispatch.schema.models(),
             )
-            .await?;
-        Ok(loaded.into_resolved_value())
+            .await
     } else {
         let mut results = dispatch
             .loader
@@ -573,6 +692,7 @@ fn build_relation_loader(
 ) -> Result<(String, Arc<dyn ModelsLoader>, String)> {
     let RelationLoaderParams {
         schema,
+        doc,
         graphql_parent_type,
         parent_model_name,
         field,
@@ -580,6 +700,7 @@ fn build_relation_loader(
         kind,
         argument_set,
         args,
+        variables,
         query_auth,
     } = params;
     let relation_name =
@@ -611,7 +732,13 @@ fn build_relation_loader(
             directive_default,
             directive_max,
             &pag_cfg,
-        )?;
+        )?
+        .with_needs_total(selection_needs_total(
+            pag_type,
+            doc,
+            field,
+            variables,
+        ));
         let loader: Arc<dyn ModelsLoader> = Arc::new(PaginatedModelsLoader::new(
             parent_model_name,
             spec,
@@ -664,6 +791,7 @@ pub(crate) async fn resolve_relation_directive(
 ) -> Result<ResolvedValue> {
     let RelationResolveParams {
         schema,
+        doc,
         graphql_parent_type,
         field,
         rel_dir,
@@ -671,6 +799,7 @@ pub(crate) async fn resolve_relation_directive(
         parent,
         argument_set,
         args,
+        variables,
         batch_registry,
         query_auth,
     } = params;
@@ -684,8 +813,42 @@ pub(crate) async fn resolve_relation_directive(
     let (parent_model_name, parent_pk) =
         resolve_parent_model_and_pk(schema, graphql_parent_type, parent_obj.as_ref());
 
+    let relation_name =
+        directive_string_arg(rel_dir, "relation").unwrap_or_else(|| field.name.as_str().to_owned());
+
+    if let Some(preloaded) =
+        try_preloaded_relation(parent_obj.as_ref(), &relation_name, field, rel_dir, args)
+    {
+        return Ok(preloaded);
+    }
+
+    // Fast path: reuse an already-primed cohort batch loader without rebuilding `QuerySpec`
+    // and `ModelsLoader` on every row in the list.
+    if let Some(reg) = batch_registry {
+        let pag_type_opt = super::schema::directive_enum_or_string_arg(rel_dir, "type")
+            .map(|raw| PaginationType::from_graphql_name(&raw))
+            .transpose()?;
+        let loader_tag = match pag_type_opt {
+            Some(pt) => format!("paginated:{}", pt.as_graphql_name()),
+            None => "simple".to_owned(),
+        };
+        let key = build_batch_key(
+            graphql_parent_type,
+            field.response_key().as_str(),
+            &relation_name,
+            args,
+            &loader_tag,
+        );
+        if let Some(existing) = reg.get(&key) {
+            return existing
+                .load_one_resolved(Arc::clone(parent_obj), parent_pk, schema.models())
+                .await;
+        }
+    }
+
     let (relation_name, loader, loader_tag) = build_relation_loader(RelationLoaderParams {
         schema,
+        doc,
         graphql_parent_type,
         parent_model_name: &parent_model_name,
         field,
@@ -693,14 +856,9 @@ pub(crate) async fn resolve_relation_directive(
         kind,
         argument_set,
         args,
+        variables,
         query_auth,
     })?;
-
-    if let Some(preloaded) =
-        try_preloaded_relation(parent_obj.as_ref(), &relation_name, field, rel_dir, args)
-    {
-        return Ok(preloaded);
-    }
 
     dispatch_relation_loader(
         RelationLoaderDispatch {
@@ -745,6 +903,21 @@ pub(crate) async fn resolve_relation_count_directive(
 
     let (parent_model_name, parent_pk) =
         resolve_parent_model_and_pk(schema, graphql_parent_type, parent_obj.as_ref());
+    if let Some(reg) = batch_registry {
+        let key = build_batch_key(
+            graphql_parent_type,
+            field.response_key().as_str(),
+            relation_name,
+            args,
+            "count",
+        );
+        if let Some(existing) = reg.get(&key) {
+            let loaded = existing
+                .load_one(Arc::clone(parent_obj), parent_pk, schema.models())
+                .await?;
+            return Ok(loaded.into_resolved_value());
+        }
+    }
     let spec = resolve_named_relation_spec(schema.models(), &parent_model_name, relation_name)?;
     let target_model = schema.models().get(&spec.target);
     let query_spec = build_query_spec_with_auth(
@@ -805,6 +978,22 @@ pub(crate) async fn resolve_relation_aggregate_directive(
 
     let (parent_model_name, parent_pk) =
         resolve_parent_model_and_pk(schema, graphql_parent_type, parent_obj.as_ref());
+    let loader_tag = format!("aggregate:{function:?}:{column}");
+    if let Some(reg) = batch_registry {
+        let key = build_batch_key(
+            graphql_parent_type,
+            field.response_key().as_str(),
+            relation_name,
+            args,
+            &loader_tag,
+        );
+        if let Some(existing) = reg.get(&key) {
+            let loaded = existing
+                .load_one(Arc::clone(parent_obj), parent_pk, schema.models())
+                .await?;
+            return Ok(loaded.into_resolved_value());
+        }
+    }
     let spec = resolve_named_relation_spec(schema.models(), &parent_model_name, relation_name)?;
     let target_model = schema.models().get(&spec.target);
     let query_spec = build_query_spec_with_auth(
@@ -824,7 +1013,6 @@ pub(crate) async fn resolve_relation_aggregate_directive(
         column,
         query_spec,
     ));
-    let loader_tag = format!("aggregate:{function:?}:{column}");
 
     dispatch_relation_loader(
         RelationLoaderDispatch {
@@ -1063,6 +1251,52 @@ pub(crate) fn prime_selection_cohorts_for_value<'a>(
     })
 }
 
+/// Fast O(fields) check returning `true` when `selection_set` contains any field with
+/// `@count`, `@aggregate`, a relation directive, or a nested selection set that could require
+/// cohort batch priming. Leaf-only object selections (e.g. `author { id name }`) return `false`.
+pub(crate) fn selection_set_may_need_priming(
+    doc: &Valid<ExecutableDocument>,
+    selection_set: &SelectionSet,
+) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    selection_set_may_need_priming_inner(doc, selection_set, &mut visited)
+}
+
+fn selection_set_may_need_priming_inner<'doc>(
+    doc: &'doc Valid<ExecutableDocument>,
+    selection_set: &'doc SelectionSet,
+    visited: &mut std::collections::HashSet<&'doc str>,
+) -> bool {
+    use apollo_compiler::executable::Selection;
+    for sel in &selection_set.selections {
+        match sel {
+            Selection::Field(f) => {
+                if !f.selection_set.selections.is_empty()
+                    || f.definition.directives.has("count")
+                    || f.definition.directives.has("aggregate")
+                    || find_relation_directive(&f.definition.directives).is_some()
+                {
+                    return true;
+                }
+            }
+            Selection::InlineFragment(inline) => {
+                if selection_set_may_need_priming_inner(doc, &inline.selection_set, visited) {
+                    return true;
+                }
+            }
+            Selection::FragmentSpread(spread) => {
+                if visited.insert(spread.fragment_name.as_str())
+                    && let Some(frag) = doc.fragments.get(&spread.fragment_name)
+                    && selection_set_may_need_priming_inner(doc, &frag.selection_set, visited)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn prime_object_cohort<'a>(
     schema: &'a ExecutableSchema,
     doc: &'a Valid<ExecutableDocument>,
@@ -1073,9 +1307,14 @@ fn prime_object_cohort<'a>(
     batch_registry: &'a BatchLoaderRegistry,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
     Box::pin(async move {
-        if parents.is_empty() || selection_set.selections.is_empty() {
+        if parents.is_empty()
+            || selection_set.selections.is_empty()
+            || !selection_set_may_need_priming(doc, selection_set)
+        {
             return Ok(());
         }
+
+        let selection_ptr = std::ptr::from_ref(selection_set) as usize;
 
         // Group parents by their concrete GraphQL runtime type name (handles interfaces/unions cleanly).
         let is_concrete_object = matches!(
@@ -1093,7 +1332,24 @@ fn prime_object_cohort<'a>(
             }
         }
 
-        for (graphql_ty, cohort_parents) in by_runtime_type {
+        for (graphql_ty, all_cohort_parents) in by_runtime_type {
+            let cohort_model_name =
+                resolve_object_model_name(schema, &graphql_ty, all_cohort_parents[0].as_ref());
+            let cohort_pk = schema
+                .models()
+                .get(&cohort_model_name)
+                .map(|m| m.primary_key())
+                .unwrap_or("id");
+            let cohort_parents = batch_registry.filter_unprimed_cohort(
+                selection_ptr,
+                &graphql_ty,
+                &all_cohort_parents,
+                cohort_pk,
+            );
+            if cohort_parents.is_empty() {
+                continue;
+            }
+
             let mut fields = Vec::new();
             collect_fields(
                 schema.schema(),
@@ -1108,6 +1364,10 @@ fn prime_object_cohort<'a>(
                 .into_iter()
                 .filter(|sub_field| {
                     sub_field.name != "__typename"
+                        && (!sub_field.selection_set.selections.is_empty()
+                            || sub_field.definition.directives.has("count")
+                            || sub_field.definition.directives.has("aggregate")
+                            || find_relation_directive(&sub_field.definition.directives).is_some())
                         && is_field_visible(schema, sub_field)
                         && !sub_field.definition.directives.has("mock")
                 })
@@ -1291,6 +1551,7 @@ fn prime_object_cohort<'a>(
                             let (rel_name, loader, loader_tag) =
                                 build_relation_loader(RelationLoaderParams {
                                     schema,
+                                    doc: Some(doc),
                                     graphql_parent_type: graphql_ty,
                                     parent_model_name: &parent_model_name,
                                     field: sub_field,
@@ -1298,6 +1559,7 @@ fn prime_object_cohort<'a>(
                                     kind,
                                     argument_set: &arg_set,
                                     args: &args,
+                                    variables,
                                     query_auth: None,
                                 })?;
 
@@ -1424,6 +1686,12 @@ fn prime_object_cohort<'a>(
                 .collect();
 
             super::concurrency::try_join_all_bounded(sub_tasks, 1).await?;
+            batch_registry.mark_cohort_primed(
+                selection_ptr,
+                &graphql_ty,
+                &cohort_parents,
+                cohort_pk,
+            );
         }
 
         Ok(())

@@ -9,6 +9,47 @@ use crate::error::{MeridiasBeaconError, Result};
 
 use super::cursor::Cursor;
 
+/// Relay cursor strategy for `PaginationType::Connection`.
+///
+/// - [`Self::Offset`] (default): encodes 0-based numeric offsets (`OFFSET N`), preserving
+///   100% compatibility with arbitrary page jumps and existing Lighthouse cursors.
+/// - [`Self::Keyset`] (opt-in): encodes deterministic `(order_columns..., primary_key)` tuples
+///   so forward and backward traversal executes in `O(log N)` with `WHERE` keyset bounds and
+///   zero `OFFSET` scan degradation on large tables.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum CursorMode {
+    /// Traditional 0-based offset cursor (`OFFSET N`, default).
+    #[default]
+    Offset,
+    /// Opt-in keyset / seek cursor (`(order_cols..., pk)` comparison without `OFFSET`).
+    Keyset,
+}
+
+impl CursorMode {
+    /// Parses a GraphQL or config cursor mode string (`OFFSET` or `KEYSET`).
+    pub fn from_graphql_name(name: &str) -> Result<Self> {
+        match name.trim().to_ascii_uppercase().as_str() {
+            "OFFSET" => Ok(Self::Offset),
+            "KEYSET" => Ok(Self::Keyset),
+            other => Err(MeridiasBeaconError::directive(format!(
+                "Unknown CursorMode `{other}`; expected OFFSET or KEYSET."
+            ))),
+        }
+    }
+
+    /// Returns the GraphQL enum name (`"OFFSET"` or `"KEYSET"`).
+    #[must_use]
+    pub const fn as_graphql_name(self) -> &'static str {
+        match self {
+            Self::Offset => "OFFSET",
+            Self::Keyset => "KEYSET",
+        }
+    }
+}
+
 /// GraphQL pagination strategy matching `nuwave/lighthouse`'s `PaginationType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PaginationType {
@@ -82,6 +123,8 @@ pub struct PaginationArgs {
     /// Whether the caller's GraphQL selection set requires an exact `COUNT(*)` query
     /// (e.g. `paginatorInfo` or `pageInfo { total / lastPage }`). Defaults to `true`.
     pub needs_total: bool,
+    /// Cursor mode for `PaginationType::Connection` (`Offset` default, `Keyset` opt-in).
+    pub cursor_mode: CursorMode,
 }
 
 impl PaginationArgs {
@@ -98,6 +141,7 @@ impl PaginationArgs {
             default_count: None,
             max_count: None,
             needs_total: true,
+            cursor_mode: CursorMode::Offset,
         }
     }
 
@@ -119,6 +163,7 @@ impl PaginationArgs {
             default_count: None,
             max_count: None,
             needs_total: true,
+            cursor_mode: CursorMode::Offset,
         }
     }
 
@@ -126,6 +171,13 @@ impl PaginationArgs {
     #[must_use]
     pub const fn with_needs_total(mut self, needs_total: bool) -> Self {
         self.needs_total = needs_total;
+        self
+    }
+
+    /// Selects the Relay connection [`CursorMode`] (`Offset` or opt-in `Keyset`).
+    #[must_use]
+    pub const fn with_cursor_mode(mut self, cursor_mode: CursorMode) -> Self {
+        self.cursor_mode = cursor_mode;
         self
     }
 
@@ -202,6 +254,7 @@ impl PaginationArgs {
             default_count,
             max_count,
             needs_total: !matches!(pagination_type, PaginationType::Simple),
+            cursor_mode: config.cursor_mode,
         })
     }
 

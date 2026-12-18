@@ -20,6 +20,7 @@ use apollo_compiler::request::coerce_variable_values;
 use apollo_compiler::response::JsonMap as ApolloJsonMap;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
+use crate::auth::RequestAuthCache;
 use crate::cache_control::CacheControl;
 use crate::error::MeridiasBeaconError;
 use crate::events::{
@@ -28,7 +29,10 @@ use crate::events::{
 };
 #[cfg(feature = "database")]
 use crate::orm::BatchLoaderRegistry;
-use crate::validation::{MaxQueryComplexityRule, QueryValidationContext};
+use crate::validation::{
+    DisableIntrospectionRule, MaxQueryComplexityRule, MaxQueryDepthRule, QueryValidationContext,
+    QueryValidationRule,
+};
 
 use super::context::{GraphQLContext, UserGraphQLContext};
 use super::error_handler::{ErrorPool, GraphQLErrorItem};
@@ -63,11 +67,13 @@ type BoxExecFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Shared parameters passed to ORM directive resolvers (`@count`, `@aggregate`, relations).
 pub(super) struct OrmResolveParams<'a> {
     pub(super) schema: &'a ExecutableSchema,
+    pub(super) doc: Option<&'a apollo_compiler::validation::Valid<apollo_compiler::ExecutableDocument>>,
     pub(super) parent_type: &'a str,
     pub(super) field: &'a apollo_compiler::executable::Field,
     pub(super) parent: &'a ResolvedValue,
     pub(super) argument_set: &'a super::arguments::ArgumentSet,
     pub(super) args: &'a super::schema::ArgumentMap,
+    pub(super) variables: &'a JsonMap<String, JsonValue>,
     pub(super) query_auth: &'a super::schema::QueryAuthContext,
     #[cfg(feature = "database")]
     pub(super) batch_registry: Option<&'a BatchLoaderRegistry>,
@@ -182,13 +188,13 @@ pub async fn execute_batch(
         for req in requests {
             let doc = if let Some(cached) = schema
                 .query_cache()
-                .get_document(schema.schema_fingerprint(), &req.query)
+                .get_document_arc(schema.schema_fingerprint(), &req.query)
             {
                 cached
             } else if let Ok(parsed) =
                 crate::cache::QueryCache::parse_document_uncached(schema.schema(), &req.query)
             {
-                parsed
+                Arc::new(parsed)
             } else {
                 continue;
             };
@@ -254,12 +260,12 @@ pub(super) async fn execute_inner_with_options(
     let parse_start = trace.elapsed_ns();
     let (doc, was_cached) = if let Some(cached) = schema
         .query_cache()
-        .get_document(schema.schema_fingerprint(), &request.query)
+        .get_document_arc(schema.schema_fingerprint(), &request.query)
     {
         (cached, true)
     } else {
         match crate::cache::QueryCache::parse_document_uncached(schema.schema(), &request.query) {
-            Ok(valid) => (valid, false),
+            Ok(valid) => (Arc::new(valid), false),
             Err(with_errs) => {
                 let errors = with_errs
                     .errors
@@ -384,30 +390,83 @@ pub(super) async fn execute_inner_with_options(
         OperationType::Subscription => "subscription",
     };
 
-    let _ = dispatch(StartExecution {
-        operation_name: operation.name.as_ref().map(|n| n.as_str().to_owned()),
-        operation_type: op_type_str.to_owned(),
-        query: request.query.clone(),
-    })
-    .await;
+    let should_dispatch_events =
+        schema.events().is_active() || laravel::context::Context::current().is_some();
+
+    if should_dispatch_events {
+        let _ = dispatch(StartExecution {
+            operation_name: operation.name.as_ref().map(|n| n.as_str().to_owned()),
+            operation_type: op_type_str.to_owned(),
+            query: request.query.clone(),
+        })
+        .await;
+    }
 
     let val_start = trace.elapsed_ns();
-    let query_ctx = QueryValidationContext::new(schema.schema(), &doc)
-        .with_operation_name(request.operation_name.as_deref())
-        .with_variables(&coerced_vars_json)
-        .with_complexity_resolvers(schema.complexity_resolvers());
-    if let Err(err) = schema.validation_rules_provider().validate(&query_ctx) {
-        trace.record_validation(val_start, trace.elapsed_ns().saturating_sub(val_start));
-        let pool = ErrorPool::new();
-        pool.record(&err, Vec::new(), Vec::new(), schema.error_handlers(), debug);
-        let _ = dispatch(EndExecution { has_errors: true }).await;
-        return GraphQLExecutionResult::Single(GraphQLResponse::from_errors(pool.take_all()));
+    let is_single_op_doc =
+        doc.operations.named.len() + usize::from(doc.operations.anonymous.is_some()) <= 1;
+    let skip_cacheable_rules = was_cached && is_single_op_doc;
+    let sec = schema.security();
+    let need_introspection_rule = sec.disable_introspection && !skip_cacheable_rules;
+    let need_depth_rule = sec.max_query_depth > 0 && !skip_cacheable_rules;
+    let need_complexity_rule = sec.max_query_complexity > 0
+        && (!skip_cacheable_rules || schema.fast_flags().has_complexity_directives);
+    let custom_rules = schema.custom_validation_rules();
+    let need_custom_rules = !custom_rules.is_empty()
+        && (!skip_cacheable_rules || custom_rules.iter().any(|r| !r.is_cacheable()));
+
+    if need_introspection_rule || need_depth_rule || need_complexity_rule || need_custom_rules {
+        let query_ctx = QueryValidationContext::new(schema.schema(), &doc)
+            .with_operation_name(request.operation_name.as_deref())
+            .with_variables(&coerced_vars_json)
+            .with_complexity_resolvers(schema.complexity_resolvers());
+
+        let mut val_err = None;
+        if need_introspection_rule
+            && let Err(err) = DisableIntrospectionRule::new(true).validate(&query_ctx)
+        {
+            val_err = Some(err);
+        }
+        if val_err.is_none()
+            && need_depth_rule
+            && let Err(err) = MaxQueryDepthRule::new(sec.max_query_depth).validate(&query_ctx)
+        {
+            val_err = Some(err);
+        }
+        if val_err.is_none()
+            && need_complexity_rule
+            && let Err(err) =
+                MaxQueryComplexityRule::new(sec.max_query_complexity).validate(&query_ctx)
+        {
+            val_err = Some(err);
+        }
+        if val_err.is_none() && need_custom_rules {
+            for rule in custom_rules {
+                if skip_cacheable_rules && rule.is_cacheable() {
+                    continue;
+                }
+                if let Err(err) = rule.validate(&query_ctx) {
+                    val_err = Some(err);
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = val_err {
+            trace.record_validation(val_start, trace.elapsed_ns().saturating_sub(val_start));
+            let pool = ErrorPool::new();
+            pool.record(&err, Vec::new(), Vec::new(), schema.error_handlers(), debug);
+            if should_dispatch_events {
+                let _ = dispatch(EndExecution { has_errors: true }).await;
+            }
+            return GraphQLExecutionResult::Single(GraphQLResponse::from_errors(pool.take_all()));
+        }
     }
     if !was_cached {
-        schema.query_cache().put_document(
+        schema.query_cache().put_document_arc(
             schema.schema_fingerprint(),
             &request.query,
-            doc.clone(),
+            Arc::clone(&doc),
         );
     }
     trace.record_validation(val_start, trace.elapsed_ns().saturating_sub(val_start));
@@ -451,7 +510,7 @@ pub(super) async fn execute_inner_with_options(
         }
     };
     #[cfg(feature = "feature-flags")]
-    let intro_filter = &intro_filter_storage;
+    let intro_filter = intro_filter_storage.as_ref();
     #[cfg(not(feature = "feature-flags"))]
     let intro_filter = schema.introspection_filter();
 
@@ -485,6 +544,8 @@ pub(super) async fn execute_inner_with_options(
     #[cfg(feature = "defer")]
     let mut deferred_tasks = Vec::new();
 
+    let auth_cache = RequestAuthCache::new();
+
     let exec_fut = selection::execute_selection_set(selection::SelectionExecutionParams {
         schema,
         doc: &doc,
@@ -493,6 +554,7 @@ pub(super) async fn execute_inner_with_options(
         variables: &coerced_vars_json,
         introspection_root_fields: &intro.fields,
         context: &context,
+        auth_cache: Some(&auth_cache),
         path: Vec::new(),
         error_pool: &error_pool,
         cache_control: active_cache_control,

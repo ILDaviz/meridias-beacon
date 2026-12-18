@@ -109,6 +109,7 @@ impl MeridiasBeaconConfig {
             pagination: PaginationConfig {
                 default_count: Some(25),
                 max_count: Some(100),
+                cursor_mode: crate::pagination::CursorMode::Offset,
             },
             query_cache: QueryCacheConfig {
                 enable: true,
@@ -376,6 +377,9 @@ pub struct PaginationConfig {
     pub default_count: Option<u64>,
     /// Maximum allowed page size (`None` means unlimited).
     pub max_count: Option<u64>,
+    /// Default Relay connection cursor mode (`Offset` default, `Keyset` opt-in).
+    #[serde(default)]
+    pub cursor_mode: crate::pagination::CursorMode,
 }
 
 impl Default for PaginationConfig {
@@ -383,6 +387,7 @@ impl Default for PaginationConfig {
         Self {
             default_count: None,
             max_count: Some(100),
+            cursor_mode: crate::pagination::CursorMode::Offset,
         }
     }
 }
@@ -400,9 +405,19 @@ impl PaginationConfig {
             cfg.max_count = Some(v);
             changed = true;
         }
+        if let Some(raw) = env.get::<String>("BEACON_PAGINATION_CURSOR_MODE")
+            && let Ok(mode) = crate::pagination::CursorMode::from_graphql_name(&raw)
+        {
+            cfg.cursor_mode = mode;
+            changed = true;
+        }
 
         changed.then_some(cfg)
     }
+}
+
+const fn default_order_by_max_in_memory_rows() -> Option<usize> {
+    Some(crate::order_by::DEFAULT_MAX_IN_MEMORY_ORDER_BY_ROWS)
 }
 
 /// Settings for `@orderBy`.
@@ -410,20 +425,36 @@ impl PaginationConfig {
 pub struct OrderByConfig {
     /// Column name used by default for most-recent ordering.
     pub most_recent_column: String,
+    /// Maximum rows allowed when an `@orderBy` relation clause falls back to in-memory sorting
+    /// (`None` disables the cap; defaults to `Some(50_000)`).
+    #[serde(default = "default_order_by_max_in_memory_rows")]
+    pub max_in_memory_rows: Option<usize>,
 }
 
 impl Default for OrderByConfig {
     fn default() -> Self {
         Self {
             most_recent_column: "created_at".to_owned(),
+            max_in_memory_rows: default_order_by_max_in_memory_rows(),
         }
     }
 }
 
 impl OrderByConfig {
     fn from_env_override(env: &Env) -> Option<Self> {
-        env.get::<String>("BEACON_ORDER_BY_MOST_RECENT_COLUMN")
-            .map(|most_recent_column| Self { most_recent_column })
+        let mut cfg = Self::default();
+        let mut changed = false;
+
+        if let Some(most_recent_column) = env.get::<String>("BEACON_ORDER_BY_MOST_RECENT_COLUMN") {
+            cfg.most_recent_column = most_recent_column;
+            changed = true;
+        }
+        if let Some(cap) = parse_env_override::<usize>(env, "BEACON_ORDER_BY_MAX_IN_MEMORY_ROWS") {
+            cfg.max_in_memory_rows = (cap > 0).then_some(cap);
+            changed = true;
+        }
+
+        changed.then_some(cfg)
     }
 }
 

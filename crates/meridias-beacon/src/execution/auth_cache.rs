@@ -13,7 +13,7 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use crate::auth::{
     AuthDirective, AuthenticatedUser, CanDirective, CanFindDirective, CanModelDirective,
     CanQueryDirective, CanResolvedDirective, CanRootDirective, GuardDirective, PolicyContext,
-    WhereAuthDirective, build_policy_args,
+    RequestAuthCache, WhereAuthDirective, build_policy_args,
 };
 use crate::cache::{
     CacheDirective, CacheKeyAndTagsGenerator, CacheKeyParams, ClearCacheDirective,
@@ -51,6 +51,9 @@ pub(crate) fn apply_type_cache_control(
     let Some(cc) = cache_control else {
         return effective;
     };
+    if !schema.fast_flags().has_cache_control_directives {
+        return effective;
+    }
 
     if abstract_type != runtime_type
         && let Some(abs_ty) = schema.schema().types.get(abstract_type)
@@ -81,20 +84,27 @@ pub(crate) fn apply_field_cache_control(
         return Ok(parent_max_age);
     };
 
-    let field_max_age = match CacheControlDirective::from_field(&field.definition)? {
-        Some(dir) => cc.apply_directive(&dir, parent_max_age),
-        None => parent_max_age,
+    let flags = schema.fast_flags();
+    let field_max_age = if flags.has_cache_control_directives {
+        match CacheControlDirective::from_field(&field.definition)? {
+            Some(dir) => cc.apply_directive(&dir, parent_max_age),
+            None => parent_max_age,
+        }
+    } else {
+        parent_max_age
     };
 
-    let object_has_guard = match schema.schema().types.get(runtime_type) {
-        Some(ExtendedType::Object(obj)) => obj.directives.has("guard"),
-        _ => false,
-    };
-    let field_has_auth_or_guard = field.definition.directives.has("guard")
-        || field.definition.directives.has("auth")
-        || field.definition.directives.has("whereAuth");
-    let cache_is_private = CacheDirective::from_field(&field.definition)?
-        .is_some_and(|dir| dir.private);
+    let object_has_guard = flags.has_object_guard_directives
+        && match schema.schema().types.get(runtime_type) {
+            Some(ExtendedType::Object(obj)) => obj.directives.has("guard"),
+            _ => false,
+        };
+    let field_has_auth_or_guard = !field.definition.directives.is_empty()
+        && (field.definition.directives.has("guard")
+            || field.definition.directives.has("auth")
+            || field.definition.directives.has("whereAuth"));
+    let cache_is_private = !field.definition.directives.is_empty()
+        && CacheDirective::from_field(&field.definition)?.is_some_and(|dir| dir.private);
 
     if object_has_guard || field_has_auth_or_guard || cache_is_private {
         cc.set_private();
@@ -194,13 +204,20 @@ pub(crate) async fn enforce_pre_resolution_auth(
     parent: &ResolvedValue,
     args: &ArgumentMap,
     context: &dyn GraphQLContext,
+    auth_cache: Option<&RequestAuthCache>,
 ) -> Result<PreResolutionAuth> {
     let mut state = PreResolutionAuth::default();
+    let has_field_dirs = !field.definition.directives.is_empty();
+    let check_obj_guard = schema.fast_flags().has_object_guard_directives;
+    if !has_field_dirs && !check_obj_guard {
+        return Ok(state);
+    }
 
     // 1. `@guard`: field-level overrides object-level `@guard` on `parent_type`.
     let effective_guard = if let Some(field_guard) = field.definition.directives.get("guard") {
         Some(GuardDirective::from_directive(field_guard)?)
-    } else if let Some(ExtendedType::Object(obj)) = schema.schema().types.get(parent_type)
+    } else if check_obj_guard
+        && let Some(ExtendedType::Object(obj)) = schema.schema().types.get(parent_type)
         && let Some(obj_guard) = obj.directives.get("guard")
     {
         Some(GuardDirective::from_directive(&obj_guard.node)?)
@@ -211,10 +228,14 @@ pub(crate) async fn enforce_pre_resolution_auth(
     if let Some(guard_dir) = effective_guard {
         let requested = (!guard_dir.with.is_empty()).then_some(guard_dir.with.as_slice());
         let user = schema
-            .authenticate_for_guards(context, requested)
+            .authenticate_for_guards_cached(context, requested, auth_cache)
             .await?
             .ok_or_else(|| MeridiasBeaconError::authentication("Unauthenticated."))?;
         state.auth_user = Some(user);
+    }
+
+    if !has_field_dirs {
+        return Ok(state);
     }
 
     // 2. Lazily resolve authenticated user for `@auth`, `@whereAuth`, `@can*`, or `@cache(private: true)`.
@@ -238,7 +259,9 @@ pub(crate) async fn enforce_pre_resolution_auth(
 
     if needs_optional_user {
         let requested = auth_guard_override.as_ref().map(std::slice::from_ref);
-        state.auth_user = schema.authenticate_for_guards(context, requested).await?;
+        state.auth_user = schema
+            .authenticate_for_guards_cached(context, requested, auth_cache)
+            .await?;
     }
 
     // 3. `@whereAuth`: requires an authenticated user and records `QueryAuthContext`.
@@ -254,7 +277,11 @@ pub(crate) async fn enforce_pre_resolution_auth(
         let parsed = WhereAuthDirective::from_directive(where_auth_node)?;
         let authed = if let Some(explicit_guard) = &parsed.guard {
             schema
-                .authenticate_for_guards(context, Some(std::slice::from_ref(explicit_guard)))
+                .authenticate_for_guards_cached(
+                    context,
+                    Some(std::slice::from_ref(explicit_guard)),
+                    auth_cache,
+                )
                 .await?
         } else {
             state.auth_user.clone()
@@ -407,10 +434,13 @@ pub(crate) async fn resolve_auth_directive(
     schema: &ExecutableSchema,
     auth_dir: &apollo_compiler::ast::Directive,
     context: &dyn GraphQLContext,
+    auth_cache: Option<&RequestAuthCache>,
 ) -> Result<ResolvedValue> {
     let parsed = AuthDirective::from_directive(auth_dir)?;
     let requested = parsed.guard.as_ref().map(std::slice::from_ref);
-    let user_opt = schema.authenticate_for_guards(context, requested).await?;
+    let user_opt = schema
+        .authenticate_for_guards_cached(context, requested, auth_cache)
+        .await?;
     Ok(user_opt.map_or(ResolvedValue::Null, |u| u.to_resolved_value()))
 }
 

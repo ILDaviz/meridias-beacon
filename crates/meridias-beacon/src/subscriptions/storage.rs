@@ -604,8 +604,7 @@ impl SubscriptionStorage for RedisSubscriptionStorage {
 
         #[cfg(feature = "redis")]
         if self.use_live_redis("store_subscriber")? {
-            use laravel::redis::Commands;
-            let mut conn = laravel::redis::manager()
+            let conn = laravel::redis::manager()
                 .connection(&self.connection)
                 .map_err(|err| redis_storage_err("store_subscriber", err))?;
             let sub_key = self.subscriber_key(&subscriber.channel);
@@ -614,36 +613,38 @@ impl SubscriptionStorage for RedisSubscriptionStorage {
             let topics_key = self.topics_registry_key();
             let payload = serde_json::to_string(&subscriber)?;
 
-            if let Some(ttl) = self.ttl {
-                let secs = ttl.as_secs().max(1);
-                conn.set_ex(&sub_key, &payload, secs)
-                    .await
-                    .map_err(|err| redis_storage_err("store_subscriber", err))?;
-                conn.set_ex(&ch_topic_key, topic, secs)
-                    .await
-                    .map_err(|err| redis_storage_err("store_subscriber", err))?;
-                let _: usize = conn
-                    .sadd(&topic_key, &subscriber.channel)
-                    .await
-                    .map_err(|err| redis_storage_err("store_subscriber", err))?;
-                let _ = conn
-                    .expire(&topic_key, secs as i64)
-                    .await
-                    .map_err(|err| redis_storage_err("store_subscriber", err))?;
-            } else {
-                conn.set(&sub_key, &payload)
-                    .await
-                    .map_err(|err| redis_storage_err("store_subscriber", err))?;
-                conn.set(&ch_topic_key, topic)
-                    .await
-                    .map_err(|err| redis_storage_err("store_subscriber", err))?;
-                let _: usize = conn
-                    .sadd(&topic_key, &subscriber.channel)
-                    .await
-                    .map_err(|err| redis_storage_err("store_subscriber", err))?;
-            }
-            let _: usize = conn
-                .sadd(&topics_key, topic)
+            let () = conn
+                .pipeline(|pipe| {
+                    if let Some(ttl) = self.ttl {
+                        let secs = ttl.as_secs().max(1);
+                        pipe.cmd("SETEX")
+                            .arg(&sub_key)
+                            .arg(secs)
+                            .arg(&payload)
+                            .ignore();
+                        pipe.cmd("SETEX")
+                            .arg(&ch_topic_key)
+                            .arg(secs)
+                            .arg(topic)
+                            .ignore();
+                        pipe.cmd("SADD")
+                            .arg(&topic_key)
+                            .arg(&subscriber.channel)
+                            .ignore();
+                        pipe.cmd("EXPIRE")
+                            .arg(&topic_key)
+                            .arg(secs as i64)
+                            .ignore();
+                    } else {
+                        pipe.cmd("SET").arg(&sub_key).arg(&payload).ignore();
+                        pipe.cmd("SET").arg(&ch_topic_key).arg(topic).ignore();
+                        pipe.cmd("SADD")
+                            .arg(&topic_key)
+                            .arg(&subscriber.channel)
+                            .ignore();
+                    }
+                    pipe.cmd("SADD").arg(&topics_key).arg(topic).ignore();
+                })
                 .await
                 .map_err(|err| redis_storage_err("store_subscriber", err))?;
             return Ok(());
@@ -699,20 +700,35 @@ impl SubscriptionStorage for RedisSubscriptionStorage {
                 .map_err(|err| redis_storage_err("subscribers_by_topic", err))?
                 .into_iter()
                 .collect();
+            if channels.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let mut mget = conn.command::<Vec<Option<String>>>("MGET");
+            for ch in &channels {
+                mget = mget.arg(self.subscriber_key(ch));
+            }
+            let raws = mget
+                .await
+                .map_err(|err| redis_storage_err("subscribers_by_topic", err))?;
+
             let mut active = Vec::with_capacity(channels.len());
-            for ch in channels {
-                let raw = conn
-                    .get(self.subscriber_key(&ch))
-                    .await
-                    .map_err(|err| redis_storage_err("subscribers_by_topic", err))?;
+            let mut stale = Vec::new();
+            for (ch, raw) in channels.into_iter().zip(raws) {
                 if let Some(s) = raw {
                     active.push(serde_json::from_str::<Subscriber>(&s)?);
                 } else {
-                    let _: usize = conn
-                        .srem(&topic_key, &ch)
-                        .await
-                        .map_err(|err| redis_storage_err("subscribers_by_topic", err))?;
+                    stale.push(ch);
                 }
+            }
+            if !stale.is_empty() {
+                let mut srem = conn.command::<usize>("SREM").arg(&topic_key);
+                for ch in &stale {
+                    srem = srem.arg(ch);
+                }
+                let _ = srem
+                    .await
+                    .map_err(|err| redis_storage_err("subscribers_by_topic", err))?;
             }
             return Ok(active);
         }
@@ -731,38 +747,35 @@ impl SubscriptionStorage for RedisSubscriptionStorage {
     async fn delete_subscriber(&self, channel: &str) -> Result<Option<Subscriber>> {
         #[cfg(feature = "redis")]
         if self.use_live_redis("delete_subscriber")? {
-            use laravel::redis::Commands;
-            let mut conn = laravel::redis::manager()
+            let conn = laravel::redis::manager()
                 .connection(&self.connection)
                 .map_err(|err| redis_storage_err("delete_subscriber", err))?;
             let sub_key = self.subscriber_key(channel);
             let ch_topic_key = self.channel_topic_key(channel);
-            let raw = conn
-                .get(&sub_key)
+            let raws: Vec<Option<String>> = conn
+                .command("MGET")
+                .arg(&sub_key)
+                .arg(&ch_topic_key)
                 .await
                 .map_err(|err| redis_storage_err("delete_subscriber", err))?;
+            let raw = raws.first().and_then(Option::as_deref);
             let existing = raw
-                .map(|s| serde_json::from_str::<Subscriber>(&s))
+                .map(serde_json::from_str::<Subscriber>)
                 .transpose()?;
-            let topic_opt = conn
-                .get(&ch_topic_key)
-                .await
-                .map_err(|err| redis_storage_err("delete_subscriber", err))?
+            let topic_opt = raws
+                .get(1)
+                .and_then(|v| v.clone())
                 .or_else(|| existing.as_ref().map(|s| s.topic.clone()));
-            let _: usize = conn
-                .del(&sub_key)
+            let topic_key = topic_opt.as_deref().map(|t| self.topic_key(t));
+            let () = conn
+                .pipeline(|pipe| {
+                    pipe.cmd("DEL").arg(&sub_key).arg(&ch_topic_key).ignore();
+                    if let Some(ref tk) = topic_key {
+                        pipe.cmd("SREM").arg(tk).arg(channel).ignore();
+                    }
+                })
                 .await
                 .map_err(|err| redis_storage_err("delete_subscriber", err))?;
-            let _: usize = conn
-                .del(&ch_topic_key)
-                .await
-                .map_err(|err| redis_storage_err("delete_subscriber", err))?;
-            if let Some(topic) = topic_opt {
-                let _: usize = conn
-                    .srem(self.topic_key(&topic), channel)
-                    .await
-                    .map_err(|err| redis_storage_err("delete_subscriber", err))?;
-            }
             return Ok(existing);
         }
 

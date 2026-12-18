@@ -470,6 +470,67 @@ impl ConnectionField {
         map.insert("edges".to_owned(), ResolvedValue::List(edges));
         ResolvedValue::Map(map)
     }
+
+    /// Builds a `*Connection` [`ResolvedValue::Map`] from pre-encoded `(cursor, node)` pairs
+    /// (used by opt-in keyset cursor pagination).
+    #[must_use]
+    pub fn build_with_cursors(
+        items: Vec<(String, ResolvedValue)>,
+        total: usize,
+        per_page: usize,
+        current_page: usize,
+        has_next_page: bool,
+        has_previous_page: bool,
+    ) -> ResolvedValue {
+        if per_page == 0 {
+            return ZeroPerPageLengthAwarePaginator::new(total, current_page).to_connection_value();
+        }
+
+        let count = items.len();
+        let last_page = if total == 0 {
+            1
+        } else {
+            total.div_ceil(per_page)
+        };
+        let start_cursor = items.first().map(|(c, _)| c.clone());
+        let end_cursor = items.last().map(|(c, _)| c.clone());
+
+        let page_info = PageInfo {
+            has_next_page,
+            has_previous_page,
+            start_cursor,
+            end_cursor,
+            total,
+            count,
+            current_page: current_page.max(1),
+            last_page,
+        };
+
+        let mut edges = Vec::with_capacity(count);
+        for (cursor, node) in items {
+            let mut edge = BTreeMap::new();
+            edge.insert("cursor".to_owned(), ResolvedValue::from(cursor));
+
+            if let ResolvedValue::Object(ref obj) = node
+                && let Ok(Some(pivot_val)) = obj.resolve_field("pivot")
+            {
+                if let ResolvedValue::Map(ref pivot_fields) = pivot_val {
+                    for (k, v) in pivot_fields {
+                        edge.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+                edge.insert("pivot".to_owned(), pivot_val);
+            }
+
+            edge.insert("node".to_owned(), node);
+            edges.push(ResolvedValue::Map(edge));
+        }
+
+        let mut map = BTreeMap::new();
+        map.insert("pageInfo".to_owned(), page_info.to_resolved_value());
+        map.insert("edges".to_owned(), ResolvedValue::List(edges));
+        ResolvedValue::Map(map)
+    }
 }
 
 /// Paginates an in-memory collection of [`ResolvedValue`]s according to `args`.

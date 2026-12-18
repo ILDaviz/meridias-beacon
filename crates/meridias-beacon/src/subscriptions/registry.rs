@@ -43,11 +43,13 @@ pub trait SubscriptionExceptionHandler: Send + Sync + fmt::Debug {
     fn handle_broadcast_error(&self, subscriber: &Subscriber, error: &MeridiasBeaconError);
 }
 
+const DEFAULT_MAX_RECORDED_SUB_ERRORS: usize = 1024;
+
 /// Default [`SubscriptionExceptionHandler`] logging errors via `tracing` and recording
-/// recent error messages for test diagnostics.
+/// recent error messages (bounded to 1024 entries) for diagnostics.
 #[derive(Debug, Clone, Default)]
 pub struct DefaultSubscriptionExceptionHandler {
-    recorded: Arc<Mutex<Vec<String>>>,
+    recorded: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl DefaultSubscriptionExceptionHandler {
@@ -62,8 +64,17 @@ impl DefaultSubscriptionExceptionHandler {
     pub fn recorded_errors(&self) -> Vec<String> {
         self.recorded
             .lock()
-            .map(|g| g.clone())
+            .map(|g| g.iter().cloned().collect())
             .unwrap_or_default()
+    }
+
+    fn push_recorded(&self, msg: String) {
+        if let Ok(mut g) = self.recorded.lock() {
+            if g.len() >= DEFAULT_MAX_RECORDED_SUB_ERRORS {
+                g.pop_front();
+            }
+            g.push_back(msg);
+        }
     }
 }
 
@@ -71,9 +82,7 @@ impl SubscriptionExceptionHandler for DefaultSubscriptionExceptionHandler {
     fn handle_auth_error(&self, channel: &str, error: &MeridiasBeaconError) {
         let msg = format!("Subscription auth error on `{channel}`: {error}");
         tracing::warn!("{msg}");
-        if let Ok(mut g) = self.recorded.lock() {
-            g.push(msg);
-        }
+        self.push_recorded(msg);
     }
 
     fn handle_broadcast_error(&self, subscriber: &Subscriber, error: &MeridiasBeaconError) {
@@ -82,9 +91,7 @@ impl SubscriptionExceptionHandler for DefaultSubscriptionExceptionHandler {
             subscriber.channel, subscriber.topic
         );
         tracing::error!("{msg}");
-        if let Ok(mut g) = self.recorded.lock() {
-            g.push(msg);
-        }
+        self.push_recorded(msg);
     }
 }
 

@@ -310,74 +310,123 @@ pub fn json_to_db_value(value: &JsonValue) -> DbValue<'static> {
 
 /// Converts a single [`ModelFilter`] into a [`laravel::db::Condition`].
 pub fn filter_to_condition(filter: &ModelFilter, primary_key: &str) -> Result<Condition> {
+    filter_to_condition_qualified(filter, primary_key, None)
+}
+
+fn qualify_col<'a>(column: &'a str, table_name: Option<&str>) -> std::borrow::Cow<'a, str> {
+    if let Some(tbl) = table_name
+        && !column.contains('.')
+        && !column.contains("->")
+    {
+        return std::borrow::Cow::Owned(format!("{tbl}.{column}"));
+    }
+    std::borrow::Cow::Borrowed(column)
+}
+
+pub(crate) fn filter_to_condition_qualified(
+    filter: &ModelFilter,
+    primary_key: &str,
+    table_name: Option<&str>,
+) -> Result<Condition> {
     match filter {
-        ModelFilter::Eq { column, value } => Ok(eq_condition(column, value)),
-        ModelFilter::Neq { column, value } => Ok(neq_condition(column, value)),
+        ModelFilter::Eq { column, value } => {
+            let c = qualify_col(column, table_name);
+            Ok(eq_condition(c.as_ref(), value))
+        }
+        ModelFilter::Neq { column, value } => {
+            let c = qualify_col(column, table_name);
+            Ok(neq_condition(c.as_ref(), value))
+        }
         ModelFilter::In { column, values } => {
+            let c = qualify_col(column, table_name);
             let db_vals: Vec<DbValue<'static>> = values.iter().map(json_to_db_value).collect();
-            Ok(col(column).is_in(db_vals))
+            Ok(col(c.as_ref()).is_in(db_vals))
         }
         ModelFilter::NotIn { column, values } => {
+            let c = qualify_col(column, table_name);
             let db_vals: Vec<DbValue<'static>> = values.iter().map(json_to_db_value).collect();
-            Ok(col(column).is_not_in(db_vals))
+            Ok(col(c.as_ref()).is_not_in(db_vals))
         }
         ModelFilter::Like {
             column,
             value,
             template,
         } => {
+            let c = qualify_col(column, table_name);
             let pattern = match template {
                 Some(tpl) => tpl.replace("{}", value),
                 None => value.clone(),
             };
-            Ok(col(column).like(pattern))
+            Ok(col(c.as_ref()).like(pattern))
         }
         ModelFilter::Where {
             column,
             operator,
             value,
             clause,
-        } => where_condition(column, operator, value, clause.as_deref()),
+        } => {
+            let c = qualify_col(column, table_name);
+            where_condition(c.as_ref(), operator, value, clause.as_deref())
+        }
         ModelFilter::WhereKey { value } => {
+            let c = qualify_col(primary_key, table_name);
             if let JsonValue::Array(items) = value {
                 let db_vals: Vec<DbValue<'static>> = items.iter().map(json_to_db_value).collect();
-                Ok(col(primary_key).is_in(db_vals))
+                Ok(col(c.as_ref()).is_in(db_vals))
             } else {
-                Ok(eq_condition(primary_key, value))
+                Ok(eq_condition(c.as_ref(), value))
             }
         }
-        ModelFilter::WhereBetween { column, from, to } => Ok(col(column)
-            .between(json_to_db_value(from), json_to_db_value(to))),
-        ModelFilter::WhereNotBetween { column, from, to } => Ok(!col(column)
-            .between(json_to_db_value(from), json_to_db_value(to))),
+        ModelFilter::WhereBetween { column, from, to } => {
+            let c = qualify_col(column, table_name);
+            Ok(col(c.as_ref()).between(json_to_db_value(from), json_to_db_value(to)))
+        }
+        ModelFilter::WhereNotBetween { column, from, to } => {
+            let c = qualify_col(column, table_name);
+            Ok(!col(c.as_ref()).between(json_to_db_value(from), json_to_db_value(to)))
+        }
         ModelFilter::WhereNull { column, is_null } => {
+            let c = qualify_col(column, table_name);
             if *is_null {
-                Ok(col(column).is_null())
+                Ok(col(c.as_ref()).is_null())
             } else {
-                Ok(col(column).is_not_null())
+                Ok(col(c.as_ref()).is_not_null())
             }
         }
         ModelFilter::WhereNotNull {
             column,
             is_not_null,
         } => {
+            let c = qualify_col(column, table_name);
             if *is_not_null {
-                Ok(col(column).is_not_null())
+                Ok(col(c.as_ref()).is_not_null())
             } else {
-                Ok(col(column).is_null())
+                Ok(col(c.as_ref()).is_null())
             }
         }
         ModelFilter::WhereJsonContains { column, value } => {
-            Ok(col(column).json_contains(json_to_db_value(value)))
+            let c = qualify_col(column, table_name);
+            Ok(col(c.as_ref()).json_contains(json_to_db_value(value)))
         }
     }
 }
 
 /// Applies all filters in `filters` onto `query`, honoring `@where(clause: "orWhere")`.
 pub fn apply_filters<M>(
+    query: Builder<M>,
+    filters: &[ModelFilter],
+    primary_key: &str,
+) -> Result<Builder<M>> {
+    apply_filters_qualified(query, filters, primary_key, None)
+}
+
+/// Applies all filters in `filters` onto `query`, optionally qualifying bare column names with
+/// `table_name` so `LEFT JOIN`s never introduce ambiguous column references.
+pub(crate) fn apply_filters_qualified<M>(
     mut query: Builder<M>,
     filters: &[ModelFilter],
     primary_key: &str,
+    table_name: Option<&str>,
 ) -> Result<Builder<M>> {
     let mut pending_condition: Option<Condition> = None;
 
@@ -389,7 +438,7 @@ pub fn apply_filters<M>(
                 ..
             } if c.eq_ignore_ascii_case("orWhere")
         );
-        let cond = filter_to_condition(filter, primary_key)?;
+        let cond = filter_to_condition_qualified(filter, primary_key, table_name)?;
 
         pending_condition = match pending_condition {
             None => Some(cond),

@@ -444,7 +444,8 @@ impl SerializesContext for ContextSerializer {
 /// Resolves registered field resolvers by coordinate (`"Type.field"`) or explicit key.
 #[derive(Clone, Default)]
 pub struct ResolverProvider {
-    resolvers: BTreeMap<String, FieldResolverFn>,
+    resolvers: std::collections::HashMap<String, FieldResolverFn>,
+    has_qualified: bool,
 }
 
 impl fmt::Debug for ResolverProvider {
@@ -476,10 +477,10 @@ impl ResolverProvider {
                     Ok(ResolvedValue::from_json(val))
                 })
             });
-            provider.resolvers.insert(name.clone(), wrapped);
+            provider.register_fn(name.clone(), wrapped);
         }
         for (name, resolver) in &registry.field_resolvers {
-            provider.resolvers.insert(name.clone(), Arc::clone(resolver));
+            provider.register_fn(name.clone(), Arc::clone(resolver));
         }
         provider
     }
@@ -490,24 +491,37 @@ impl ResolverProvider {
         F: Fn(ResolvedValue, ResolveInfo) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<ResolvedValue>> + Send + 'static,
     {
-        self.resolvers.insert(
-            key.into(),
-            Arc::new(move |root, info| Box::pin(resolver(root, info))),
-        );
+        self.register_fn(key, Arc::new(move |root, info| Box::pin(resolver(root, info))));
     }
 
     /// Registers a pre-boxed [`FieldResolverFn`] under `key`.
     pub fn register_fn(&mut self, key: impl Into<String>, resolver: FieldResolverFn) {
-        self.resolvers.insert(key.into(), resolver);
+        let key = key.into();
+        if key.contains('.') {
+            self.has_qualified = true;
+        }
+        self.resolvers.insert(key, resolver);
+    }
+
+    /// Returns `true` when no custom field resolvers are registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.resolvers.is_empty()
     }
 
     /// Looks up a resolver by `"ParentType.fieldName"` coordinate or exact `field_name`.
     #[must_use]
     pub fn provide(&self, parent_type: &str, field_name: &str) -> Option<&FieldResolverFn> {
-        let coord = format!("{parent_type}.{field_name}");
-        self.resolvers
-            .get(&coord)
-            .or_else(|| self.resolvers.get(field_name))
+        if self.resolvers.is_empty() {
+            return None;
+        }
+        if self.has_qualified {
+            let coord = format!("{parent_type}.{field_name}");
+            if let Some(found) = self.resolvers.get(&coord) {
+                return Some(found);
+            }
+        }
+        self.resolvers.get(field_name)
     }
 
     /// Looks up a resolver by exact registered key (e.g. `@field(resolver: "...")`).

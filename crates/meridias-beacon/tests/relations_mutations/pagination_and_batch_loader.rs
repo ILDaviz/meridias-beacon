@@ -52,6 +52,7 @@ fn pagination_args_validates_limits_defaults_and_windows() {
     let cfg = PaginationConfig {
         default_count: Some(10),
         max_count: Some(25),
+        ..Default::default()
     };
 
     // Uses defaultCount when `first` is omitted

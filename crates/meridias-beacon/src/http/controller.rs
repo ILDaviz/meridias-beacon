@@ -555,11 +555,15 @@ impl GraphQLController {
             .path_and_query()
             .map_or_else(|| parts.uri.path().to_owned(), |pq| pq.as_str().to_owned());
 
-        let _ = dispatch(StartRequest {
-            method: method.clone(),
-            uri: uri.clone(),
-        })
-        .await;
+        let should_dispatch =
+            service.events().is_active() || laravel::context::Context::current().is_some();
+        if should_dispatch {
+            let _ = dispatch(StartRequest {
+                method: method.clone(),
+                uri: uri.clone(),
+            })
+            .await;
+        }
 
         let mut ctx_req = build_context_request(&parts, method, uri).await;
 
@@ -578,10 +582,12 @@ impl GraphQLController {
             Self::execute_json_post(service, body, ctx_req).await
         };
 
-        let _ = dispatch(EndRequest {
-            status_code: result.status().as_u16(),
-        })
-        .await;
+        if should_dispatch {
+            let _ = dispatch(EndRequest {
+                status_code: result.status().as_u16(),
+            })
+            .await;
+        }
 
         result
     }
@@ -1125,6 +1131,9 @@ async fn build_context_request(
             "auth.authenticated".to_owned(),
             JsonValue::Bool(auth.authenticated),
         );
+        if auth.authenticated {
+            user_id = Some("authenticated".to_owned());
+        }
         attributes.insert(
             "auth.guards".to_owned(),
             JsonValue::Array(
@@ -1141,25 +1150,25 @@ async fn build_context_request(
                 JsonValue::String(token.clone()),
             );
         }
-    }
-
-    // Check authentication state via Laravel's public Request::authenticated().
-    let probe_req = laravel::http::Request::from_http(http::Request::from_parts(
-        parts.clone(),
-        Body::empty(),
-    ));
-    if probe_req.authenticated().await.unwrap_or(false) {
-        attributes
-            .entry("auth.authenticated".to_owned())
-            .or_insert(JsonValue::Bool(true));
-        if user_id.is_none() {
-            user_id = Some("authenticated".to_owned());
+    } else {
+        // Check authentication state via Laravel's public Request::authenticated().
+        let probe_req = laravel::http::Request::from_http(http::Request::from_parts(
+            parts.clone(),
+            Body::empty(),
+        ));
+        if probe_req.authenticated().await.unwrap_or(false) {
+            attributes
+                .entry("auth.authenticated".to_owned())
+                .or_insert(JsonValue::Bool(true));
+            if user_id.is_none() {
+                user_id = Some("authenticated".to_owned());
+            }
         }
-    }
-    if let Some(tok) = probe_req.bearer_token() {
-        attributes
-            .entry("auth.bearer_token".to_owned())
-            .or_insert_with(|| JsonValue::String(tok.to_owned()));
+        if let Some(tok) = probe_req.bearer_token() {
+            attributes
+                .entry("auth.bearer_token".to_owned())
+                .or_insert_with(|| JsonValue::String(tok.to_owned()));
+        }
     }
 
     ContextRequest {

@@ -826,6 +826,23 @@ fn validate_pagination_args_on_directive(dir: &Directive, coord: &str) -> Result
         )));
     }
 
+    if let Some(cm_val) = dir.specified_argument_by_name("cursorMode") {
+        let raw = match cm_val.as_ref() {
+            apollo_compiler::ast::Value::Enum(name) => Some(name.as_str().to_owned()),
+            apollo_compiler::ast::Value::String(s) => Some(s.to_string()),
+            apollo_compiler::ast::Value::Null => None,
+            _ => {
+                return Err(MeridiasBeaconError::directive(format!(
+                    "@{} `cursorMode` argument on `{coord}` must be a CursorMode (OFFSET or KEYSET)",
+                    dir.name
+                )));
+            }
+        };
+        if let Some(name) = raw {
+            crate::pagination::CursorMode::from_graphql_name(&name)?;
+        }
+    }
+
     Ok(has_type)
 }
 

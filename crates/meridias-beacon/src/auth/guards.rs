@@ -2,11 +2,11 @@
 //! bridging `GraphQLContext` and `laravel::auth`.
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
@@ -281,6 +281,35 @@ impl AuthGuard for ContextAuthGuard {
     }
 }
 
+/// Per-request memoization cache for [`GuardRegistry`] evaluations.
+///
+/// Scoped strictly to a single GraphQL operation execution (never shared across requests)
+/// so repeated `@guard`, `@auth`, `@whereAuth`, and `@can*` checks on the same guard within
+/// one request execute the underlying guard at most once (matching Laravel's `RequestGuard`).
+#[derive(Debug, Default)]
+pub(crate) struct RequestAuthCache {
+    entries: Mutex<HashMap<String, Option<AuthenticatedUser>>>,
+}
+
+impl RequestAuthCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn get(&self, guard_name: &str) -> Option<Option<AuthenticatedUser>> {
+        self.entries
+            .lock()
+            .ok()
+            .and_then(|g| g.get(guard_name).cloned())
+    }
+
+    pub(crate) fn insert(&self, guard_name: &str, user: Option<AuthenticatedUser>) {
+        if let Ok(mut g) = self.entries.lock() {
+            g.insert(guard_name.to_owned(), user);
+        }
+    }
+}
+
 /// Registry managing named [`AuthGuard`] implementations and default guard order
 /// (synced from `MeridiasBeaconConfig::guards`).
 #[derive(Debug, Clone)]
@@ -360,26 +389,51 @@ impl GuardRegistry {
         ctx: &dyn GraphQLContext,
         requested_guards: Option<&[String]>,
     ) -> Result<Option<AuthenticatedUser>> {
+        self.authenticate_cached(ctx, requested_guards, None).await
+    }
+
+    /// Checks `requested_guards` (or `self.default_guards` if `None`/empty) in order,
+    /// memoizing each guard's `Ok(Option<AuthenticatedUser>)` result in `cache` for the
+    /// duration of a single GraphQL operation.
+    pub(crate) async fn authenticate_cached(
+        &self,
+        ctx: &dyn GraphQLContext,
+        requested_guards: Option<&[String]>,
+        cache: Option<&RequestAuthCache>,
+    ) -> Result<Option<AuthenticatedUser>> {
         let guard_names: &[String] = match requested_guards {
             Some(list) if !list.is_empty() => list,
             _ => &self.default_guards,
         };
 
         for name in guard_names {
-            if let Some(guard) = self.guards.get(name) {
-                if let Some(user) = guard.authenticate(ctx).await? {
-                    return Ok(Some(user));
+            if let Some(memo) = cache
+                && let Some(cached) = memo.get(name)
+            {
+                if cached.is_some() {
+                    return Ok(cached);
                 }
-                if ctx.request_headers().is_none()
-                    && let Some(user) = ContextAuthGuard::new(name.clone()).authenticate(ctx).await?
-                {
-                    return Ok(Some(user));
+                continue;
+            }
+
+            let resolved = if let Some(guard) = self.guards.get(name) {
+                if let Some(user) = guard.authenticate(ctx).await? {
+                    Some(user)
+                } else if ctx.request_headers().is_none() {
+                    ContextAuthGuard::new(name.clone()).authenticate(ctx).await?
+                } else {
+                    None
                 }
             } else {
-                let fallback = ContextAuthGuard::new(name.clone());
-                if let Some(user) = fallback.authenticate(ctx).await? {
-                    return Ok(Some(user));
-                }
+                ContextAuthGuard::new(name.clone()).authenticate(ctx).await?
+            };
+
+            if let Some(memo) = cache {
+                memo.insert(name, resolved.clone());
+            }
+
+            if resolved.is_some() {
+                return Ok(resolved);
             }
         }
 

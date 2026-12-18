@@ -241,29 +241,49 @@ pub fn resolve_model_column<M: Model>(model: &M, field_name: &str) -> Result<Opt
     Ok(None)
 }
 
-/// Converts a [`laravel::db::Value`] into a [`ResolvedValue`].
+/// Converts a [`laravel::db::Value`] into a [`ResolvedValue`] directly without
+/// intermediate `serde_json::to_value` serialization overhead on primitive scalar columns.
 pub fn db_value_to_resolved(value: &DbValue<'_>) -> Result<ResolvedValue> {
-    let json = match value {
-        DbValue::Boolean(v) => serde_json::to_value(v)?,
-        DbValue::SmallInteger(v) => serde_json::to_value(v)?,
-        DbValue::Integer(v) => serde_json::to_value(v)?,
-        DbValue::BigInteger(v) => serde_json::to_value(v)?,
-        DbValue::UnsignedInteger(v) => serde_json::to_value(v)?,
-        DbValue::Real(v) => serde_json::to_value(v)?,
-        DbValue::Double(v) => serde_json::to_value(v)?,
-        DbValue::Text(v) => serde_json::to_value(v)?,
-        DbValue::Binary(v) => serde_json::to_value(v)?,
-        DbValue::Date(v) => serde_json::to_value(v)?,
-        DbValue::Time(v) => serde_json::to_value(v)?,
-        DbValue::DateTime(v) => serde_json::to_value(v)?,
-        DbValue::Timestamp(v) => serde_json::to_value(v)?,
-        DbValue::Decimal(None) | DbValue::Json(None) => JsonValue::Null,
-        DbValue::Decimal(Some(d)) => JsonValue::String(d.to_string()),
-        DbValue::Json(Some(encoded)) => serde_json::to_value(encoded)?,
-        DbValue::Uuid(v) => serde_json::to_value(v)?,
-        DbValue::Ulid(v) => serde_json::to_value(v)?,
-        DbValue::Vector(v) => serde_json::to_value(v)?,
-        _ => JsonValue::Null,
+    let resolved = match value {
+        DbValue::Boolean(Some(b)) => ResolvedValue::Scalar(JsonValue::Bool(*b)),
+        DbValue::SmallInteger(Some(n)) => ResolvedValue::Scalar(JsonValue::Number((*n).into())),
+        DbValue::Integer(Some(n)) => ResolvedValue::Scalar(JsonValue::Number((*n).into())),
+        DbValue::BigInteger(Some(n)) => ResolvedValue::Scalar(JsonValue::Number((*n).into())),
+        DbValue::UnsignedInteger(Some(n)) => ResolvedValue::Scalar(JsonValue::Number((*n).into())),
+        DbValue::Real(Some(f)) => serde_json::Number::from_f64(f64::from(*f))
+            .map_or(ResolvedValue::Null, |n| ResolvedValue::Scalar(JsonValue::Number(n))),
+        DbValue::Double(Some(f)) => serde_json::Number::from_f64(*f)
+            .map_or(ResolvedValue::Null, |n| ResolvedValue::Scalar(JsonValue::Number(n))),
+        DbValue::Text(Some(s)) => ResolvedValue::Scalar(JsonValue::String(s.as_ref().to_owned())),
+        DbValue::Decimal(Some(d)) => ResolvedValue::Scalar(JsonValue::String(d.to_string())),
+        DbValue::Uuid(Some(u)) => ResolvedValue::Scalar(JsonValue::String(u.to_string())),
+        DbValue::Ulid(Some(u)) => ResolvedValue::Scalar(JsonValue::String(u.to_string())),
+        DbValue::Binary(Some(v)) => ResolvedValue::from_json(serde_json::to_value(v)?),
+        DbValue::Date(Some(v)) => ResolvedValue::from_json(serde_json::to_value(v)?),
+        DbValue::Time(Some(v)) => ResolvedValue::from_json(serde_json::to_value(v)?),
+        DbValue::DateTime(Some(v)) => ResolvedValue::from_json(serde_json::to_value(v)?),
+        DbValue::Timestamp(Some(v)) => ResolvedValue::from_json(serde_json::to_value(v)?),
+        DbValue::Json(Some(encoded)) => ResolvedValue::from_json(serde_json::to_value(encoded)?),
+        DbValue::Vector(Some(v)) => ResolvedValue::from_json(serde_json::to_value(v)?),
+        DbValue::Boolean(None)
+        | DbValue::SmallInteger(None)
+        | DbValue::Integer(None)
+        | DbValue::BigInteger(None)
+        | DbValue::UnsignedInteger(None)
+        | DbValue::Real(None)
+        | DbValue::Double(None)
+        | DbValue::Text(None)
+        | DbValue::Binary(None)
+        | DbValue::Date(None)
+        | DbValue::Time(None)
+        | DbValue::DateTime(None)
+        | DbValue::Timestamp(None)
+        | DbValue::Decimal(None)
+        | DbValue::Json(None)
+        | DbValue::Uuid(None)
+        | DbValue::Ulid(None)
+        | DbValue::Vector(None) => ResolvedValue::Null,
+        _ => ResolvedValue::Null,
     };
-    Ok(ResolvedValue::from_json(json))
+    Ok(resolved)
 }

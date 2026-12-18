@@ -2,6 +2,9 @@
 
 use apollo_compiler::ast::Directive;
 use apollo_compiler::executable::Field;
+use apollo_compiler::validation::Valid;
+use apollo_compiler::ExecutableDocument;
+use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::error::{MeridiasBeaconError, Result};
 
@@ -60,10 +63,12 @@ pub(super) async fn resolve_count_directive(
 ) -> Result<ResolvedValue> {
     let _ = (
         params.schema,
+        params.doc,
         params.parent_type,
         params.parent,
         params.argument_set,
         params.args,
+        params.variables,
         params.query_auth,
     );
     Err(MeridiasBeaconError::directive(format!(
@@ -82,13 +87,16 @@ pub(super) async fn resolve_aggregate_directive(
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_paginate_directive(
     _schema: &ExecutableSchema,
+    _doc: Option<&Valid<ExecutableDocument>>,
     field: &Field,
     _paginate_dir: &Directive,
     _argument_set: &ArgumentSet,
     _args: &ArgumentMap,
-    _query_auth: &QueryAuthContext,
+    _variables: &JsonMap<String, JsonValue>,
+    _query_auth: Option<&QueryAuthContext>,
     _context: &dyn GraphQLContext,
 ) -> Result<ResolvedValue> {
     Err(MeridiasBeaconError::directive(format!(

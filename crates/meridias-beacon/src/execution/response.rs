@@ -79,6 +79,24 @@ impl GraphQLResponse {
     pub fn to_json(&self) -> JsonValue {
         serde_json::to_value(self).unwrap_or(JsonValue::Null)
     }
+
+    /// Consumes the response into a `serde_json::Value` without cloning `data` or `extensions`.
+    #[must_use]
+    pub fn into_json(self) -> JsonValue {
+        let mut map = JsonMap::with_capacity(3);
+        if let Some(data) = self.data {
+            map.insert("data".to_owned(), data);
+        }
+        if !self.errors.is_empty()
+            && let Ok(errs) = serde_json::to_value(self.errors)
+        {
+            map.insert("errors".to_owned(), errs);
+        }
+        if !self.extensions.is_empty() {
+            map.insert("extensions".to_owned(), JsonValue::Object(self.extensions));
+        }
+        JsonValue::Object(map)
+    }
 }
 
 /// Response wrapper carrying top-level GraphQL `extensions` produced by
@@ -132,6 +150,17 @@ impl BatchResponse {
     pub fn to_json(&self) -> JsonValue {
         serde_json::to_value(self).unwrap_or(JsonValue::Null)
     }
+
+    /// Consumes the batch response into a JSON array without cloning inner payloads.
+    #[must_use]
+    pub fn into_json(self) -> JsonValue {
+        JsonValue::Array(
+            self.responses
+                .into_iter()
+                .map(SingleResponse::into_json)
+                .collect(),
+        )
+    }
 }
 
 /// Contract responsible for turning execution result payloads into final HTTP JSON bodies.
@@ -141,7 +170,7 @@ pub trait CreatesResponse: Send + Sync + fmt::Debug {
 
     /// Builds the serialized JSON array response for batched GraphQL operations.
     fn create_batch_response(&self, results: BatchResponse) -> JsonValue {
-        results.to_json()
+        results.into_json()
     }
 }
 
@@ -152,7 +181,7 @@ pub struct DefaultResponseCreator;
 
 impl CreatesResponse for DefaultResponseCreator {
     fn create_response(&self, result: SingleResponse) -> JsonValue {
-        result.to_json()
+        result.into_json()
     }
 }
 

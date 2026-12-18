@@ -248,6 +248,12 @@ impl ValidatorRegistry {
         self.validators.contains_key(name)
     }
 
+    /// Returns `true` if no validators are registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.validators.is_empty()
+    }
+
     /// Returns all registered validator names.
     #[must_use]
     pub fn names(&self) -> Vec<&str> {
