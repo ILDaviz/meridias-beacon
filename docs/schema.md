@@ -48,7 +48,7 @@ pub const SCHEMA_SDL: &str = meridias_beacon::include_schema!("graphql/schema.gr
 Cargo automatically tracks every imported `.graphql` file and recompiles whenever any imported file changes.
 
 > [!NOTE]
-> `include_schema!` pre-declares `scalar _` during compile-time validation so schemas using the `_` placeholder type with `@whereConditions`, `@whereHasConditions`, or `@orderBy` compile cleanly; at application boot, `SchemaBuilder` expands those placeholders into concrete generated input types.
+> `include_schema!` pre-declares `scalar _` during compile-time validation so schemas using the `_` placeholder type with `@whereConditions`, `@whereHasConditions`, `@whereDoesntHaveConditions`, or `@orderBy` compile cleanly; at application boot, `SchemaBuilder` expands those placeholders into concrete generated input types.
 
 <a name="schema-caching-astcache"></a>
 ### Schema caching (`ASTCache`)

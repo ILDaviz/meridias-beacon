@@ -747,6 +747,18 @@ directive @whereHasConditions(
     handler: String
 ) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
 
+"Allow clients to filter a query by the absence of related models using dynamic condition trees (`NOT EXISTS` / `HAS` with `operator: LT, amount: 1`)."
+directive @whereDoesntHaveConditions(
+    "Specify the relation name if it differs from the argument name (defaults to stripping a leading `doesntHave` prefix)."
+    relation: String
+    "Restrict the list of columns that may be filtered on the related model."
+    columns: [String!]
+    "Reference an enum type whose members list the allowed columns on the related model."
+    columnsEnum: String
+    "Optional custom `WhereConditionsHandler` name."
+    handler: String
+) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
 "Configuration for ordering by a related model's columns or aggregates in `@orderBy`."
 input OrderByRelation {
     "Exact relation name on the model."

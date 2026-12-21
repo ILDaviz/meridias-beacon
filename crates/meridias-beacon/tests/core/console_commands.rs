@@ -253,6 +253,7 @@ async fn ide_helper_generates_schema_directives_and_rust_helper(app: Application
     );
     assert!(directive_names.contains("all"));
     assert!(directive_names.contains("paginate"));
+    assert!(directive_names.contains("whereDoesntHaveConditions"));
     assert!(directive_names.contains("globalId"));
     assert!(directive_names.contains("tracing"));
     assert!(directive_names.contains("customAudit"));

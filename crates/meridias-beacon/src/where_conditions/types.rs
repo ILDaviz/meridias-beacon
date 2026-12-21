@@ -1,5 +1,5 @@
-//! Data structures and directive contracts for `@whereConditions` and
-//! `@whereHasConditions`.
+//! Data structures and directive contracts for `@whereConditions`,
+//! `@whereHasConditions`, and `@whereDoesntHaveConditions`.
 
 use std::collections::BTreeMap;
 
@@ -16,6 +16,9 @@ pub const WHERE_CONDITIONS_DIRECTIVE_SDL: &str = "directive @whereConditions(col
 
 /// SDL definition of `@whereHasConditions`.
 pub const WHERE_HAS_CONDITIONS_DIRECTIVE_SDL: &str = "directive @whereHasConditions(relation: String, columns: [String!], columnsEnum: String, handler: String) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION";
+
+/// SDL definition of `@whereDoesntHaveConditions`.
+pub const WHERE_DOESNT_HAVE_CONDITIONS_DIRECTIVE_SDL: &str = "directive @whereDoesntHaveConditions(relation: String, columns: [String!], columnsEnum: String, handler: String) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION";
 
 /// Built-in `@whereConditions` directive marker.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -48,6 +51,44 @@ impl Directive for WhereHasConditionsDirective {
 }
 
 impl ArgDirective for WhereHasConditionsDirective {}
+
+/// Built-in `@whereDoesntHaveConditions` directive marker.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WhereDoesntHaveConditionsDirective;
+
+impl Directive for WhereDoesntHaveConditionsDirective {
+    fn name(&self) -> &str {
+        "whereDoesntHaveConditions"
+    }
+
+    fn definition(&self) -> &str {
+        WHERE_DOESNT_HAVE_CONDITIONS_DIRECTIVE_SDL
+    }
+}
+
+impl ArgDirective for WhereDoesntHaveConditionsDirective {}
+
+/// Infers the relation name from an argument or input field name following
+/// the `doesntHave{$RELATION}` convention (e.g. `doesntHavePosts` -> `posts`,
+/// `doesntHaveUserCompany` -> `userCompany`). Falls back to `name` verbatim
+/// when it does not start with `doesntHave`.
+#[must_use]
+pub fn infer_doesnt_have_relation(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix("doesntHave")
+        && !rest.is_empty()
+    {
+        let mut chars = rest.chars();
+        if let Some(first) = chars.next() {
+            let mut out = String::with_capacity(rest.len());
+            for lo in first.to_lowercase() {
+                out.push(lo);
+            }
+            out.push_str(chars.as_str());
+            return out;
+        }
+    }
+    name.to_owned()
+}
 
 /// Recursive boolean condition tree representing a GraphQL `WhereConditions` input.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

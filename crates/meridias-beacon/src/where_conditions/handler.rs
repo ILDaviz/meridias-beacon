@@ -1,6 +1,6 @@
 //! Runtime parsing, column allowlist enforcement, and recursive SQL
-//! `laravel::db::Condition` generation for `@whereConditions` and
-//! `@whereHasConditions`.
+//! `laravel::db::Condition` generation for `@whereConditions`,
+//! `@whereHasConditions`, and `@whereDoesntHaveConditions`.
 
 use std::fmt;
 use std::sync::Arc;
@@ -16,7 +16,9 @@ use crate::orm::{ErasedModel, ModelRegistry, RelationKind, RelationSpec};
 use crate::scalars::EnumRegistry;
 
 use super::operator::{Operator, SQLOperator};
-use super::types::{HasCondition, WhereConditionNode, WhereConditionsDirectiveConfig};
+use super::types::{
+    HasCondition, WhereConditionNode, WhereConditionsDirectiveConfig, infer_doesnt_have_relation,
+};
 
 /// Custom named `@whereConditions(handler: "...")` / `@whereHasConditions(handler: "...")`
 /// callback that can transform or validate a parsed [`WhereConditionNode`] before SQL compilation.
@@ -340,6 +342,49 @@ impl WhereConditionsHandler {
         })
     }
 
+    /// Parses a coerced GraphQL `@whereDoesntHaveConditions` argument value into a
+    /// negated [`HasCondition`] (`operator: "LT"`, `amount: 1`).
+    ///
+    /// An empty input object `{}` produces `condition: None`, matching only parent
+    /// records that have no related records at all.
+    pub fn parse_doesnt_have_value(
+        &self,
+        raw: &JsonValue,
+        default_relation: &str,
+        config: &WhereConditionsDirectiveConfig,
+        enums: Option<&EnumRegistry>,
+    ) -> Result<HasCondition> {
+        let relation = config
+            .relation
+            .as_deref()
+            .map_or_else(|| infer_doesnt_have_relation(default_relation), str::to_owned);
+
+        if !raw.is_object() {
+            return Err(MeridiasBeaconError::validation(
+                "@whereDoesntHaveConditions argument must be an input object.",
+                [(
+                    "whereDoesntHave".to_owned(),
+                    vec!["Expected an input object for @whereDoesntHaveConditions.".to_owned()],
+                )]
+                .into(),
+            ));
+        }
+
+        let node = self.parse_value_with_enums(raw, config, enums)?;
+        let condition = if node.is_empty() {
+            None
+        } else {
+            Some(Box::new(node))
+        };
+
+        Ok(HasCondition {
+            relation,
+            operator: "LT".to_owned(),
+            amount: 1,
+            condition,
+        })
+    }
+
     fn parse_relation_has_object(
         &self,
         raw: &JsonValue,
@@ -554,6 +599,28 @@ impl WhereConditionsHandler {
         models: &ModelRegistry,
         alias_counter: &mut usize,
     ) -> Result<Condition> {
+        if let Some((head, rest)) = has.relation.split_once('.') {
+            let nested = HasCondition {
+                relation: rest.to_owned(),
+                operator: "GTE".to_owned(),
+                amount: 1,
+                condition: has.condition.clone(),
+            };
+            let rewritten = HasCondition {
+                relation: head.to_owned(),
+                operator: has.operator.clone(),
+                amount: has.amount,
+                condition: Some(Box::new(WhereConditionNode::has(nested))),
+            };
+            return self.build_has_condition_in_scope(
+                &rewritten,
+                parent_model,
+                parent_qualifier,
+                models,
+                alias_counter,
+            );
+        }
+
         let spec = parent_model
             .relation_spec(&has.relation)
             .ok_or_else(|| {

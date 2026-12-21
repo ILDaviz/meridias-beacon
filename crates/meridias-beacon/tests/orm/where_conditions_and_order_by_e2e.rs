@@ -48,6 +48,7 @@ fn schema_validator_validates_fase8_directives_and_rejects_invalid_usages() {
             users(
                 where: String @whereConditions(columns: ["id", "name"])
                 hasPosts: String @whereHasConditions(relation: "posts", columnsEnum: "PostFilterCol")
+                doesntHavePosts: String @whereDoesntHaveConditions(relation: "posts", columnsEnum: "PostFilterCol")
                 orderBy: String @orderBy(
                     columnsEnum: "UserSortCol",
                     relations: [
@@ -87,6 +88,22 @@ fn schema_validator_validates_fase8_directives_and_rejects_invalid_usages() {
         (
             "empty relation on @whereHasConditions",
             r#"type Query { ping(h: String @whereHasConditions(relation: "")): String! }"#,
+        ),
+        (
+            "both columns and columnsEnum on @whereDoesntHaveConditions",
+            r#"enum Col { TITLE } type Query { ping(h: String @whereDoesntHaveConditions(columns: ["title"], columnsEnum: "Col")): String! }"#,
+        ),
+        (
+            "empty relation on @whereDoesntHaveConditions",
+            r#"type Query { ping(h: String @whereDoesntHaveConditions(relation: "")): String! }"#,
+        ),
+        (
+            "unknown columnsEnum on @whereDoesntHaveConditions",
+            r#"type Query { ping(h: String @whereDoesntHaveConditions(columnsEnum: "MissingEnum")): String! }"#,
+        ),
+        (
+            "empty handler on @whereDoesntHaveConditions",
+            r#"type Query { ping(h: String @whereDoesntHaveConditions(handler: "")): String! }"#,
         ),
         (
             "both columns and columnsEnum on @orderBy",
@@ -149,6 +166,7 @@ async fn schema_builder_expands_fase8_placeholders_and_preserves_metadata() {
                 where: _ @whereConditions
                 filteredUsers: _ @whereConditions(columns: ["id", "name"])
                 postsFilter: _ @whereHasConditions(relation: "posts", columns: ["views"])
+                doesntHavePosts: _ @whereDoesntHaveConditions(columns: ["views"])
                 orderBy: _ @orderBy(
                     columnsEnum: "UserSortCol",
                     relations: [{ relation: "posts", columns: ["views"] }]
@@ -171,6 +189,7 @@ async fn schema_builder_expands_fase8_placeholders_and_preserves_metadata() {
     assert!(printed.contains("enum QueryUsersFilteredUsersColumn"));
     assert!(printed.contains("input QueryUsersFilteredUsersWhereConditions"));
     assert!(printed.contains("input QueryUsersPostsFilterWhereHasConditions"));
+    assert!(printed.contains("input QueryUsersDoesntHavePostsWhereDoesntHaveConditions"));
     assert!(printed.contains("input QueryUsersOrderByOrderByClause"));
     assert!(printed.contains("input QueryUsersOrderByPostsOrderByRelation"));
     assert!(printed.contains("input UserPostsOrderByOrderByClause"));
@@ -186,6 +205,12 @@ async fn schema_builder_expands_fase8_placeholders_and_preserves_metadata() {
             .metadata()
             .contains_key("whereHasConditions:Query.users.postsFilter"),
         "ExecutableSchema must preserve WhereHasConditionsManipulator metadata"
+    );
+    assert!(
+        built
+            .metadata()
+            .contains_key("whereDoesntHaveConditions:Query.users.doesntHavePosts"),
+        "ExecutableSchema must preserve WhereDoesntHaveConditionsManipulator metadata"
     );
 }
 
@@ -327,6 +352,12 @@ enum ExtendedOperator {
             VIEWS @enum(value: "views")
         }
 
+        enum PostAllowedCol {
+            TITLE @enum(value: "title")
+            VIEWS @enum(value: "views")
+            IS_PUBLISHED @enum(value: "published")
+        }
+
         type CommentView @model(class: "P8eComment") {
             id: Int!
             post_id: Int!
@@ -366,6 +397,10 @@ enum ExtendedOperator {
             users(
                 where: _ @whereConditions
                 postsFilter: _ @whereHasConditions(relation: "posts")
+                doesntHavePosts: _ @whereDoesntHaveConditions
+                doesntHavePostComment: _ @whereDoesntHaveConditions(relation: "posts.comments")
+                doesntHavePostsCols: _ @whereDoesntHaveConditions(relation: "posts", columns: ["views", "published"])
+                doesntHavePostsEnum: _ @whereDoesntHaveConditions(relation: "posts", columnsEnum: "PostAllowedCol")
                 orderBy: _ @orderBy(
                     relations: [
                         { relation: "profile", columns: ["city", "rating"] },
@@ -408,6 +443,10 @@ enum ExtendedOperator {
             customHandledUsers(
                 where: _ @whereConditions(handler: "vip_only_wrapper")
             ): [UserView!]! @all(model: "P8eUser")
+
+            customHandledDoesntHaveUsers(
+                doesntHavePosts: _ @whereDoesntHaveConditions(handler: "assert_lt_one_wrapper")
+            ): [UserView!]! @all(model: "P8eUser")
         }
     "#;
 
@@ -431,6 +470,15 @@ enum ExtendedOperator {
                                 } else {
                                     Ok(WhereConditionNode::and(vec![node, vip_guard]))
                                 }
+                            },
+                        )
+                        .register_where_conditions_handler(
+                            "assert_lt_one_wrapper",
+                            |node: WhereConditionNode, _cfg| {
+                                let has = node.has.as_deref().expect("HAS node");
+                                assert_eq!(has.operator, "LT");
+                                assert_eq!(has.amount, 1);
+                                Ok(node)
                             },
                         ),
                 );
@@ -984,5 +1032,178 @@ enum ExtendedOperator {
             .collect();
         // "GraphQL Tips" has 1 comment; "Rust Async" has 2 comments
         assert_eq!(alice_posts, vec!["GraphQL Tips", "Rust Async"]);
+    }
+
+    #[laravel::test(app = sqlite_phase8_app)]
+    async fn http_where_doesnt_have_conditions_e2e(app: Application) {
+        seed_phase8_data(&app).await;
+
+        // 1. Empty object `{}` returns only users without any posts
+        let no_posts = app
+            .graphql(r#"{ users(doesntHavePosts: {}, orderBy: [{ column: "id", order: ASC }]) { name } }"#)
+            .await
+            .assert_graphql_ok()
+            .graphql_data();
+        assert_eq!(extract_names(&no_posts, "users"), vec!["Dave"]);
+
+        // 2. `null` leaves the query unchanged
+        let null_filter = app
+            .graphql(r#"{ users(doesntHavePosts: null, orderBy: [{ column: "id", order: ASC }]) { name } }"#)
+            .await
+            .assert_graphql_ok()
+            .graphql_data();
+        assert_eq!(
+            extract_names(&null_filter, "users"),
+            vec!["Alice", "Bob", "Carol", "Dave"]
+        );
+
+        // 3. Inferred relation (`doesntHavePosts` -> `posts`) with direct leaf condition
+        // Alice and Bob have published posts; Carol only has an unpublished post; Dave has none.
+        let no_published = app
+            .graphql(
+                r#"{
+                    users(
+                        doesntHavePosts: { column: "published", operator: EQ, value: true },
+                        orderBy: [{ column: "id", order: ASC }]
+                    ) { name }
+                }"#,
+            )
+            .await
+            .assert_graphql_ok()
+            .graphql_data();
+        assert_eq!(extract_names(&no_published, "users"), vec!["Carol", "Dave"]);
+
+        // 4. Nested AND/OR condition tree on related model
+        let no_big_published = app
+            .graphql(
+                r#"{
+                    users(
+                        doesntHavePosts: {
+                            AND: [
+                                { column: "published", operator: EQ, value: true },
+                                { column: "views", operator: GTE, value: 100 }
+                            ]
+                        },
+                        orderBy: [{ column: "id", order: ASC }]
+                    ) { name }
+                }"#,
+            )
+            .await
+            .assert_graphql_ok()
+            .graphql_data();
+        assert_eq!(
+            extract_names(&no_big_published, "users"),
+            vec!["Carol", "Dave"]
+        );
+
+        // 5. Nested HAS inside `@whereDoesntHaveConditions`
+        // Only Alice has a post with a comment having likes >= 10.
+        let no_viral_comment = app
+            .graphql(
+                r#"{
+                    users(
+                        doesntHavePosts: {
+                            HAS: {
+                                relation: "comments",
+                                condition: { column: "likes", operator: GTE, value: 10 }
+                            }
+                        },
+                        orderBy: [{ column: "id", order: ASC }]
+                    ) { name }
+                }"#,
+            )
+            .await
+            .assert_graphql_ok()
+            .graphql_data();
+        assert_eq!(
+            extract_names(&no_viral_comment, "users"),
+            vec!["Bob", "Carol", "Dave"]
+        );
+
+        // 6. Dot notation `relation: "posts.comments"`
+        let no_great_comment = app
+            .graphql(
+                r#"{
+                    users(
+                        doesntHavePostComment: { column: "body", operator: LIKE, value: "%great%" },
+                        orderBy: [{ column: "id", order: ASC }]
+                    ) { name }
+                }"#,
+            )
+            .await
+            .assert_graphql_ok()
+            .graphql_data();
+        assert_eq!(
+            extract_names(&no_great_comment, "users"),
+            vec!["Bob", "Carol", "Dave"]
+        );
+
+        // 7. `columns` allowlist: valid enum member works, disallowed column rejected
+        let cols_ok = app
+            .graphql(
+                r#"{
+                    users(
+                        doesntHavePostsCols: { column: PUBLISHED, operator: EQ, value: true },
+                        orderBy: [{ column: "id", order: ASC }]
+                    ) { name }
+                }"#,
+            )
+            .await
+            .assert_graphql_ok()
+            .graphql_data();
+        assert_eq!(extract_names(&cols_ok, "users"), vec!["Carol", "Dave"]);
+
+        let cols_bad = app
+            .graphql_with_variables(
+                "query ($d: QueryUsersDoesntHavePostsColsWhereDoesntHaveConditions) { users(doesntHavePostsCols: $d) { name } }",
+                json!({ "d": { "column": "title", "operator": "EQ", "value": "Rust Async" } }),
+            )
+            .await;
+        assert!(
+            !cols_bad.graphql_errors().is_empty(),
+            "disallowed column `title` must be rejected"
+        );
+
+        // 8. `columnsEnum` with `@enum(value: ...)`: valid enum member works, disallowed column rejected
+        let enum_ok = app
+            .graphql(
+                r#"{
+                    users(
+                        doesntHavePostsEnum: { column: IS_PUBLISHED, operator: EQ, value: true },
+                        orderBy: [{ column: "id", order: ASC }]
+                    ) { name }
+                }"#,
+            )
+            .await
+            .assert_graphql_ok()
+            .graphql_data();
+        assert_eq!(extract_names(&enum_ok, "users"), vec!["Carol", "Dave"]);
+
+        let enum_bad = app
+            .graphql_with_variables(
+                "query ($d: QueryUsersDoesntHavePostsEnumWhereDoesntHaveConditions) { users(doesntHavePostsEnum: $d) { name } }",
+                json!({ "d": { "column": "secret", "operator": "EQ", "value": "x" } }),
+            )
+            .await;
+        assert!(
+            !enum_bad.graphql_errors().is_empty(),
+            "disallowed column `secret` must be rejected"
+        );
+
+        // 9. Custom handler receives `HAS` node with `operator: "LT"` and `amount: 1`
+        let custom_handled = app
+            .graphql(
+                r#"{
+                    customHandledDoesntHaveUsers(
+                        doesntHavePosts: { column: "published", operator: EQ, value: true }
+                    ) { name }
+                }"#,
+            )
+            .await
+            .assert_graphql_ok()
+            .graphql_data();
+        let mut names = extract_names(&custom_handled, "customHandledDoesntHaveUsers");
+        names.sort();
+        assert_eq!(names, vec!["Carol", "Dave"]);
     }
 }

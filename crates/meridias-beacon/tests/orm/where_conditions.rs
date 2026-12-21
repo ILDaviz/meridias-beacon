@@ -16,8 +16,9 @@ use meridias_beacon::scalars::{GraphQLScalar, MixedScalar, ScalarRegistry};
 use meridias_beacon::where_conditions::SQLOperator;
 use meridias_beacon::where_conditions::{
     Operator, WhereConditionNode, WhereConditionsDirective, WhereConditionsDirectiveConfig,
-    WhereConditionsHandler, WhereConditionsManipulator, WhereHasConditionsDirective,
-    WhereHasConditionsManipulator,
+    WhereConditionsHandler, WhereConditionsManipulator, WhereDoesntHaveConditionsDirective,
+    WhereDoesntHaveConditionsManipulator, WhereHasConditionsDirective,
+    WhereHasConditionsManipulator, infer_doesnt_have_relation,
 };
 #[cfg(feature = "database")]
 use serde_json::Value as JsonValue;
@@ -73,6 +74,7 @@ fn default_schema_and_mixed_scalar_builtins() {
     assert!(valid.types.contains_key("OrderByRelation"));
     assert!(valid.directive_definitions.contains_key("whereConditions"));
     assert!(valid.directive_definitions.contains_key("whereHasConditions"));
+    assert!(valid.directive_definitions.contains_key("whereDoesntHaveConditions"));
     assert!(valid.directive_definitions.contains_key("orderBy"));
 
     let registry = ScalarRegistry::with_builtins();
@@ -92,6 +94,17 @@ fn default_schema_and_mixed_scalar_builtins() {
 
     assert_eq!(WhereConditionsDirective.name(), "whereConditions");
     assert_eq!(WhereHasConditionsDirective.name(), "whereHasConditions");
+    assert_eq!(
+        WhereDoesntHaveConditionsDirective.name(),
+        "whereDoesntHaveConditions"
+    );
+    assert_eq!(infer_doesnt_have_relation("doesntHavePosts"), "posts");
+    assert_eq!(
+        infer_doesnt_have_relation("doesntHaveUserCompany"),
+        "userCompany"
+    );
+    assert_eq!(infer_doesnt_have_relation("posts"), "posts");
+    assert_eq!(infer_doesnt_have_relation("doesntHave"), "doesntHave");
 }
 
 #[test]
@@ -107,6 +120,9 @@ fn where_conditions_manipulators_generate_valid_ast_types() {
             restricted(filter: _ @whereConditions(columns: ["id", "title", "created_at"])): [Post!]!
             byEnum(where: _ @whereConditions(columnsEnum: "CustomPostColumn")): [Post!]!
             withPosts(hasPosts: _ @whereHasConditions(relation: "posts", columns: ["status", "views"])): [Author!]!
+            withoutPosts(doesntHavePosts: _ @whereDoesntHaveConditions): [Author!]!
+            withoutPostsCols(doesntHavePosts: _ @whereDoesntHaveConditions(columns: ["status", "views"])): [Author!]!
+            withoutPostsEnum(filter: _ @whereDoesntHaveConditions(relation: "posts", columnsEnum: "CustomPostColumn")): [Author!]!
         }
 
         type Author {
@@ -123,6 +139,7 @@ fn where_conditions_manipulators_generate_valid_ast_types() {
     let mut builder = ASTBuilder::new();
     WhereConditionsManipulator::new().register_on_builder(&mut builder);
     WhereHasConditionsManipulator::new().register_on_builder(&mut builder);
+    WhereDoesntHaveConditionsManipulator::new().register_on_builder(&mut builder);
 
     let doc = builder.build(sdl).expect("manipulate Fase 8 schema");
     let valid = doc.validate().expect("manipulated schema validates cleanly");
@@ -171,6 +188,66 @@ fn where_conditions_manipulators_generate_valid_ast_types() {
     assert_eq!(meta["relation"], json!("posts"));
     assert_eq!(meta["columnEnum"], json!("QueryWithPostsHasPostsColumn"));
 
+    // @whereDoesntHaveConditions unrestricted generated input + inferred relation metadata
+    if let Some(ExtendedType::InputObject(input)) = valid.types.get("WhereDoesntHaveConditions") {
+        assert!(input.fields.contains_key("column"));
+        assert!(input.fields.contains_key("operator"));
+        assert!(input.fields.contains_key("value"));
+        assert!(input.fields.contains_key("AND"));
+        assert!(input.fields.contains_key("OR"));
+        assert!(input.fields.contains_key("HAS"));
+        assert!(!input.fields.contains_key("amount"));
+        assert!(!input.fields.contains_key("condition"));
+    } else {
+        panic!("expected WhereDoesntHaveConditions input");
+    }
+    let dh_meta = doc
+        .metadata
+        .get("whereDoesntHaveConditions:Query.withoutPosts.doesntHavePosts")
+        .expect("whereDoesntHaveConditions metadata");
+    assert_eq!(dh_meta["relation"], json!("posts"));
+    assert!(dh_meta["columnEnum"].is_null());
+
+    // @whereDoesntHaveConditions restricted by columns allowlist
+    if let Some(ExtendedType::InputObject(input)) =
+        valid.types.get("QueryWithoutPostsColsDoesntHavePostsWhereDoesntHaveConditions")
+    {
+        assert_eq!(
+            input.fields.get("column").expect("column").ty.inner_named_type(),
+            "QueryWithoutPostsColsDoesntHavePostsColumn"
+        );
+        assert!(!input.fields.contains_key("amount"));
+    } else {
+        panic!("expected QueryWithoutPostsColsDoesntHavePostsWhereDoesntHaveConditions input");
+    }
+    let dh_cols_meta = doc
+        .metadata
+        .get("whereDoesntHaveConditions:Query.withoutPostsCols.doesntHavePosts")
+        .expect("whereDoesntHaveConditions columns metadata");
+    assert_eq!(dh_cols_meta["relation"], json!("posts"));
+    assert_eq!(
+        dh_cols_meta["columnEnum"],
+        json!("QueryWithoutPostsColsDoesntHavePostsColumn")
+    );
+
+    // @whereDoesntHaveConditions restricted by columnsEnum + explicit relation
+    if let Some(ExtendedType::InputObject(input)) =
+        valid.types.get("QueryWithoutPostsEnumFilterWhereDoesntHaveConditions")
+    {
+        assert_eq!(
+            input.fields.get("column").expect("column").ty.inner_named_type(),
+            "CustomPostColumn"
+        );
+    } else {
+        panic!("expected QueryWithoutPostsEnumFilterWhereDoesntHaveConditions input");
+    }
+    let dh_enum_meta = doc
+        .metadata
+        .get("whereDoesntHaveConditions:Query.withoutPostsEnum.filter")
+        .expect("whereDoesntHaveConditions columnsEnum metadata");
+    assert_eq!(dh_enum_meta["relation"], json!("posts"));
+    assert_eq!(dh_enum_meta["columnEnum"], json!("CustomPostColumn"));
+
     // Invalid: mutually exclusive columns + columnsEnum
     let bad_sdl = r#"
         enum E { A }
@@ -216,6 +293,48 @@ fn handler_enforces_column_allowlists_and_provider_config() {
         .expect_err("disallowed column must be rejected");
     assert!(rejected.is_client_safe());
     assert!(matches!(rejected, MeridiasBeaconError::Validation { .. }));
+
+    // @whereDoesntHaveConditions parsing: empty object, leaf condition, invalid inputs
+    let dh_empty = handler
+        .parse_doesnt_have_value(&json!({}), "doesntHavePosts", &cfg, None)
+        .expect("empty object parses");
+    assert_eq!(dh_empty.relation, "posts");
+    assert_eq!(dh_empty.operator, "LT");
+    assert_eq!(dh_empty.amount, 1);
+    assert!(dh_empty.condition.is_none());
+
+    let dh_leaf = handler
+        .parse_doesnt_have_value(
+            &json!({ "column": "TITLE", "operator": "EQ", "value": "Hello" }),
+            "doesntHavePosts",
+            &cfg,
+            None,
+        )
+        .expect("leaf condition parses");
+    assert_eq!(dh_leaf.relation, "posts");
+    assert_eq!(dh_leaf.operator, "LT");
+    assert_eq!(dh_leaf.amount, 1);
+    assert_eq!(
+        dh_leaf.condition.as_deref().and_then(|n| n.column.as_deref()),
+        Some("title")
+    );
+
+    let dh_rejected = handler
+        .parse_doesnt_have_value(
+            &json!({ "column": "secret", "operator": "EQ", "value": "x" }),
+            "doesntHavePosts",
+            &cfg,
+            None,
+        )
+        .expect_err("disallowed column must be rejected");
+    assert!(dh_rejected.is_client_safe());
+    assert!(matches!(dh_rejected, MeridiasBeaconError::Validation { .. }));
+
+    let dh_non_obj = handler
+        .parse_doesnt_have_value(&json!("invalid"), "doesntHavePosts", &cfg, None)
+        .expect_err("non-object must be rejected");
+    assert!(dh_non_obj.is_client_safe());
+    assert!(matches!(dh_non_obj, MeridiasBeaconError::Validation { .. }));
 
     // Custom operator config gate
     let disallowed_cfg = WhereConditionsConfig {
@@ -855,6 +974,72 @@ mod database_tests {
         assert_eq!(
             query_author_names(&handler, &has_in_or, &models).await,
             vec!["Alice", "Bob"]
+        );
+
+        // @whereDoesntHaveConditions empty object `{}` -> only authors with zero posts (Carol)
+        let dh_none = handler
+            .parse_doesnt_have_value(&json!({}), "doesntHavePosts", &cfg, None)
+            .expect("parse empty doesntHave");
+        assert_eq!(
+            query_author_names(&handler, &WhereConditionNode::has(dh_none), &models).await,
+            vec!["Carol"]
+        );
+
+        // @whereDoesntHaveConditions with leaf condition: authors without any published post -> Carol (no posts)
+        // Wait: Alice & Bob both have published posts; let's check views == 100 -> Bob & Carol!
+        let dh_views_100 = handler
+            .parse_doesnt_have_value(
+                &json!({ "column": "views", "operator": "EQ", "value": 100 }),
+                "doesntHavePosts",
+                &cfg,
+                None,
+            )
+            .expect("parse doesntHave views == 100");
+        assert_eq!(
+            query_author_names(&handler, &WhereConditionNode::has(dh_views_100), &models).await,
+            vec!["Bob", "Carol"]
+        );
+
+        // @whereDoesntHaveConditions with dot notation `posts.comments` (approved = true)
+        let dot_cfg = WhereConditionsDirectiveConfig {
+            relation: Some("posts.comments".to_owned()),
+            ..Default::default()
+        };
+        let dh_dot = handler
+            .parse_doesnt_have_value(
+                &json!({ "column": "approved", "operator": "EQ", "value": true }),
+                "doesntHaveApprovedComments",
+                &dot_cfg,
+                None,
+            )
+            .expect("parse dot notation doesntHave");
+        assert_eq!(
+            query_author_names(&handler, &WhereConditionNode::has(dh_dot), &models).await,
+            vec!["Bob", "Carol"]
+        );
+
+        // @whereDoesntHaveConditions with nested HAS condition tree
+        let dh_nested = handler
+            .parse_doesnt_have_value(
+                &json!({
+                    "AND": [
+                        { "column": "status", "operator": "EQ", "value": "published" },
+                        {
+                            "HAS": {
+                                "relation": "comments",
+                                "condition": { "column": "approved", "operator": "EQ", "value": true }
+                            }
+                        }
+                    ]
+                }),
+                "doesntHavePosts",
+                &cfg,
+                None,
+            )
+            .expect("parse nested doesntHave");
+        assert_eq!(
+            query_author_names(&handler, &WhereConditionNode::has(dh_nested), &models).await,
+            vec!["Bob", "Carol"]
         );
     }
 }

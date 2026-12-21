@@ -14,7 +14,9 @@ use crate::execution::ExecutableSchema;
 use crate::order_by::OrderByManipulator;
 use crate::pagination::PaginationManipulator;
 use crate::provider::MeridiasBeaconRegistry;
-use crate::where_conditions::{WhereConditionsManipulator, WhereHasConditionsManipulator};
+use crate::where_conditions::{
+    WhereConditionsManipulator, WhereDoesntHaveConditionsManipulator, WhereHasConditionsManipulator,
+};
 
 use super::directive_locator::DirectiveLocator;
 use super::source::SchemaSourceProvider;
@@ -175,10 +177,13 @@ impl SchemaBuilder {
                     .register_on_builder(&mut ast_builder);
                 WhereHasConditionsManipulator::with_operator(Arc::clone(op))
                     .register_on_builder(&mut ast_builder);
+                WhereDoesntHaveConditionsManipulator::with_operator(Arc::clone(op))
+                    .register_on_builder(&mut ast_builder);
             }
             None => {
                 WhereConditionsManipulator::new().register_on_builder(&mut ast_builder);
                 WhereHasConditionsManipulator::new().register_on_builder(&mut ast_builder);
+                WhereDoesntHaveConditionsManipulator::new().register_on_builder(&mut ast_builder);
             }
         }
         OrderByManipulator::new().register_on_builder(&mut ast_builder);
