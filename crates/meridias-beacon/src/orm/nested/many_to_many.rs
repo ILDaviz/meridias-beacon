@@ -6,6 +6,7 @@ use std::sync::Arc;
 use laravel::db::{Builder as DbBuilder, Value as DbValue, Values as DbValues, col, table};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
+use crate::directives::TrashedMode;
 use crate::error::{MeridiasBeaconError, Result};
 use crate::execution::GraphQLObject;
 
@@ -13,8 +14,8 @@ use super::super::filters::json_to_db_value;
 use super::super::relations::{DynamicRow, RelationSpec, extract_object_field_json, key_to_string};
 use super::super::{ErasedModel, ModelRegistry, RelationKind};
 use super::{
-    ResolveNested, expect_object_list, extract_id_list, find_record_by_column,
-    resolve_target_model,
+    ResolveNested, expect_object_list, extract_id_list, find_record_by_column, find_record_by_pk,
+    not_related_error, resolve_target_model,
 };
 
 /// Nested mutation handler for `BelongsToMany`, `MorphToMany`, and `MorphedByMany` relations
@@ -98,7 +99,8 @@ impl NestedManyToMany {
         Ok(created)
     }
 
-    /// Updates target records recursively and updates (or inserts) pivot columns when provided.
+    /// Updates target records recursively and updates (or inserts) pivot columns when provided,
+    /// rejecting any target ID not linked to the parent via the pivot table.
     pub async fn update(
         models: &ModelRegistry,
         target: &dyn ErasedModel,
@@ -107,9 +109,47 @@ impl NestedManyToMany {
         ctx: &PivotContext,
     ) -> Result<Vec<Arc<dyn GraphQLObject>>> {
         let items = expect_object_list(val, &spec.name, "update")?;
-        let mut updated = Vec::with_capacity(items.len());
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let target_pk = target.primary_key();
+        let related_keys = ctx.related_keys_set().await?;
+        let mut validated = Vec::with_capacity(items.len());
+
         for item in items {
-            let (target_input, pivot_cols) = split_target_and_pivot(target, spec, &item);
+            let (mut target_input, pivot_cols) = split_target_and_pivot(target, spec, &item);
+            let given_id = target_input
+                .get(target_pk)
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| {
+                    MeridiasBeaconError::Execution(format!(
+                        "@update on model [{}] requires primary key argument `{target_pk}`.",
+                        target.model_name()
+                    ))
+                })?
+                .clone();
+
+            let is_related = if ctx.owner_key == target_pk {
+                related_keys.contains(&key_to_string(&given_id))
+            } else {
+                find_record_by_pk(target, &given_id, TrashedMode::Without)
+                    .await?
+                    .is_some_and(|obj| {
+                        let owner_val = extract_object_field_json(obj.as_ref(), &ctx.owner_key);
+                        related_keys.contains(&key_to_string(&owner_val))
+                    })
+            };
+            if !is_related {
+                return Err(not_related_error());
+            }
+
+            target_input.insert(target_pk.to_owned(), given_id);
+            validated.push((target_input, pivot_cols));
+        }
+
+        let mut updated = Vec::with_capacity(validated.len());
+        for (target_input, pivot_cols) in validated {
             let obj = ResolveNested::update_in_tx(models, target, &target_input).await?;
             let target_key_val = extract_object_field_json(obj.as_ref(), &ctx.owner_key);
             if !pivot_cols.is_empty() {
@@ -120,7 +160,8 @@ impl NestedManyToMany {
         Ok(updated)
     }
 
-    /// Upserts target records recursively and ensures pivot rows exist (updating pivot columns if any).
+    /// Upserts target records recursively and ensures pivot rows exist (updating pivot columns if any),
+    /// rejecting any explicit ID that already exists outside this parent relation (including soft-deleted rows).
     pub async fn upsert(
         models: &ModelRegistry,
         target: &dyn ErasedModel,
@@ -129,9 +170,48 @@ impl NestedManyToMany {
         ctx: &PivotContext,
     ) -> Result<Vec<Arc<dyn GraphQLObject>>> {
         let items = expect_object_list(val, &spec.name, "upsert")?;
-        let mut saved = Vec::with_capacity(items.len());
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let target_pk = target.primary_key();
+        let related_keys = ctx.related_keys_set().await?;
+        let mut validated = Vec::with_capacity(items.len());
+
         for item in items {
             let (target_input, pivot_cols) = split_target_and_pivot(target, spec, &item);
+            if let Some(given_id) = target_input.get(target_pk).filter(|v| !v.is_null()) {
+                if ctx.owner_key == target_pk {
+                    if !related_keys.contains(&key_to_string(given_id))
+                        && find_record_by_pk(target, given_id, TrashedMode::With)
+                            .await?
+                            .is_some()
+                    {
+                        return Err(not_related_error());
+                    }
+                } else if let Some(found) =
+                    find_record_by_pk(target, given_id, TrashedMode::With).await?
+                {
+                    let owner_val = extract_object_field_json(found.as_ref(), &ctx.owner_key);
+                    if !related_keys.contains(&key_to_string(&owner_val)) {
+                        return Err(not_related_error());
+                    }
+                }
+            } else if ctx.owner_key != target_pk
+                && let Some(given_owner) =
+                    target_input.get(&ctx.owner_key).filter(|v| !v.is_null())
+                && !related_keys.contains(&key_to_string(given_owner))
+                && find_record_by_column(target, &ctx.owner_key, given_owner)
+                    .await?
+                    .is_some()
+            {
+                return Err(not_related_error());
+            }
+            validated.push((target_input, pivot_cols));
+        }
+
+        let mut saved = Vec::with_capacity(validated.len());
+        for (target_input, pivot_cols) in validated {
             let obj = ResolveNested::upsert_in_tx(models, target, &target_input, None).await?;
             let target_key_val = extract_object_field_json(obj.as_ref(), &ctx.owner_key);
             ctx.upsert_pivot_row(&target_key_val, &pivot_cols).await?;
@@ -140,7 +220,8 @@ impl NestedManyToMany {
         Ok(saved)
     }
 
-    /// Detaches the pivot rows and deletes the target records for the specified IDs.
+    /// Detaches the pivot rows and deletes the target records for the specified IDs,
+    /// rejecting any ID not linked to the parent via the pivot table.
     pub async fn delete(
         target: &dyn ErasedModel,
         spec: &RelationSpec,
@@ -149,19 +230,27 @@ impl NestedManyToMany {
     ) -> Result<Vec<Arc<dyn GraphQLObject>>> {
         let target_pk = target.primary_key();
         let ids = extract_id_list(val, &ctx.owner_key, &spec.name, "delete")?;
-        let mut deleted = Vec::new();
-        for id in ids {
-            let existing = find_record_by_column(target, &ctx.owner_key, &id).await?;
-            let key_for_pivot = existing
-                .as_ref()
-                .map(|obj| extract_object_field_json(obj.as_ref(), &ctx.owner_key))
-                .unwrap_or_else(|| id.clone());
-            ctx.delete_pivot_for_related(&key_for_pivot).await?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
 
-            let pk_val = existing
-                .as_ref()
-                .map(|obj| extract_object_field_json(obj.as_ref(), target_pk))
-                .unwrap_or(id);
+        let related_keys = ctx.related_keys_set().await?;
+        let mut validated = Vec::with_capacity(ids.len());
+        for id in ids {
+            let existing = find_record_by_column(target, &ctx.owner_key, &id)
+                .await?
+                .ok_or_else(not_related_error)?;
+            let key_for_pivot = extract_object_field_json(existing.as_ref(), &ctx.owner_key);
+            if !related_keys.contains(&key_to_string(&key_for_pivot)) {
+                return Err(not_related_error());
+            }
+            let pk_val = extract_object_field_json(existing.as_ref(), target_pk);
+            validated.push((key_for_pivot, pk_val));
+        }
+
+        let mut deleted = Vec::with_capacity(validated.len());
+        for (key_for_pivot, pk_val) in validated {
+            ctx.delete_pivot_for_related(&key_for_pivot).await?;
             if let Some(removed) = target.delete_record(&pk_val, false).await? {
                 deleted.push(removed);
             }
@@ -203,7 +292,8 @@ impl NestedManyToMany {
         Ok(())
     }
 
-    /// Detaches the specified target IDs from the pivot table without deleting target records.
+    /// Detaches the specified target IDs from the pivot table without deleting target records,
+    /// rejecting any ID not linked to the parent via the pivot table.
     pub async fn disconnect(
         target: &dyn ErasedModel,
         spec: &RelationSpec,
@@ -211,11 +301,24 @@ impl NestedManyToMany {
         ctx: &PivotContext,
     ) -> Result<()> {
         let ids = extract_id_list(val, &ctx.owner_key, &spec.name, "disconnect")?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+
+        let related_keys = ctx.related_keys_set().await?;
+        let mut resolved_ids = Vec::with_capacity(ids.len());
         for id in ids {
             let resolved_id = find_record_by_column(target, &ctx.owner_key, &id)
                 .await?
                 .map(|obj| extract_object_field_json(obj.as_ref(), &ctx.owner_key))
                 .unwrap_or(id);
+            if !related_keys.contains(&key_to_string(&resolved_id)) {
+                return Err(not_related_error());
+            }
+            resolved_ids.push(resolved_id);
+        }
+
+        for resolved_id in resolved_ids {
             ctx.delete_pivot_for_related(&resolved_id).await?;
         }
         Ok(())
@@ -414,6 +517,14 @@ impl PivotContext {
                 self.pivot_table
             ))
         })
+    }
+
+    async fn related_keys_set(&self) -> Result<BTreeSet<String>> {
+        let rows = self.fetch_existing_pivot_rows().await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| row.columns.get(&self.related_pivot_key).map(key_to_string))
+            .collect())
     }
 
     async fn insert_pivot_row(

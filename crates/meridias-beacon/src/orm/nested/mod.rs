@@ -645,6 +645,13 @@ pub(super) fn build_parent_child_binding(
     Ok(ParentChildBinding { columns })
 }
 
+pub(super) const NOT_RELATED_TO_PARENT_ERROR: &str =
+    "Cannot modify a model that is not related to the given parent.";
+
+pub(super) fn not_related_error() -> MeridiasBeaconError {
+    MeridiasBeaconError::Execution(NOT_RELATED_TO_PARENT_ERROR.to_owned())
+}
+
 pub(super) async fn find_children_for_binding(
     target: &dyn ErasedModel,
     binding: &ParentChildBinding,
