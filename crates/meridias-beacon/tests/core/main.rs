@@ -10,3 +10,4 @@ mod directives_execution;
 mod scalars_and_directives;
 mod security_and_throttling;
 mod validator_macro;
+mod void_directive;

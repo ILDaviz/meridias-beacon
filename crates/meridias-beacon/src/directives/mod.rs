@@ -6,6 +6,7 @@ pub mod mock;
 pub mod soft_deletes;
 pub mod types;
 pub mod upload;
+pub mod void;
 
 pub use arguments::{
     ArgPipelineContext, ConvertEmptyStringsToNullDirective, DropArgsDirective, DropDirective,
@@ -32,3 +33,7 @@ pub use types::{
     is_visible_in_env,
 };
 pub use upload::UploadDirective;
+pub use void::{
+    VOID_DIRECTIVE_SDL, VOID_ENUM_NAME, VOID_ENUM_SDL, VOID_ENUM_VALUE, VoidDirective,
+    VoidManipulator,
+};

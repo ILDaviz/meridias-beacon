@@ -171,6 +171,7 @@ const FALLBACK_INTERNAL_DIRECTIVES: &[&str] = &[
     "upsertMany",
     "softDeletes",
     "trashed",
+    "void",
     "trim",
     "sanitize",
     "hash",

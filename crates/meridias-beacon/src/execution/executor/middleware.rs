@@ -151,6 +151,11 @@ pub(in crate::execution) async fn execute_resolved_field_pipeline(
             )
             .await?
         {
+            if field.definition.directives.has("void") {
+                return Ok(ResolvedValue::Scalar(JsonValue::String(
+                    crate::directives::VOID_ENUM_VALUE.to_owned(),
+                )));
+            }
             return Ok(dispatched);
         }
         #[cfg(not(feature = "async-mutations"))]
@@ -236,6 +241,12 @@ pub(in crate::execution) async fn execute_resolved_field_pipeline(
                 )));
             }
         }
+    }
+
+    if has_field_directives && field.definition.directives.has("void") {
+        return Ok(ResolvedValue::Scalar(JsonValue::String(
+            crate::directives::VOID_ENUM_VALUE.to_owned(),
+        )));
     }
 
     Ok(resolved)
