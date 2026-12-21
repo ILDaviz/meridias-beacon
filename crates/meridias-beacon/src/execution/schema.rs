@@ -170,6 +170,7 @@ pub(crate) struct SchemaFastFlags {
     pub(crate) has_object_guard_directives: bool,
     pub(crate) has_object_namespace_directives: bool,
     pub(crate) has_complexity_directives: bool,
+    pub(crate) has_select_directive: bool,
 }
 
 impl SchemaFastFlags {
@@ -195,6 +196,9 @@ impl SchemaFastFlags {
             if td.has("namespace") || td.has("namespaced") {
                 flags.has_object_namespace_directives = true;
             }
+            if td.has("select") {
+                flags.has_select_directive = true;
+            }
             match ty {
                 ExtendedType::Object(obj) => {
                     for f in obj.fields.values() {
@@ -217,6 +221,9 @@ impl SchemaFastFlags {
                         }
                         if f.directives.has("complexity") {
                             flags.has_complexity_directives = true;
+                        }
+                        if f.directives.has("select") {
+                            flags.has_select_directive = true;
                         }
                     }
                 }
@@ -241,6 +248,9 @@ impl SchemaFastFlags {
                         }
                         if f.directives.has("complexity") {
                             flags.has_complexity_directives = true;
+                        }
+                        if f.directives.has("select") {
+                            flags.has_select_directive = true;
                         }
                     }
                 }
@@ -297,6 +307,8 @@ pub struct ExecutableSchema {
     cache_key_generator: Arc<dyn CacheKeyAndTags>,
     schema_fingerprint: String,
     schema_flags: SchemaFastFlags,
+    #[cfg(feature = "database")]
+    custom_select_override: bool,
     #[cfg(feature = "subscriptions")]
     subscription_service: SubscriptionService,
     #[cfg(feature = "async-mutations")]
@@ -404,6 +416,10 @@ impl ExecutableSchema {
         let policies = PolicyRegistry::from_meridias_beacon_registry(registry);
         let schema_fingerprint = compute_schema_fingerprint(&schema);
         let schema_flags = SchemaFastFlags::compute(&schema);
+        #[cfg(feature = "database")]
+        let custom_select_override = registry.directives.contains_key("select")
+            || inventory::iter::<crate::provider::DirectiveRegistration>()
+                .any(|reg| reg.name == "select");
 
         Self {
             schema,
@@ -449,6 +465,8 @@ impl ExecutableSchema {
             cache_key_generator: Arc::clone(&registry.cache_key_generator),
             schema_fingerprint,
             schema_flags,
+            #[cfg(feature = "database")]
+            custom_select_override,
             #[cfg(feature = "subscriptions")]
             subscription_service: SubscriptionService::from_config_and_registry(
                 &registry.subscriptions_config,
@@ -542,6 +560,8 @@ impl ExecutableSchema {
             cache_key_generator: Arc::new(CacheKeyAndTagsGenerator::new()),
             schema_fingerprint,
             schema_flags,
+            #[cfg(feature = "database")]
+            custom_select_override: false,
             #[cfg(feature = "subscriptions")]
             subscription_service: SubscriptionService::from_config_and_registry(
                 &crate::config::SubscriptionsConfig::default(),
@@ -566,6 +586,16 @@ impl ExecutableSchema {
             #[cfg(feature = "database")]
             models: ModelRegistry::from_inventory(),
         })
+    }
+
+    #[cfg(feature = "database")]
+    pub(crate) const fn uses_select_projection(&self) -> bool {
+        self.schema_flags.has_select_directive && !self.custom_select_override
+    }
+
+    #[cfg(feature = "database")]
+    pub(crate) const fn has_custom_select_override(&self) -> bool {
+        self.custom_select_override
     }
 
     /// Registers a custom async field resolver by key (e.g. `"Query.hello"` or `"hello"`).

@@ -2069,7 +2069,7 @@ pub(in crate::execution) fn collect_fields<'doc>(
     }
 }
 
-pub(in crate::execution) fn should_include(
+pub(crate) fn should_include(
     directives: &DirectiveList,
     variables: &JsonMap<String, JsonValue>,
 ) -> bool {
@@ -2095,7 +2095,7 @@ pub(in crate::execution) fn directive_bool_arg_with_vars(
     ast_value_to_json(val, variables)?.as_bool()
 }
 
-pub(in crate::execution) fn type_matches_condition(
+pub(crate) fn type_matches_condition(
     schema: &Schema,
     runtime_type: &str,
     condition: &str,

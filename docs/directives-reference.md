@@ -68,6 +68,7 @@ Requires the `database` feature (plus a database driver feature). See [Models, R
 | `@count` | `FIELD_DEFINITION` | `model`, `relation`, `scopes` | Count matching models or related models |
 | `@aggregate` | `FIELD_DEFINITION` | `model`, `column!`, `function!`, `relation`, `scopes` | Compute `COUNT`, `SUM`, `AVG`, `MIN`, or `MAX` |
 | `@paginate` | `FIELD_DEFINITION` | `type`, `model`, `scopes`, `builder`, `defaultCount`, `maxCount`, `edgeType` | Offset (`PAGINATOR`, `SIMPLE`) or Relay cursor (`CONNECTION`) pagination |
+| `@select` | `FIELD_DEFINITION`, `OBJECT` | `columns!` | Opt-in SQL column projection for `@all`, `@find`, `@first`, and `@paginate` |
 | `@bind` | `ARGUMENT_DEFINITION`, `INPUT_FIELD_DEFINITION`, `FIELD_DEFINITION` | `model`, `column`, `find` | Bind argument ID(s) to resolved model instance(s) |
 | `@scope` | `ARGUMENT_DEFINITION`, `INPUT_FIELD_DEFINITION`, `FIELD_DEFINITION` | `name` | Apply a registered model scope (`repeatable`) |
 | `@builder` | `ARGUMENT_DEFINITION`, `INPUT_FIELD_DEFINITION`, `FIELD_DEFINITION` | `method!`, `value` | Apply a registered custom query builder callback (`repeatable`) |

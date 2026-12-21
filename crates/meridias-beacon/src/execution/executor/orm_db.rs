@@ -61,12 +61,38 @@ fn resolve_model_for_directive<'a>(
     })
 }
 
+fn apply_select_projection(
+    schema: &ExecutableSchema,
+    doc: Option<&Valid<ExecutableDocument>>,
+    field: &Field,
+    items_path: &[&str],
+    model: &dyn ErasedModel,
+    variables: &JsonMap<String, JsonValue>,
+    spec: &mut crate::orm::QuerySpec,
+) {
+    if !schema.uses_select_projection() {
+        return;
+    }
+    spec.select_columns = crate::select::SelectColumns::resolve_columns_for_field(
+        schema.schema(),
+        doc,
+        field,
+        items_path,
+        model,
+        variables,
+        schema.has_custom_select_override(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_all_directive(
     schema: &ExecutableSchema,
+    doc: Option<&Valid<ExecutableDocument>>,
     parent_type: &str,
     field: &Field,
     all_dir: &Directive,
     argument_set: &ArgumentSet,
+    variables: &JsonMap<String, JsonValue>,
     query_auth: &QueryAuthContext,
     context: &dyn GraphQLContext,
 ) -> Result<ResolvedValue> {
@@ -90,7 +116,7 @@ pub(super) async fn resolve_all_directive(
     let _ = context;
 
     let model = resolve_model_for_directive(schema, field, all_dir, true)?;
-    let spec = crate::execution::batching::build_query_spec_with_auth(
+    let mut spec = crate::execution::batching::build_query_spec_with_auth(
         schema,
         Some(parent_type),
         field,
@@ -99,23 +125,27 @@ pub(super) async fn resolve_all_directive(
         false,
         Some(query_auth),
     )?;
+    apply_select_projection(schema, doc, field, &[], model.as_ref(), variables, &mut spec);
     let rows = model.query_all_with_models(&spec, schema.models()).await?;
     Ok(ResolvedValue::List(
         rows.into_iter().map(ResolvedValue::Object).collect(),
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_find_directive(
     schema: &ExecutableSchema,
+    doc: Option<&Valid<ExecutableDocument>>,
     parent_type: &str,
     field: &Field,
     find_dir: &Directive,
     argument_set: &ArgumentSet,
+    variables: &JsonMap<String, JsonValue>,
     query_auth: &QueryAuthContext,
 ) -> Result<ResolvedValue> {
     let model = resolve_model_for_directive(schema, field, find_dir, true)?;
     let fail = directive_bool_arg(find_dir, "fail").unwrap_or(false);
-    let spec = crate::execution::batching::build_query_spec_with_auth(
+    let mut spec = crate::execution::batching::build_query_spec_with_auth(
         schema,
         Some(parent_type),
         field,
@@ -124,20 +154,24 @@ pub(super) async fn resolve_find_directive(
         false,
         Some(query_auth),
     )?;
+    apply_select_projection(schema, doc, field, &[], model.as_ref(), variables, &mut spec);
     let row = model.fetch_find(&spec, fail).await?;
     Ok(row.map_or(ResolvedValue::Null, ResolvedValue::Object))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_first_directive(
     schema: &ExecutableSchema,
+    doc: Option<&Valid<ExecutableDocument>>,
     parent_type: &str,
     field: &Field,
     first_dir: &Directive,
     argument_set: &ArgumentSet,
+    variables: &JsonMap<String, JsonValue>,
     query_auth: &QueryAuthContext,
 ) -> Result<ResolvedValue> {
     let model = resolve_model_for_directive(schema, field, first_dir, true)?;
-    let spec = crate::execution::batching::build_query_spec_with_auth(
+    let mut spec = crate::execution::batching::build_query_spec_with_auth(
         schema,
         Some(parent_type),
         field,
@@ -146,6 +180,7 @@ pub(super) async fn resolve_first_directive(
         false,
         Some(query_auth),
     )?;
+    apply_select_projection(schema, doc, field, &[], model.as_ref(), variables, &mut spec);
     let row = model.fetch_first_with_models(&spec, schema.models()).await?;
     Ok(row.map_or(ResolvedValue::Null, ResolvedValue::Object))
 }

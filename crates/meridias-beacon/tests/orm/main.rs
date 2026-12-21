@@ -9,5 +9,7 @@ mod order_by;
 mod orm_models_and_filters;
 mod orm_queries_and_filters_e2e;
 mod orm_vertical_slice;
+#[cfg(feature = "database")]
+mod select;
 mod where_conditions;
 mod where_conditions_and_order_by_e2e;

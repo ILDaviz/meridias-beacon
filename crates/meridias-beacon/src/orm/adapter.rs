@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use laravel::db::{AssertSqlSafe, Builder, Condition, Connection, Driver, col};
+use laravel::db::{AssertSqlSafe, Builder, Condition, Connection, Driver, FromRow, Row, col};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::directives::TrashedMode;
@@ -298,6 +298,79 @@ impl<M: GraphQLModel> ModelAdapter<M> {
         Ok(Some(ordered))
     }
 
+    async fn exec_select_all(
+        &self,
+        query: Builder<M>,
+        select_columns: Option<&[String]>,
+    ) -> Result<Vec<Arc<dyn GraphQLObject>>> {
+        if let Some(cols) = select_columns
+            && let Some(rows) = self.try_exec_projected_all(&query, cols).await?
+        {
+            return Ok(rows);
+        }
+        let rows: Vec<M> = query
+            .get()
+            .await
+            .map_err(|err| MeridiasBeaconError::internal(format!("Database query failed: {err}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| Arc::new(row) as Arc<dyn GraphQLObject>)
+            .collect())
+    }
+
+    async fn exec_select_first(
+        &self,
+        query: Builder<M>,
+        select_columns: Option<&[String]>,
+    ) -> Result<Option<Arc<dyn GraphQLObject>>> {
+        if let Some(cols) = select_columns {
+            let limited = query.clone().limit(1);
+            if let Some(rows) = self.try_exec_projected_all(&limited, cols).await? {
+                return Ok(rows.into_iter().next());
+            }
+        }
+        let row: Option<M> = query
+            .first()
+            .await
+            .map_err(|err| MeridiasBeaconError::internal(format!("Database query failed: {err}")))?;
+        Ok(row.map(|r| Arc::new(r) as Arc<dyn GraphQLObject>))
+    }
+
+    async fn try_exec_projected_all(
+        &self,
+        query: &Builder<M>,
+        select_columns: &[String],
+    ) -> Result<Option<Vec<Arc<dyn GraphQLObject>>>> {
+        if select_columns.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.resolve_connection()?;
+        let driver = conn.driver();
+        let base_sql = query.to_sql().map_err(|err| {
+            MeridiasBeaconError::internal(format!("Failed to compile projected query: {err}"))
+        })?;
+        let Some(rewritten_sql) =
+            rewrite_select_sql(driver, M::table_name(), base_sql.text(), select_columns)
+        else {
+            return Ok(None);
+        };
+
+        let mut raw_q = conn.query(AssertSqlSafe(rewritten_sql));
+        for binding in base_sql.bindings().iter().cloned() {
+            raw_q = raw_q.bind(binding);
+        }
+
+        let rows: Vec<ProjectedModelRow<M>> = raw_q.select_as().await.map_err(|err| {
+            MeridiasBeaconError::internal(format!("Projected database query failed: {err}"))
+        })?;
+
+        Ok(Some(
+            rows.into_iter()
+                .map(|r| Arc::new(r.obj) as Arc<dyn GraphQLObject>)
+                .collect(),
+        ))
+    }
+
     async fn fetch_paginated_from_builder(
         &self,
         base_spec: &QuerySpec,
@@ -307,6 +380,7 @@ impl<M: GraphQLModel> ModelAdapter<M> {
         let mut count_spec = base_spec.clone();
         count_spec.order_by.clear();
         count_spec.limit = None;
+        let sel_cols = base_spec.select_columns.as_deref();
 
         if pagination.is_unlimited() {
             let rows: Vec<M> = ordered_query.get().await.map_err(|err| {
@@ -331,25 +405,21 @@ impl<M: GraphQLModel> ModelAdapter<M> {
             PaginationType::Simple => {
                 let window = pagination.resolve_window(None)?;
                 let fetch_limit = window.limit.saturating_add(1) as u64;
-                let mut rows: Vec<M> = ordered_query
-                    .offset(window.offset as u64)
-                    .limit(fetch_limit)
-                    .get()
-                    .await
-                    .map_err(|err| {
-                        MeridiasBeaconError::internal(format!(
-                            "Database simple pagination failed: {err}"
-                        ))
-                    })?;
+                let mut rows = self
+                    .exec_select_all(
+                        ordered_query
+                            .offset(window.offset as u64)
+                            .limit(fetch_limit),
+                        sel_cols,
+                    )
+                    .await?;
 
                 let has_more = rows.len() > window.limit;
                 if has_more {
                     rows.truncate(window.limit);
                 }
-                let items: Vec<ResolvedValue> = rows
-                    .into_iter()
-                    .map(|r| ResolvedValue::Object(Arc::new(r)))
-                    .collect();
+                let items: Vec<ResolvedValue> =
+                    rows.into_iter().map(ResolvedValue::Object).collect();
                 Ok(SimplePaginatorField::build(
                     items,
                     has_more,
@@ -359,35 +429,32 @@ impl<M: GraphQLModel> ModelAdapter<M> {
             }
             PaginationType::Paginator => {
                 let window = pagination.resolve_window(None)?;
-                let (total, rows): (usize, Vec<M>) = if pagination.needs_total {
+                let (total, rows): (usize, Vec<Arc<dyn GraphQLObject>>) = if pagination.needs_total
+                {
                     let cnt = self.fetch_count(&count_spec).await? as usize;
                     if cnt == 0 || window.offset >= cnt {
                         (cnt, Vec::new())
                     } else {
-                        let fetched = ordered_query
-                            .offset(window.offset as u64)
-                            .limit(window.limit as u64)
-                            .get()
-                            .await
-                            .map_err(|err| {
-                                MeridiasBeaconError::internal(format!(
-                                    "Database paginator query failed: {err}"
-                                ))
-                            })?;
+                        let fetched = self
+                            .exec_select_all(
+                                ordered_query
+                                    .offset(window.offset as u64)
+                                    .limit(window.limit as u64),
+                                sel_cols,
+                            )
+                            .await?;
                         (cnt, fetched)
                     }
                 } else {
                     let fetch_limit = window.limit.saturating_add(1) as u64;
-                    let mut fetched = ordered_query
-                        .offset(window.offset as u64)
-                        .limit(fetch_limit)
-                        .get()
-                        .await
-                        .map_err(|err| {
-                            MeridiasBeaconError::internal(format!(
-                                "Database paginator query failed: {err}"
-                            ))
-                        })?;
+                    let mut fetched = self
+                        .exec_select_all(
+                            ordered_query
+                                .offset(window.offset as u64)
+                                .limit(fetch_limit),
+                            sel_cols,
+                        )
+                        .await?;
                     let has_more = fetched.len() > window.limit;
                     if has_more {
                         fetched.truncate(window.limit);
@@ -399,10 +466,8 @@ impl<M: GraphQLModel> ModelAdapter<M> {
                     (inferred, fetched)
                 };
 
-                let items: Vec<ResolvedValue> = rows
-                    .into_iter()
-                    .map(|r| ResolvedValue::Object(Arc::new(r)))
-                    .collect();
+                let items: Vec<ResolvedValue> =
+                    rows.into_iter().map(ResolvedValue::Object).collect();
                 Ok(PaginatorField::build(
                     items,
                     total,
@@ -431,16 +496,14 @@ impl<M: GraphQLModel> ModelAdapter<M> {
                     }
                     if !pagination.needs_total {
                         let fetch_limit = window.limit.saturating_add(1) as u64;
-                        let mut rows: Vec<M> = ordered_query
-                            .offset(window.offset as u64)
-                            .limit(fetch_limit)
-                            .get()
-                            .await
-                            .map_err(|err| {
-                                MeridiasBeaconError::internal(format!(
-                                    "Database connection pagination failed: {err}"
-                                ))
-                            })?;
+                        let mut rows = self
+                            .exec_select_all(
+                                ordered_query
+                                    .offset(window.offset as u64)
+                                    .limit(fetch_limit),
+                                sel_cols,
+                            )
+                            .await?;
                         let has_next = rows.len() > window.limit;
                         if has_next {
                             rows.truncate(window.limit);
@@ -450,10 +513,8 @@ impl<M: GraphQLModel> ModelAdapter<M> {
                             .offset
                             .saturating_add(count)
                             .saturating_add(usize::from(has_next));
-                        let items: Vec<ResolvedValue> = rows
-                            .into_iter()
-                            .map(|r| ResolvedValue::Object(Arc::new(r)))
-                            .collect();
+                        let items: Vec<ResolvedValue> =
+                            rows.into_iter().map(ResolvedValue::Object).collect();
                         return Ok(ConnectionField::build(
                             items,
                             window.offset,
@@ -466,25 +527,21 @@ impl<M: GraphQLModel> ModelAdapter<M> {
                     }
 
                     let total = self.fetch_count(&count_spec).await? as usize;
-                    let rows: Vec<M> = if total == 0 || window.offset >= total {
+                    let rows: Vec<Arc<dyn GraphQLObject>> = if total == 0 || window.offset >= total
+                    {
                         Vec::new()
                     } else {
-                        ordered_query
-                            .offset(window.offset as u64)
-                            .limit(window.limit as u64)
-                            .get()
-                            .await
-                            .map_err(|err| {
-                                MeridiasBeaconError::internal(format!(
-                                    "Database connection pagination failed: {err}"
-                                ))
-                            })?
+                        self.exec_select_all(
+                            ordered_query
+                                .offset(window.offset as u64)
+                                .limit(window.limit as u64),
+                            sel_cols,
+                        )
+                        .await?
                     };
                     let count = rows.len();
-                    let items: Vec<ResolvedValue> = rows
-                        .into_iter()
-                        .map(|r| ResolvedValue::Object(Arc::new(r)))
-                        .collect();
+                    let items: Vec<ResolvedValue> =
+                        rows.into_iter().map(ResolvedValue::Object).collect();
                     return Ok(ConnectionField::build(
                         items,
                         window.offset,
@@ -498,25 +555,20 @@ impl<M: GraphQLModel> ModelAdapter<M> {
 
                 let total = self.fetch_count(&count_spec).await? as usize;
                 let window = pagination.resolve_window(Some(total))?;
-                let rows: Vec<M> = if window.limit == 0 {
+                let rows: Vec<Arc<dyn GraphQLObject>> = if window.limit == 0 {
                     Vec::new()
                 } else {
-                    ordered_query
-                        .offset(window.offset as u64)
-                        .limit(window.limit as u64)
-                        .get()
-                        .await
-                        .map_err(|err| {
-                            MeridiasBeaconError::internal(format!(
-                                "Database connection pagination failed: {err}"
-                            ))
-                        })?
+                    self.exec_select_all(
+                        ordered_query
+                            .offset(window.offset as u64)
+                            .limit(window.limit as u64),
+                        sel_cols,
+                    )
+                    .await?
                 };
                 let count = rows.len();
-                let items: Vec<ResolvedValue> = rows
-                    .into_iter()
-                    .map(|r| ResolvedValue::Object(Arc::new(r)))
-                    .collect();
+                let items: Vec<ResolvedValue> =
+                    rows.into_iter().map(ResolvedValue::Object).collect();
                 Ok(ConnectionField::build(
                     items,
                     window.offset,
@@ -666,15 +718,23 @@ impl<M: GraphQLModel> ModelAdapter<M> {
         }
 
         let fetch_limit = requested.saturating_add(1) as u64;
-        let mut rows: Vec<M> = query
-            .limit(fetch_limit)
-            .get()
-            .await
-            .map_err(|err| {
-                MeridiasBeaconError::internal(format!(
-                    "Database keyset connection pagination failed: {err}"
-                ))
-            })?;
+        // Keyset cursor encoding reads every sort column from the returned row.
+        let keyset_select_cols = base_spec.select_columns.as_ref().map(|cols| {
+            let mut merged = cols.clone();
+            for (col_name, _) in &sort_cols {
+                let bare = col_name.rsplit('.').next().unwrap_or(col_name);
+                if !merged.iter().any(|c| c == bare) {
+                    merged.push(bare.to_owned());
+                }
+            }
+            merged
+        });
+        let mut rows = self
+            .exec_select_all(
+                query.limit(fetch_limit),
+                keyset_select_cols.as_deref(),
+            )
+            .await?;
 
         let has_more_in_dir = rows.len() > requested;
         if has_more_in_dir {
@@ -697,8 +757,7 @@ impl<M: GraphQLModel> ModelAdapter<M> {
         };
 
         let mut items_with_cursors = Vec::with_capacity(rows.len());
-        for row in rows {
-            let obj: Arc<dyn GraphQLObject> = Arc::new(row);
+        for obj in rows {
             let mut key_vals = Vec::with_capacity(sort_cols.len());
             for (col_name, _) in &sort_cols {
                 key_vals.push(extract_object_field_json(obj.as_ref(), col_name));
@@ -841,15 +900,8 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
             return self.query_all_with_models(spec, &fallback_models).await;
         }
         let query = self.build_query(spec)?;
-        let rows: Vec<M> = query
-            .get()
+        self.exec_select_all(query, spec.select_columns.as_deref())
             .await
-            .map_err(|err| MeridiasBeaconError::internal(format!("Database query failed: {err}")))?;
-
-        Ok(rows
-            .into_iter()
-            .map(|row| Arc::new(row) as Arc<dyn GraphQLObject>)
-            .collect())
     }
 
     async fn query_all_with_models(
@@ -861,24 +913,16 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
 
         if !OrderByHandler::has_relation_clauses(&resolved_spec.order_by) {
             let query = self.build_query(&resolved_spec)?;
-            let rows: Vec<M> = query.get().await.map_err(|err| {
-                MeridiasBeaconError::internal(format!("Database query failed: {err}"))
-            })?;
-            return Ok(rows
-                .into_iter()
-                .map(|row| Arc::new(row) as Arc<dyn GraphQLObject>)
-                .collect());
+            return self
+                .exec_select_all(query, resolved_spec.select_columns.as_deref())
+                .await;
         }
 
         if let Some(ordered_query) = self.build_query_with_relation_orders(&resolved_spec, models)?
         {
-            let rows: Vec<M> = ordered_query.get().await.map_err(|err| {
-                MeridiasBeaconError::internal(format!("Database query failed: {err}"))
-            })?;
-            return Ok(rows
-                .into_iter()
-                .map(|row| Arc::new(row) as Arc<dyn GraphQLObject>)
-                .collect());
+            return self
+                .exec_select_all(ordered_query, resolved_spec.select_columns.as_deref())
+                .await;
         }
 
         // Unpushable fallback (e.g. `@morphTo`, `*Through`, cross-connection):
@@ -896,14 +940,9 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
 
         let limit = resolved_spec.limit.take();
         let query = self.build_query(&resolved_spec)?;
-        let rows: Vec<M> = query
-            .get()
-            .await
-            .map_err(|err| MeridiasBeaconError::internal(format!("Database query failed: {err}")))?;
-        let mut objects: Vec<Arc<dyn GraphQLObject>> = rows
-            .into_iter()
-            .map(|row| Arc::new(row) as Arc<dyn GraphQLObject>)
-            .collect();
+        let mut objects = self
+            .exec_select_all(query, resolved_spec.select_columns.as_deref())
+            .await?;
         OrderByHandler::sort_objects_by_relations(
             &mut objects,
             M::model_name(),
@@ -1169,16 +1208,18 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
             return self.fetch_keyset_connection(&base_spec, pagination).await;
         }
 
+        let sel_cols = base_spec.select_columns.as_deref();
+
         // Unlimited mode (`first: null` with `allowUnlimited`): single query with no LIMIT/OFFSET or COUNT(*).
         if pagination.is_unlimited() {
-            let rows: Vec<M> = self.build_query(&base_spec)?.get().await.map_err(|err| {
-                MeridiasBeaconError::internal(format!("Database unlimited pagination failed: {err}"))
-            })?;
+            let rows = self
+                .exec_select_all(self.build_query(&base_spec)?, sel_cols)
+                .await?;
             let total = rows.len();
             let per_page = total.max(1);
             let items: Vec<ResolvedValue> = rows
                 .into_iter()
-                .map(|r| ResolvedValue::Object(Arc::new(r)))
+                .map(ResolvedValue::Object)
                 .collect();
             return Ok(match pagination.pagination_type {
                 PaginationType::Paginator => PaginatorField::build(items, total, per_page, 1),
@@ -1188,7 +1229,6 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
                 }
             });
         }
-
         match pagination.pagination_type {
             PaginationType::Simple => {
                 let window = pagination.resolve_window(None)?;
@@ -1197,18 +1237,14 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
                     .build_query(&base_spec)?
                     .offset(window.offset as u64)
                     .limit(fetch_limit);
-                let mut rows: Vec<M> = query.get().await.map_err(|err| {
-                    MeridiasBeaconError::internal(format!("Database simple pagination failed: {err}"))
-                })?;
+                let mut rows = self.exec_select_all(query, sel_cols).await?;
 
                 let has_more = rows.len() > window.limit;
                 if has_more {
                     rows.truncate(window.limit);
                 }
-                let items: Vec<ResolvedValue> = rows
-                    .into_iter()
-                    .map(|r| ResolvedValue::Object(Arc::new(r)))
-                    .collect();
+                let items: Vec<ResolvedValue> =
+                    rows.into_iter().map(ResolvedValue::Object).collect();
                 Ok(SimplePaginatorField::build(
                     items,
                     has_more,
@@ -1219,22 +1255,20 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
             PaginationType::Paginator => {
                 let window = pagination.resolve_window(None)?;
 
-                let (total, rows): (usize, Vec<M>) = if pagination.needs_total {
+                let (total, rows): (usize, Vec<Arc<dyn GraphQLObject>>) = if pagination.needs_total
+                {
                     let cnt = self.fetch_count(&base_spec).await? as usize;
                     if cnt == 0 || window.offset >= cnt {
                         (cnt, Vec::new())
                     } else {
                         let fetched = self
-                            .build_query(&base_spec)?
-                            .offset(window.offset as u64)
-                            .limit(window.limit as u64)
-                            .get()
-                            .await
-                            .map_err(|err| {
-                                MeridiasBeaconError::internal(format!(
-                                    "Database paginator query failed: {err}"
-                                ))
-                            })?;
+                            .exec_select_all(
+                                self.build_query(&base_spec)?
+                                    .offset(window.offset as u64)
+                                    .limit(window.limit as u64),
+                                sel_cols,
+                            )
+                            .await?;
                         (cnt, fetched)
                     }
                 } else {
@@ -1243,16 +1277,13 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
                     // are all exact without running `COUNT(*)`.
                     let fetch_limit = window.limit.saturating_add(1) as u64;
                     let mut fetched = self
-                        .build_query(&base_spec)?
-                        .offset(window.offset as u64)
-                        .limit(fetch_limit)
-                        .get()
-                        .await
-                        .map_err(|err| {
-                            MeridiasBeaconError::internal(format!(
-                                "Database paginator query failed: {err}"
-                            ))
-                        })?;
+                        .exec_select_all(
+                            self.build_query(&base_spec)?
+                                .offset(window.offset as u64)
+                                .limit(fetch_limit),
+                            sel_cols,
+                        )
+                        .await?;
                     let has_more = fetched.len() > window.limit;
                     if has_more {
                         fetched.truncate(window.limit);
@@ -1264,10 +1295,8 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
                     (inferred, fetched)
                 };
 
-                let items: Vec<ResolvedValue> = rows
-                    .into_iter()
-                    .map(|r| ResolvedValue::Object(Arc::new(r)))
-                    .collect();
+                let items: Vec<ResolvedValue> =
+                    rows.into_iter().map(ResolvedValue::Object).collect();
                 Ok(PaginatorField::build(
                     items,
                     total,
@@ -1300,17 +1329,14 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
                     if !pagination.needs_total {
                         // Zero-COUNT fast path: fetch `limit + 1` rows in 1 SQL query to detect `hasNextPage`.
                         let fetch_limit = window.limit.saturating_add(1) as u64;
-                        let mut rows: Vec<M> = self
-                            .build_query(&base_spec)?
-                            .offset(window.offset as u64)
-                            .limit(fetch_limit)
-                            .get()
-                            .await
-                            .map_err(|err| {
-                                MeridiasBeaconError::internal(format!(
-                                    "Database connection pagination failed: {err}"
-                                ))
-                            })?;
+                        let mut rows = self
+                            .exec_select_all(
+                                self.build_query(&base_spec)?
+                                    .offset(window.offset as u64)
+                                    .limit(fetch_limit),
+                                sel_cols,
+                            )
+                            .await?;
                         let has_next = rows.len() > window.limit;
                         if has_next {
                             rows.truncate(window.limit);
@@ -1321,10 +1347,8 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
                             .saturating_add(count)
                             .saturating_add(usize::from(has_next));
                         let has_prev = window.offset > 0;
-                        let items: Vec<ResolvedValue> = rows
-                            .into_iter()
-                            .map(|r| ResolvedValue::Object(Arc::new(r)))
-                            .collect();
+                        let items: Vec<ResolvedValue> =
+                            rows.into_iter().map(ResolvedValue::Object).collect();
                         return Ok(ConnectionField::build(
                             items,
                             window.offset,
@@ -1338,27 +1362,23 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
 
                     // Forward connection needing exact `total`.
                     let total = self.fetch_count(&base_spec).await? as usize;
-                    let rows: Vec<M> = if total == 0 || window.offset >= total {
+                    let rows: Vec<Arc<dyn GraphQLObject>> = if total == 0 || window.offset >= total
+                    {
                         Vec::new()
                     } else {
-                        self.build_query(&base_spec)?
-                            .offset(window.offset as u64)
-                            .limit(window.limit as u64)
-                            .get()
-                            .await
-                            .map_err(|err| {
-                                MeridiasBeaconError::internal(format!(
-                                    "Database connection pagination failed: {err}"
-                                ))
-                            })?
+                        self.exec_select_all(
+                            self.build_query(&base_spec)?
+                                .offset(window.offset as u64)
+                                .limit(window.limit as u64),
+                            sel_cols,
+                        )
+                        .await?
                     };
                     let count = rows.len();
                     let has_next = window.offset.saturating_add(count) < total;
                     let has_prev = window.offset > 0;
-                    let items: Vec<ResolvedValue> = rows
-                        .into_iter()
-                        .map(|r| ResolvedValue::Object(Arc::new(r)))
-                        .collect();
+                    let items: Vec<ResolvedValue> =
+                        rows.into_iter().map(ResolvedValue::Object).collect();
                     return Ok(ConnectionField::build(
                         items,
                         window.offset,
@@ -1373,26 +1393,20 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
                 // Backward Relay pagination (`last` / `before`) needs total to compute starting offset.
                 let total = self.fetch_count(&base_spec).await? as usize;
                 let window = pagination.resolve_window(Some(total))?;
-                let rows: Vec<M> = if window.limit == 0 {
+                let rows: Vec<Arc<dyn GraphQLObject>> = if window.limit == 0 {
                     Vec::new()
                 } else {
                     let query = self
                         .build_query(&base_spec)?
                         .offset(window.offset as u64)
                         .limit(window.limit as u64);
-                    query.get().await.map_err(|err| {
-                        MeridiasBeaconError::internal(format!(
-                            "Database connection pagination failed: {err}"
-                        ))
-                    })?
+                    self.exec_select_all(query, sel_cols).await?
                 };
                 let count = rows.len();
                 let has_next = window.offset.saturating_add(count) < total;
                 let has_prev = window.offset > 0;
-                let items: Vec<ResolvedValue> = rows
-                    .into_iter()
-                    .map(|r| ResolvedValue::Object(Arc::new(r)))
-                    .collect();
+                let items: Vec<ResolvedValue> =
+                    rows.into_iter().map(ResolvedValue::Object).collect();
                 Ok(ConnectionField::build(
                     items,
                     window.offset,
@@ -1441,12 +1455,8 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
             return self.fetch_first_with_models(spec, &fallback_models).await;
         }
         let query = self.build_query(spec)?;
-        let row: Option<M> = query
-            .first()
+        self.exec_select_first(query, spec.select_columns.as_deref())
             .await
-            .map_err(|err| MeridiasBeaconError::internal(format!("Database query failed: {err}")))?;
-
-        Ok(row.map(|r| Arc::new(r) as Arc<dyn GraphQLObject>))
     }
 
     async fn fetch_first_with_models(
@@ -1463,10 +1473,9 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
         let mut first_spec = resolved_spec;
         first_spec.limit = Some(1);
         if let Some(ordered_query) = self.build_query_with_relation_orders(&first_spec, models)? {
-            let row: Option<M> = ordered_query.first().await.map_err(|err| {
-                MeridiasBeaconError::internal(format!("Database query failed: {err}"))
-            })?;
-            return Ok(row.map(|r| Arc::new(r) as Arc<dyn GraphQLObject>));
+            return self
+                .exec_select_first(ordered_query, first_spec.select_columns.as_deref())
+                .await;
         }
 
         Ok(self
@@ -1484,10 +1493,9 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
         let mut find_spec = spec.clone();
         find_spec.limit = Some(2);
         let query = self.build_query(&find_spec)?;
-        let mut rows: Vec<M> = query
-            .get()
-            .await
-            .map_err(|err| MeridiasBeaconError::internal(format!("Database query failed: {err}")))?;
+        let mut rows = self
+            .exec_select_all(query, find_spec.select_columns.as_deref())
+            .await?;
 
         match rows.len() {
             0 => {
@@ -1500,7 +1508,7 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
                     Ok(None)
                 }
             }
-            1 => Ok(Some(Arc::new(rows.remove(0)) as Arc<dyn GraphQLObject>)),
+            1 => Ok(Some(rows.remove(0))),
             _ => Err(MeridiasBeaconError::Execution(format!(
                 "The query for @find on model [{}] returned more than one result.",
                 M::model_name()
@@ -1722,4 +1730,114 @@ fn qualify_keyset_col(table_name: &str, col_name: &str) -> String {
     } else {
         format!("{table_name}.{col_name}")
     }
+}
+
+/// Quotes an SQL identifier matching `laravel-rust` 0.3.0's driver quoting rules
+/// (backticks for MySQL/MariaDB/SQLite, double quotes for PostgreSQL).
+fn quote_select_ident(driver: Driver, ident: &str) -> String {
+    match driver {
+        Driver::MySql | Driver::MariaDb | Driver::Sqlite => format!("`{ident}`"),
+        Driver::Postgres => format!("\"{ident}\""),
+    }
+}
+
+/// Rewrites a `select * from ...` or `select distinct * from ...` query compiled by
+/// `laravel::db::Builder<M>` to project only qualified `select_columns` from `table_name`.
+fn rewrite_select_sql(
+    driver: Driver,
+    table_name: &str,
+    sql: &str,
+    select_columns: &[String],
+) -> Option<String> {
+    if !is_safe_ident(table_name) || select_columns.is_empty() {
+        return None;
+    }
+
+    let (prefix, rest) = if let Some(rest) = sql.strip_prefix("select distinct * from ") {
+        ("select distinct ", rest)
+    } else {
+        let rest = sql.strip_prefix("select * from ")?;
+        ("select ", rest)
+    };
+
+    let tbl_q = quote_select_ident(driver, table_name);
+    let mut projected = Vec::with_capacity(select_columns.len());
+    for col_name in select_columns {
+        if !is_safe_ident(col_name) {
+            return None;
+        }
+        projected.push(format!("{tbl_q}.{}", quote_select_ident(driver, col_name)));
+    }
+
+    Some(format!("{prefix}{} from {rest}", projected.join(", ")))
+}
+
+#[derive(Debug, Clone)]
+struct ProjectedModelObject {
+    type_name: &'static str,
+    fields: BTreeMap<String, JsonValue>,
+}
+
+impl GraphQLObject for ProjectedModelObject {
+    fn type_name(&self) -> &str {
+        self.type_name
+    }
+
+    fn resolve_field(&self, field_name: &str) -> Result<Option<ResolvedValue>> {
+        Ok(self
+            .fields
+            .get(field_name)
+            .cloned()
+            .map(ResolvedValue::from_json))
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+struct ProjectedModelRow<M> {
+    obj: ProjectedModelObject,
+    _marker: std::marker::PhantomData<fn() -> M>,
+}
+
+impl<M: GraphQLModel> FromRow for ProjectedModelRow<M> {
+    fn from_row(row: &Row) -> laravel::Result<Self> {
+        let mut fields = BTreeMap::new();
+        for col_name in row.column_names() {
+            let val = decode_projected_column(row, col_name);
+            for meta_col in M::META.columns {
+                if meta_col.name == col_name && meta_col.field != col_name {
+                    fields.insert(meta_col.field.to_owned(), val.clone());
+                }
+            }
+            fields.insert(col_name.to_owned(), val);
+        }
+        Ok(Self {
+            obj: ProjectedModelObject {
+                type_name: M::model_name(),
+                fields,
+            },
+            _marker: std::marker::PhantomData,
+        })
+    }
+}
+
+fn decode_projected_column(row: &Row, name: &str) -> JsonValue {
+    if let Ok(v) = row.try_get::<Option<i64>>(name) {
+        return v.map_or(JsonValue::Null, JsonValue::from);
+    }
+    if let Ok(v) = row.try_get::<Option<f64>>(name) {
+        return v.map_or(JsonValue::Null, JsonValue::from);
+    }
+    if let Ok(v) = row.try_get::<Option<bool>>(name) {
+        return v.map_or(JsonValue::Null, JsonValue::from);
+    }
+    if let Ok(v) = row.try_get::<Option<String>>(name) {
+        return v.map_or(JsonValue::Null, JsonValue::String);
+    }
+    if let Ok(v) = row.try_get::<Option<laravel::db::Json<JsonValue>>>(name) {
+        return v.map_or(JsonValue::Null, |j| j.0);
+    }
+    JsonValue::Null
 }

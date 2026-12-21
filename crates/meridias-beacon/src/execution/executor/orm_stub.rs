@@ -14,12 +14,15 @@ use crate::execution::context::GraphQLContext;
 use crate::execution::schema::{ArgumentMap, ExecutableSchema, QueryAuthContext};
 use crate::execution::value::ResolvedValue;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_all_directive(
     _schema: &ExecutableSchema,
+    _doc: Option<&Valid<ExecutableDocument>>,
     _parent_type: &str,
     field: &Field,
     _all_dir: &Directive,
     _argument_set: &ArgumentSet,
+    _variables: &JsonMap<String, JsonValue>,
     _query_auth: &QueryAuthContext,
     _context: &dyn GraphQLContext,
 ) -> Result<ResolvedValue> {
@@ -29,12 +32,15 @@ pub(super) async fn resolve_all_directive(
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_find_directive(
     _schema: &ExecutableSchema,
+    _doc: Option<&Valid<ExecutableDocument>>,
     _parent_type: &str,
     field: &Field,
     _find_dir: &Directive,
     _argument_set: &ArgumentSet,
+    _variables: &JsonMap<String, JsonValue>,
     _query_auth: &QueryAuthContext,
 ) -> Result<ResolvedValue> {
     Err(MeridiasBeaconError::directive(format!(
@@ -43,12 +49,15 @@ pub(super) async fn resolve_find_directive(
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_first_directive(
     _schema: &ExecutableSchema,
+    _doc: Option<&Valid<ExecutableDocument>>,
     _parent_type: &str,
     field: &Field,
     _first_dir: &Directive,
     _argument_set: &ArgumentSet,
+    _variables: &JsonMap<String, JsonValue>,
     _query_auth: &QueryAuthContext,
 ) -> Result<ResolvedValue> {
     Err(MeridiasBeaconError::directive(format!(

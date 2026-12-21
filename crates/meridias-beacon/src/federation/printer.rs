@@ -247,6 +247,7 @@ const FALLBACK_INTERNAL_DIRECTIVES: &[&str] = &[
     "scoutBuilder",
     "feature",
     "tracing",
+    "select",
 ];
 
 fn default_schema_symbols() -> &'static DefaultSymbols {
