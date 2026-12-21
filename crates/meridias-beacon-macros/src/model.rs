@@ -164,6 +164,17 @@ fn unwrap_option(ty: &Type) -> &Type {
     ty
 }
 
+fn is_integer_type(ty: &Type) -> bool {
+    let inner = unwrap_option(ty);
+    let Some(seg) = last_segment(inner) else {
+        return false;
+    };
+    matches!(
+        seg.ident.to_string().as_str(),
+        "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+    )
+}
+
 fn first_generic_target(ty: &Type) -> Option<String> {
     let seg = last_segment(ty)?;
     let PathArguments::AngleBracketed(args) = &seg.arguments else {
@@ -496,13 +507,39 @@ pub(crate) fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStrea
     });
 
     let mut extracted_relations = Vec::new();
+    let mut integer_field_names = Vec::new();
     if let Fields::Named(named) = &mut item.fields {
         for field in &mut named.named {
+            if let Some(field_ident) = &field.ident
+                && is_integer_type(&field.ty)
+            {
+                integer_field_names.push(field_ident.unraw().to_string());
+            }
             if let Some(rel) = detect_relation(field)? {
                 extracted_relations.push(rel);
             }
         }
     }
+
+    let has_integer_key_method = if integer_field_names.is_empty() {
+        quote! {
+            fn has_integer_key() -> bool {
+                false
+            }
+        }
+    } else {
+        quote! {
+            fn has_integer_key() -> bool {
+                let pk = Self::primary_key();
+                let field_name = <Self as ::laravel::model::Model>::META
+                    .columns
+                    .iter()
+                    .find(|c| c.name == pk)
+                    .map_or(pk, |c| c.field);
+                matches!(field_name, #(#integer_field_names)|*)
+            }
+        }
+    };
 
     let (relations_method, relation_specs_method) = if extracted_relations.is_empty() {
         (None, None)
@@ -566,6 +603,8 @@ pub(crate) fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStrea
             fn model_name() -> &'static str {
                 #model_name
             }
+
+            #has_integer_key_method
 
             #connection_method
 

@@ -19,7 +19,8 @@ use meridias_beacon::execution::{ArgumentSetFactory, GraphQLObject, ResolvedValu
 use meridias_beacon::orm::bind::validation::{validate_bind_directive, validate_field_bindings};
 use meridias_beacon::orm::{
     AggregateFunction, BindDefinition, ErasedModel, GraphQLModel, ModelAdapter, ModelFilter,
-    ModelRegistry, PendingBinding, QuerySpec, extract_query_spec, resolve_bindings,
+    ModelRegistry, PendingBinding, QuerySpec, extract_query_spec, parse_integer_key_db_value,
+    resolve_bindings,
 };
 use meridias_beacon::provider::{MeridiasBeaconRegistry, MeridiasBeaconServiceProvider};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
@@ -600,4 +601,169 @@ async fn extract_query_spec_and_bind_resolution_and_validation(app: Application)
     let bad_col_err = validate_bind_directive(bad_col_arg, bad_col_dir, None, Some(&models))
         .expect_err("unknown column must fail");
     assert!(bad_col_err.to_string().contains("unknown column"));
+}
+
+/// Test ORM model with a string primary key verifying non-numeric IDs remain untouched.
+#[model(table = "phase5_code_items")]
+#[meridias_beacon::model(name = "Phase5CodeItem")]
+pub struct Phase5CodeItem {
+    /// String primary key.
+    pub id: String,
+    /// Display label.
+    pub label: String,
+}
+
+#[laravel::test(app = sqlite_orm_app)]
+async fn integer_primary_key_handles_non_numeric_ids_safely(app: Application) {
+    setup_items_table(&app).await;
+    let db = app.resolve::<DatabaseManager>().await;
+    let conn = db.default_connection().expect("sqlite connection");
+    conn.schema()
+        .create("phase5_code_items", |table| {
+            table.string("id").primary();
+            table.string("label");
+        })
+        .await
+        .expect("create string key table");
+
+    let item = create!(Phase5Item {
+        slug: "int-pk-test",
+        title: "Int PK Test",
+        status: "published",
+        score: 10,
+        notes: None,
+        tags: DbJson(vec![]),
+        archived: false,
+    })
+    .await
+    .expect("insert int item");
+
+    create!(Phase5CodeItem {
+        id: "non-numeric-id",
+        label: "Code Item",
+    })
+    .await
+    .expect("insert string key item");
+
+    assert!(Phase5Item::has_integer_key());
+    assert!(!Phase5CodeItem::has_integer_key());
+
+    assert!(parse_integer_key_db_value(&json!(42)).is_some());
+    assert!(parse_integer_key_db_value(&json!("42")).is_some());
+    assert!(parse_integer_key_db_value(&json!("-7")).is_some());
+    assert!(parse_integer_key_db_value(&json!("non-existing")).is_none());
+    assert!(parse_integer_key_db_value(&json!("01")).is_none());
+    assert!(parse_integer_key_db_value(&json!("1.5")).is_none());
+    assert!(parse_integer_key_db_value(&json!(1.5)).is_none());
+    assert!(parse_integer_key_db_value(&json!(true)).is_none());
+
+    let int_adapter = ModelAdapter::<Phase5Item>::new();
+    let str_adapter = ModelAdapter::<Phase5CodeItem>::new();
+
+    // @whereKey / find_by_pk_with_trashed with non-numeric ID returns None cleanly
+    assert!(
+        int_adapter
+            .find_by_pk_with_trashed(&json!("non-existing"), meridias_beacon::directives::TrashedMode::Without)
+            .await
+            .expect("query must succeed")
+            .is_none()
+    );
+    // Canonical numeric string still matches integer primary key
+    let found = int_adapter
+        .find_by_pk_with_trashed(
+            &json!(item.id.to_string()),
+            meridias_beacon::directives::TrashedMode::Without,
+        )
+        .await
+        .expect("numeric string lookup")
+        .expect("row found");
+    assert_eq!(field_json(found.as_ref(), "id"), json!(item.id));
+
+    // @eq, @in, @neq, @notIn, and @where on integer PK handle non-numeric IDs cleanly
+    for empty_filter in [
+        ModelFilter::Eq {
+            column: "id".to_owned(),
+            value: json!("non-existing"),
+        },
+        ModelFilter::WhereKey {
+            value: json!(["non-existing", "01"]),
+        },
+        ModelFilter::In {
+            column: "id".to_owned(),
+            values: vec![json!("abc")],
+        },
+        ModelFilter::Where {
+            column: "id".to_owned(),
+            operator: "=".to_owned(),
+            value: json!("non-existing"),
+            clause: None,
+        },
+    ] {
+        let rows = int_adapter
+            .query_all(&QuerySpec::new().with_filter(empty_filter))
+            .await
+            .expect("empty filter query succeeds");
+        assert!(rows.is_empty());
+    }
+
+    // Mixed @in keeps only valid numeric IDs
+    let mixed = int_adapter
+        .query_all(&QuerySpec::new().with_filter(ModelFilter::In {
+            column: "id".to_owned(),
+            values: vec![json!("non-existing"), json!(item.id.to_string())],
+        }))
+        .await
+        .expect("mixed IN query succeeds");
+    assert_eq!(mixed.len(), 1);
+
+    // @neq / @notIn with non-numeric ID returns all visible rows (no rows excluded)
+    let baseline_count = int_adapter
+        .query_all(&QuerySpec::new())
+        .await
+        .expect("baseline query succeeds")
+        .len();
+    assert!(baseline_count >= 1);
+    for all_filter in [
+        ModelFilter::Neq {
+            column: "id".to_owned(),
+            value: json!("non-existing"),
+        },
+        ModelFilter::NotIn {
+            column: "id".to_owned(),
+            values: vec![json!("non-existing")],
+        },
+    ] {
+        let rows = int_adapter
+            .query_all(&QuerySpec::new().with_filter(all_filter))
+            .await
+            .expect("neq/notIn query succeeds");
+        assert_eq!(rows.len(), baseline_count);
+    }
+
+    // update_record / delete_record with non-numeric ID return Ok(None)
+    assert!(
+        int_adapter
+            .update_record(&json!("non-existing"), &JsonMap::new())
+            .await
+            .expect("update non-numeric ID")
+            .is_none()
+    );
+    assert!(
+        int_adapter
+            .delete_record(&json!("non-existing"), false)
+            .await
+            .expect("delete non-numeric ID")
+            .is_none()
+    );
+
+    // String primary key models still find non-numeric IDs normally
+    let str_found = str_adapter
+        .find_by_pk_with_trashed(
+            &json!("non-numeric-id"),
+            meridias_beacon::directives::TrashedMode::Without,
+        )
+        .await
+        .expect("string key lookup")
+        .expect("string key row found");
+    assert_eq!(field_json(str_found.as_ref(), "label"), json!("Code Item"));
 }

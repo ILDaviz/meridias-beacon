@@ -21,7 +21,7 @@ use crate::pagination::{
 use crate::where_conditions::WhereConditionsHandler;
 
 use super::filters::{
-    ModelFilter, QuerySpec, apply_filters_qualified, json_to_db_value,
+    ModelFilter, QuerySpec, apply_filters_qualified_for_model, json_to_db_value,
     resolve_where_conditions_into_spec,
 };
 use super::model::{
@@ -219,11 +219,12 @@ impl<M: GraphQLModel> ModelAdapter<M> {
 
         // Apply all filters (supporting `orWhere` clauses), qualified with M::table_name()
         // so LEFT JOINs for relation @orderBy never cause ambiguous column references.
-        query = apply_filters_qualified(
+        query = apply_filters_qualified_for_model(
             query,
             &spec.filters,
             M::primary_key(),
             Some(M::table_name()),
+            M::has_integer_key(),
         )?;
 
         // Apply pre-compiled `@whereConditions` / `@whereHasConditions` or lazily compile fallback.
@@ -759,6 +760,10 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
 
     fn has_timestamps(&self) -> bool {
         M::has_timestamps()
+    }
+
+    fn has_integer_key(&self) -> bool {
+        M::has_integer_key()
     }
 
     fn soft_delete_column(&self) -> Option<&'static str> {
