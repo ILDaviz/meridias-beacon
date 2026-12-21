@@ -1,9 +1,10 @@
-//! AST manipulators for `@whereConditions` and `@whereHasConditions`.
+//! AST manipulators for `@whereConditions`, `@whereHasConditions`, and
+//! `@whereDoesntHaveConditions`.
 //!
-//! Generates typed `WhereConditions` / `WhereHasConditions` input types,
-//! `WhereConditionsRelation` input types, and restricted `<Prefix>Column` enums
-//! when `columns: [...]` is provided, and rewrites placeholder argument types
-//! (such as `where: _ @whereConditions(...)`).
+//! Generates typed `WhereConditions` / `WhereHasConditions` /
+//! `WhereDoesntHaveConditions` input types, `WhereConditionsRelation` input types,
+//! and restricted `<Prefix>Column` enums when `columns: [...]` is provided, and
+//! rewrites placeholder argument types (such as `where: _ @whereConditions(...)`).
 
 use std::sync::Arc;
 
@@ -16,7 +17,47 @@ use crate::ast::{ASTBuilder, ArgManipulator, DocumentAST, InputFieldManipulator}
 use crate::error::{MeridiasBeaconError, Result};
 
 use super::operator::{Operator, SQLOperator};
-use super::types::{WhereConditionsDirectiveConfig, column_to_enum_member};
+use super::types::{
+    WhereConditionsDirectiveConfig, column_to_enum_member, infer_doesnt_have_relation,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhereInputVariant {
+    Conditions,
+    Has,
+    DoesntHave,
+}
+
+impl WhereInputVariant {
+    const fn directive_name(self) -> &'static str {
+        match self {
+            Self::Conditions => "whereConditions",
+            Self::Has => "whereHasConditions",
+            Self::DoesntHave => "whereDoesntHaveConditions",
+        }
+    }
+
+    const fn input_suffix(self) -> &'static str {
+        match self {
+            Self::Conditions => "WhereConditions",
+            Self::Has => "WhereHasConditions",
+            Self::DoesntHave => "WhereDoesntHaveConditions",
+        }
+    }
+
+    fn resolve_relation(self, config: &WhereConditionsDirectiveConfig, fallback: &str) -> Option<String> {
+        match self {
+            Self::Conditions => None,
+            Self::Has => Some(config.relation.as_deref().unwrap_or(fallback).to_owned()),
+            Self::DoesntHave => Some(
+                config
+                    .relation
+                    .as_deref()
+                    .map_or_else(|| infer_doesnt_have_relation(fallback), str::to_owned),
+            ),
+        }
+    }
+}
 
 /// AST manipulator implementing `nuwave/lighthouse`'s `@whereConditions`.
 #[derive(Debug, Clone)]
@@ -75,8 +116,13 @@ impl WhereConditionsManipulator {
             pascal_case(field_name),
             pascal_case(arg_name)
         );
-        let (input_type_name, column_enum_name) =
-            ensure_where_conditions_types(document, self.operator.as_ref(), &config, &prefix, false)?;
+        let (input_type_name, column_enum_name) = ensure_where_conditions_types(
+            document,
+            self.operator.as_ref(),
+            &config,
+            &prefix,
+            WhereInputVariant::Conditions,
+        )?;
 
         let new_ty = rewrite_placeholder_type(&orig_ty, &input_type_name);
         set_field_arg_type(document, parent_type, field_name, arg_name, new_ty)?;
@@ -108,8 +154,13 @@ impl WhereConditionsManipulator {
 
         let config = WhereConditionsDirectiveConfig::from_directive(&directive, Some(document.schema()))?;
         let prefix = format!("{}{}", pascal_case(input_type), pascal_case(field_name));
-        let (input_type_name, column_enum_name) =
-            ensure_where_conditions_types(document, self.operator.as_ref(), &config, &prefix, false)?;
+        let (input_type_name, column_enum_name) = ensure_where_conditions_types(
+            document,
+            self.operator.as_ref(),
+            &config,
+            &prefix,
+            WhereInputVariant::Conditions,
+        )?;
 
         let new_ty = rewrite_placeholder_type(&orig_ty, &input_type_name);
         set_input_field_type(document, input_type, field_name, new_ty)?;
@@ -193,44 +244,14 @@ impl WhereHasConditionsManipulator {
         field_name: &str,
         arg_name: &str,
     ) -> Result<()> {
-        let Some((directive, orig_ty)) = lookup_field_arg_directive(
+        transform_has_arg(
+            self.operator.as_ref(),
             document,
             parent_type,
             field_name,
             arg_name,
-            "whereHasConditions",
-        ) else {
-            return Ok(());
-        };
-
-        let config = WhereConditionsDirectiveConfig::from_directive(&directive, Some(document.schema()))?;
-        let prefix = format!(
-            "{}{}{}",
-            pascal_case(parent_type),
-            pascal_case(field_name),
-            pascal_case(arg_name)
-        );
-        let (input_type_name, column_enum_name) =
-            ensure_where_conditions_types(document, self.operator.as_ref(), &config, &prefix, true)?;
-
-        let new_ty = rewrite_placeholder_type(&orig_ty, &input_type_name);
-        set_field_arg_type(document, parent_type, field_name, arg_name, new_ty)?;
-
-        let relation = config
-            .relation
-            .as_deref()
-            .unwrap_or(arg_name)
-            .to_owned();
-        record_metadata(
-            document,
-            &format!("whereHasConditions:{parent_type}.{field_name}.{arg_name}"),
-            &input_type_name,
-            column_enum_name.as_deref(),
-            &config,
-            Some(&relation),
-        );
-
-        Ok(())
+            WhereInputVariant::Has,
+        )
     }
 
     /// Transforms an input field on `input_type.field_name` annotated with `@whereHasConditions`.
@@ -240,35 +261,13 @@ impl WhereHasConditionsManipulator {
         input_type: &str,
         field_name: &str,
     ) -> Result<()> {
-        let Some((directive, orig_ty)) =
-            lookup_input_field_directive(document, input_type, field_name, "whereHasConditions")
-        else {
-            return Ok(());
-        };
-
-        let config = WhereConditionsDirectiveConfig::from_directive(&directive, Some(document.schema()))?;
-        let prefix = format!("{}{}", pascal_case(input_type), pascal_case(field_name));
-        let (input_type_name, column_enum_name) =
-            ensure_where_conditions_types(document, self.operator.as_ref(), &config, &prefix, true)?;
-
-        let new_ty = rewrite_placeholder_type(&orig_ty, &input_type_name);
-        set_input_field_type(document, input_type, field_name, new_ty)?;
-
-        let relation = config
-            .relation
-            .as_deref()
-            .unwrap_or(field_name)
-            .to_owned();
-        record_metadata(
+        transform_has_input_field(
+            self.operator.as_ref(),
             document,
-            &format!("whereHasConditions:{input_type}.{field_name}"),
-            &input_type_name,
-            column_enum_name.as_deref(),
-            &config,
-            Some(&relation),
-        );
-
-        Ok(())
+            input_type,
+            field_name,
+            WhereInputVariant::Has,
+        )
     }
 }
 
@@ -295,12 +294,183 @@ impl InputFieldManipulator for WhereHasConditionsManipulator {
     }
 }
 
+/// AST manipulator implementing `nuwave/lighthouse`'s `@whereDoesntHaveConditions`.
+#[derive(Debug, Clone)]
+pub struct WhereDoesntHaveConditionsManipulator {
+    operator: Arc<dyn Operator>,
+}
+
+impl Default for WhereDoesntHaveConditionsManipulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WhereDoesntHaveConditionsManipulator {
+    /// Creates a [`WhereDoesntHaveConditionsManipulator`] using the default [`SQLOperator`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            operator: Arc::new(SQLOperator),
+        }
+    }
+
+    /// Creates a [`WhereDoesntHaveConditionsManipulator`] backed by a custom [`Operator`].
+    #[must_use]
+    pub fn with_operator(operator: Arc<dyn Operator>) -> Self {
+        Self { operator }
+    }
+
+    /// Registers this manipulator on `builder` for `@whereDoesntHaveConditions`.
+    pub fn register_on_builder(self, builder: &mut ASTBuilder) {
+        let arg_m: Arc<dyn ArgManipulator> = Arc::new(self.clone());
+        let input_m: Arc<dyn InputFieldManipulator> = Arc::new(self);
+        builder.register_arg_manipulator("whereDoesntHaveConditions", arg_m);
+        builder.register_input_field_manipulator("whereDoesntHaveConditions", input_m);
+    }
+
+    /// Transforms an argument on `parent_type.field_name` annotated with
+    /// `@whereDoesntHaveConditions`.
+    pub fn transform_arg(
+        &self,
+        document: &mut DocumentAST,
+        parent_type: &str,
+        field_name: &str,
+        arg_name: &str,
+    ) -> Result<()> {
+        transform_has_arg(
+            self.operator.as_ref(),
+            document,
+            parent_type,
+            field_name,
+            arg_name,
+            WhereInputVariant::DoesntHave,
+        )
+    }
+
+    /// Transforms an input field on `input_type.field_name` annotated with
+    /// `@whereDoesntHaveConditions`.
+    pub fn transform_input_field(
+        &self,
+        document: &mut DocumentAST,
+        input_type: &str,
+        field_name: &str,
+    ) -> Result<()> {
+        transform_has_input_field(
+            self.operator.as_ref(),
+            document,
+            input_type,
+            field_name,
+            WhereInputVariant::DoesntHave,
+        )
+    }
+}
+
+impl ArgManipulator for WhereDoesntHaveConditionsManipulator {
+    fn manipulate_argument(
+        &self,
+        document: &mut DocumentAST,
+        parent_type: &str,
+        field_name: &str,
+        arg_name: &str,
+    ) -> Result<()> {
+        self.transform_arg(document, parent_type, field_name, arg_name)
+    }
+}
+
+impl InputFieldManipulator for WhereDoesntHaveConditionsManipulator {
+    fn manipulate_input_field(
+        &self,
+        document: &mut DocumentAST,
+        input_type: &str,
+        field_name: &str,
+    ) -> Result<()> {
+        self.transform_input_field(document, input_type, field_name)
+    }
+}
+
+fn transform_has_arg(
+    operator: &dyn Operator,
+    document: &mut DocumentAST,
+    parent_type: &str,
+    field_name: &str,
+    arg_name: &str,
+    variant: WhereInputVariant,
+) -> Result<()> {
+    let dir_name = variant.directive_name();
+    let Some((directive, orig_ty)) =
+        lookup_field_arg_directive(document, parent_type, field_name, arg_name, dir_name)
+    else {
+        return Ok(());
+    };
+
+    let config = WhereConditionsDirectiveConfig::from_directive(&directive, Some(document.schema()))?;
+    let prefix = format!(
+        "{}{}{}",
+        pascal_case(parent_type),
+        pascal_case(field_name),
+        pascal_case(arg_name)
+    );
+    let (input_type_name, column_enum_name) =
+        ensure_where_conditions_types(document, operator, &config, &prefix, variant)?;
+
+    let new_ty = rewrite_placeholder_type(&orig_ty, &input_type_name);
+    set_field_arg_type(document, parent_type, field_name, arg_name, new_ty)?;
+
+    let relation = variant.resolve_relation(&config, arg_name);
+    record_metadata(
+        document,
+        &format!("{dir_name}:{parent_type}.{field_name}.{arg_name}"),
+        &input_type_name,
+        column_enum_name.as_deref(),
+        &config,
+        relation.as_deref(),
+    );
+
+    Ok(())
+}
+
+fn transform_has_input_field(
+    operator: &dyn Operator,
+    document: &mut DocumentAST,
+    input_type: &str,
+    field_name: &str,
+    variant: WhereInputVariant,
+) -> Result<()> {
+    let dir_name = variant.directive_name();
+    let Some((directive, orig_ty)) =
+        lookup_input_field_directive(document, input_type, field_name, dir_name)
+    else {
+        return Ok(());
+    };
+
+    let config = WhereConditionsDirectiveConfig::from_directive(&directive, Some(document.schema()))?;
+    let prefix = format!("{}{}", pascal_case(input_type), pascal_case(field_name));
+    let (input_type_name, column_enum_name) =
+        ensure_where_conditions_types(document, operator, &config, &prefix, variant)?;
+
+    let new_ty = rewrite_placeholder_type(&orig_ty, &input_type_name);
+    set_input_field_type(document, input_type, field_name, new_ty)?;
+
+    let relation = variant.resolve_relation(&config, field_name);
+    record_metadata(
+        document,
+        &format!("{dir_name}:{input_type}.{field_name}"),
+        &input_type_name,
+        column_enum_name.as_deref(),
+        &config,
+        relation.as_deref(),
+    );
+
+    Ok(())
+}
+
 fn ensure_where_conditions_types(
     document: &mut DocumentAST,
     operator: &dyn Operator,
     config: &WhereConditionsDirectiveConfig,
     prefix: &str,
-    is_has_conditions: bool,
+    variant: WhereInputVariant,
 ) -> Result<(String, Option<String>)> {
     let op_enum = operator.enum_name();
     let default_op = operator.default_operator();
@@ -342,22 +512,12 @@ fn ensure_where_conditions_types(
     };
 
     let (input_name, relation_input_name) = if config.is_restricted() {
-        let suffix = if is_has_conditions {
-            "WhereHasConditions"
-        } else {
-            "WhereConditions"
-        };
-        let input_name = format!("{prefix}{suffix}");
+        let input_name = format!("{prefix}{}", variant.input_suffix());
         let relation_input_name = format!("{input_name}Relation");
         (input_name, relation_input_name)
-    } else if is_has_conditions {
-        (
-            "WhereHasConditions".to_owned(),
-            "WhereConditionsRelation".to_owned(),
-        )
     } else {
         (
-            "WhereConditions".to_owned(),
+            variant.input_suffix().to_owned(),
             "WhereConditionsRelation".to_owned(),
         )
     };
@@ -386,7 +546,7 @@ input {relation_input_name} {{
     }
 
     if !document.schema().types.contains_key(input_name.as_str()) {
-        let extra_has_fields = if is_has_conditions {
+        let extra_has_fields = if variant == WhereInputVariant::Has {
             format!(
                 "    \"The amount of related records to test (used with `@whereHasConditions`).\"\n    amount: Int\n    \"Nested condition tree applied to the related model.\"\n    condition: {input_name}\n"
             )

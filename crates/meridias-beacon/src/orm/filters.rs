@@ -1041,6 +1041,31 @@ fn extract_from_argument(
                     spec.where_conditions.push(node);
                 }
             }
+            "whereDoesntHaveConditions" => {
+                if val.is_null() {
+                    continue;
+                }
+                let config = WhereConditionsDirectiveConfig::from_directive(dir, ctx.schema)?;
+                let default_handler = WhereConditionsHandler::new();
+                let handler = ctx.where_handler.unwrap_or(&default_handler);
+                let has = handler.parse_doesnt_have_value(&val, &arg.name, &config, ctx.enums)?;
+                let mut node = WhereConditionNode::has(has);
+                if let Some(handler_name) = &config.handler {
+                    let cb = ctx
+                        .custom_handlers
+                        .and_then(|map| map.get(handler_name.as_str()))
+                        .ok_or_else(|| {
+                            MeridiasBeaconError::directive(format!(
+                                "Custom @whereDoesntHaveConditions handler `{handler_name}` on `{}` is not registered.",
+                                arg.name
+                            ))
+                        })?;
+                    node = cb(node, &config)?;
+                }
+                if !node.is_empty() {
+                    spec.where_conditions.push(node);
+                }
+            }
             "orderBy" => {
                 if val.is_null() {
                     continue;
@@ -1082,6 +1107,7 @@ fn extract_from_argument(
                 | "neq"
                 | "whereConditions"
                 | "whereHasConditions"
+                | "whereDoesntHaveConditions"
                 | "orderBy"
         )
     });

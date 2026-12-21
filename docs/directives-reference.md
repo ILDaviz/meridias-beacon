@@ -83,6 +83,7 @@ Requires the `database` feature (plus a database driver feature). See [Models, R
 | `@whereJsonContains` | `ARGUMENT_DEFINITION`, `INPUT_FIELD_DEFINITION` | `key` | JSON containment filter (`col` or `col->path`) |
 | `@whereConditions` | `ARGUMENT_DEFINITION`, `INPUT_FIELD_DEFINITION` | `columns`, `columnsEnum`, `handler` | Dynamic boolean `AND` / `OR` / `HAS` filter tree (`_` placeholder) |
 | `@whereHasConditions` | `ARGUMENT_DEFINITION`, `INPUT_FIELD_DEFINITION` | `relation`, `columns`, `columnsEnum`, `handler` | Dynamic existential relation filter (`_` placeholder) |
+| `@whereDoesntHaveConditions` | `ARGUMENT_DEFINITION`, `INPUT_FIELD_DEFINITION` | `relation`, `columns`, `columnsEnum`, `handler` | Dynamic negative existential relation filter (`NOT EXISTS`, `_` placeholder) |
 | `@orderBy` | `ARGUMENT_DEFINITION`, `INPUT_FIELD_DEFINITION` | `columns`, `columnsEnum`, `relations` | Dynamic sorting by columns, related columns, or relation aggregates (`_` placeholder) |
 
 <a name="relationships--eager-loading"></a>

@@ -139,6 +139,7 @@ const FALLBACK_INTERNAL_DIRECTIVES: &[&str] = &[
     "whereJsonContains",
     "whereConditions",
     "whereHasConditions",
+    "whereDoesntHaveConditions",
     "orderBy",
     "limit",
     "scope",

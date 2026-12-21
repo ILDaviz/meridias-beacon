@@ -167,7 +167,22 @@ query {
 ```
 
 > [!NOTE]
-> When `columns` or `columnsEnum` is specified on `@whereConditions` / `@whereHasConditions` / `@orderBy`, `column` expects an unquoted GraphQL enum member (such as `PUBLISHED` or `VIEWS`); when omitted, `column` accepts any column name as a `String`.
+> When `columns` or `columnsEnum` is specified on `@whereConditions` / `@whereHasConditions` / `@whereDoesntHaveConditions` / `@orderBy`, `column` expects an unquoted GraphQL enum member (such as `PUBLISHED` or `VIEWS`); when omitted, `column` accepts any column name as a `String`.
+
+Use `@whereDoesntHaveConditions` as the negative counterpart to `@whereHasConditions` to filter records by the absence of related models matching client-supplied conditions (compiled as a `HAS` check with `operator: LT, amount: 1` / `NOT EXISTS`):
+
+```graphql
+type Query {
+    posts(
+        doesntHaveComments: _ @whereDoesntHaveConditions(columns: ["body"])
+    ): [Post!]! @paginate
+}
+```
+
+- When `relation` is omitted, a leading `doesntHave` prefix on the argument name is stripped and lower-camel-cased (`doesntHaveComments` → `comments`, `doesntHaveUserCompany` → `userCompany`).
+- Passing a condition object (such as `{ column: BODY, operator: LIKE, value: "%spam%" }`) excludes records that have any matching related row, while keeping records with no related rows at all.
+- Passing `{}` returns only records with no related rows; passing `null` leaves the query unchanged.
+- Dot notation such as `relation: "user.company"` is supported for nested relation traversal.
 
 You can also lock allowed columns via `columnsEnum: "MyEnum"`, wrap incoming trees via `@whereConditions(handler: "...")` (`MeridiasBeaconServiceProvider::register_where_conditions_handler`), or register custom operators via `Operator` + `WhereConditionsConfig { allow_custom_operators: true }`.
 

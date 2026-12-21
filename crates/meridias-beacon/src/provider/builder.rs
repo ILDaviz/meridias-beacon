@@ -487,7 +487,7 @@ impl MeridiasBeaconServiceProvider {
     }
 
     /// Registers a named custom `@whereConditions(handler: "...")` /
-    /// `@whereHasConditions(handler: "...")` callback.
+    /// `@whereHasConditions(handler: "...")` / `@whereDoesntHaveConditions(handler: "...")` callback.
     #[must_use]
     pub fn register_where_conditions_handler<F>(
         mut self,

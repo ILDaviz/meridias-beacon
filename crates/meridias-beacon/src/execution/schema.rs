@@ -42,7 +42,7 @@ use crate::validation::{
 };
 use crate::where_conditions::{
     Operator, WhereConditionNode, WhereConditionsHandler, WhereConditionsHandlerCallback,
-    WhereConditionsManipulator, WhereHasConditionsManipulator,
+    WhereConditionsManipulator, WhereDoesntHaveConditionsManipulator, WhereHasConditionsManipulator,
 };
 use crate::auth::WhereAuthDirective;
 
@@ -1428,6 +1428,7 @@ fn parse_and_validate_document(
     PaginationManipulator::new().register_on_builder(&mut ast_builder);
     WhereConditionsManipulator::new().register_on_builder(&mut ast_builder);
     WhereHasConditionsManipulator::new().register_on_builder(&mut ast_builder);
+    WhereDoesntHaveConditionsManipulator::new().register_on_builder(&mut ast_builder);
     OrderByManipulator::new().register_on_builder(&mut ast_builder);
     ast_builder.manipulate(&mut document)?;
     #[cfg(feature = "global-id")]
@@ -1441,7 +1442,8 @@ fn parse_and_validate_document(
 
 /// Parses and validates SDL combined with `crate::DEFAULT_SCHEMA` (user-declared
 /// types and directives take precedence over defaults, and Fase 6-8 manipulators
-/// expand `@softDeletes`, `@paginate`, `@whereConditions`, `@whereHasConditions`, and `@orderBy`).
+/// expand `@softDeletes`, `@paginate`, `@whereConditions`, `@whereHasConditions`,
+/// `@whereDoesntHaveConditions`, and `@orderBy`).
 pub fn parse_and_validate_sdl(user_sdl: &str) -> Result<Valid<Schema>> {
     parse_and_validate_document(user_sdl).map(|(valid, _)| valid)
 }

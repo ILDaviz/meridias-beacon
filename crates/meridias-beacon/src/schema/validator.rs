@@ -468,7 +468,9 @@ fn validate_arg_or_input_directive(
             Ok(())
         }
         "whereConditions" => validate_where_conditions_directive(schema, dir, coord, false),
-        "whereHasConditions" => validate_where_conditions_directive(schema, dir, coord, true),
+        "whereHasConditions" | "whereDoesntHaveConditions" => {
+            validate_where_conditions_directive(schema, dir, coord, true)
+        }
         "orderBy" => validate_order_by_directive(schema, dir, coord),
         "upload" => validate_non_empty_optional_string(dir, "disk", coord),
         "sanitize" => validate_sanitize_directive(dir, coord),

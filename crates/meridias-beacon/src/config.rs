@@ -55,7 +55,7 @@ pub struct MeridiasBeaconConfig {
     #[env(with = OrderByConfig::from_env_override)]
     pub order_by: OrderByConfig,
 
-    /// Configuration for `@whereConditions` and `@whereHasConditions`.
+    /// Configuration for `@whereConditions`, `@whereHasConditions`, and `@whereDoesntHaveConditions`.
     #[env(with = WhereConditionsConfig::from_env_override)]
     pub where_conditions: WhereConditionsConfig,
 
@@ -458,7 +458,7 @@ impl OrderByConfig {
     }
 }
 
-/// Settings for `@whereConditions` and `@whereHasConditions`.
+/// Settings for `@whereConditions`, `@whereHasConditions`, and `@whereDoesntHaveConditions`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct WhereConditionsConfig {
     /// Allow custom operator handlers in dynamic where conditions.

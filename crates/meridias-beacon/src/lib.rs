@@ -273,6 +273,8 @@ pub use validation::{
 pub use where_conditions::{
     HasCondition, Operator, SQLOperator, WhereConditionNode, WhereConditionsDirective,
     WhereConditionsDirectiveConfig, WhereConditionsHandler, WhereConditionsHandlerCallback,
-    WhereConditionsManipulator, WhereHasConditionsDirective, WhereHasConditionsManipulator,
+    WhereConditionsManipulator, WhereDoesntHaveConditionsDirective,
+    WhereDoesntHaveConditionsManipulator, WhereHasConditionsDirective,
+    WhereHasConditionsManipulator,
 };
 
