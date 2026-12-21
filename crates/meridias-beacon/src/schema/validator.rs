@@ -46,7 +46,8 @@ impl SchemaValidator {
         validate_root_query(&valid)?;
         validate_lighthouse_directives(&valid, locator)?;
         #[cfg(feature = "federation")]
-        crate::federation::FederationSchemaValidator::new().validate(&valid)?;
+        crate::federation::FederationSchemaValidator::new()
+            .validate_with_metadata(&valid, Some(&document.metadata))?;
         Ok(valid)
     }
 }

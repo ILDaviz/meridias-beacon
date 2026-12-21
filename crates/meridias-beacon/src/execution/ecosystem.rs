@@ -245,7 +245,11 @@ pub(crate) async fn try_resolve_federation_field(
         "_service" => {
             #[cfg(feature = "federation")]
             {
-                let sdl = crate::federation::FederationPrinter::print(schema.schema());
+                let sdl = crate::federation::FederationPrinter::print_with_metadata(
+                    schema.schema(),
+                    crate::federation::FederationPrintOptions::default(),
+                    Some(schema.metadata()),
+                );
                 let mut map = std::collections::BTreeMap::new();
                 map.insert("sdl".to_owned(), ResolvedValue::from(sdl));
                 Ok(Some(ResolvedValue::Map(map)))

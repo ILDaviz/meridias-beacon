@@ -30,12 +30,16 @@ mod federation_tests {
     use meridias_beacon::error::{MeridiasBeaconError, Result};
     use meridias_beacon::execution::{GraphQLContext, ResolvedValue, UserGraphQLContext};
     use meridias_beacon::federation::{
-        ASTManipulator, BatchedEntityResolver, ComposeDirective, EntityResolver,
-        EntityResolverProvider, ExtendsDirective, ExternalDirective, FEDERATION_DIRECTIVE_NAMES,
-        FederationHelper, FederationPrinter, FederationSchemaValidator, FederationVersion,
-        FieldSet, InaccessibleDirective, InterfaceObjectDirective, KeyDirective, LinkDirective,
-        LinkImport, LinkPurpose, OverrideDirective, ProvidesDirective, RequiresDirective,
-        ShareableDirective, TagDirective, all_federation_directives,
+        ASTManipulator, AuthenticatedDirective, BatchedEntityResolver, CacheTagDirective,
+        ComposeDirective, ContextDirective, CostDirective, EntityResolver, EntityResolverProvider,
+        ExtendsDirective, ExternalDirective, FEDERATION_DIRECTIVE_NAMES,
+        FEDERATION_V2_DIRECTIVE_NAMES, FederationHelper, FederationPrintOptions,
+        FederationPrinter, FederationSchemaValidator, FederationVersion, FieldSet,
+        FromContextDirective, InaccessibleDirective, InterfaceObjectDirective, KeyDirective,
+        LinkDirective, LinkImport, LinkPurpose, ListSizeDirective, OverrideDirective,
+        PolicyDirective, ProvidesDirective, RequiresDirective, RequiresScopesDirective,
+        ShareableDirective, TagDirective, all_federation_directives, all_federation_v2_directives,
+        is_federation_v2_directive,
     };
     use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
@@ -814,6 +818,481 @@ mod federation_tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn all_8_federation_v2_directives_have_descriptors_and_parse_arguments() {
+        assert_eq!(FEDERATION_V2_DIRECTIVE_NAMES.len(), 8);
+        let descriptors = all_federation_v2_directives();
+        assert_eq!(descriptors.len(), 8);
+
+        let names: Vec<&str> = descriptors.iter().map(|d| d.name()).collect();
+        for expected in [
+            "authenticated",
+            "requiresScopes",
+            "policy",
+            "context",
+            "fromContext",
+            "cost",
+            "listSize",
+            "cacheTag",
+        ] {
+            assert!(names.contains(&expected), "missing v2 directive @{expected}");
+            assert!(is_federation_v2_directive(expected));
+        }
+
+        assert_eq!(AuthenticatedDirective.name(), "authenticated");
+        assert_eq!(RequiresScopesDirective::default().name(), "requiresScopes");
+        assert_eq!(PolicyDirective::default().name(), "policy");
+        assert_eq!(ContextDirective::default().name(), "context");
+        assert_eq!(FromContextDirective::default().name(), "fromContext");
+        assert_eq!(CostDirective::default().name(), "cost");
+        assert_eq!(ListSizeDirective::default().name(), "listSize");
+        assert_eq!(CacheTagDirective::default().name(), "cacheTag");
+
+        let doc = DocumentAST::from_sdl(
+            r#"
+            extend schema
+                @link(
+                    url: "https://specs.apollo.dev/federation/v2.12",
+                    import: [
+                        "@authenticated",
+                        "@requiresScopes",
+                        "@policy",
+                        "@context",
+                        "@fromContext",
+                        "@cost",
+                        "@listSize",
+                        "@cacheTag",
+                        "@key",
+                        "@tag"
+                    ]
+                )
+                @tag(name: "subgraph-v2")
+
+            scalar DateTime @authenticated @cost(weight: 1)
+
+            enum Role @requiresScopes(scopes: [["read:roles"]]) @cost(weight: 2) {
+                ADMIN @tag(name: "privileged")
+                MEMBER
+            }
+
+            interface Node @authenticated @context(name: "nodeCtx") {
+                id: ID!
+            }
+
+            union SearchResult @context(name: "searchCtx") = Product
+            extend union SearchResult @tag(name: "search")
+
+            input ProductFilter @tag(name: "filter") {
+                sku: String @cost(weight: 3)
+            }
+
+            type Product
+                @key(fields: "id")
+                @authenticated
+                @requiresScopes(scopes: [["read:products"], ["admin"]])
+                @policy(policies: [["catalog:view"]])
+                @context(name: "productCtx")
+                @context(name: "tenantCtx")
+                @cost(weight: 5)
+                @cacheTag(format: "product-{$key.id}")
+                @cacheTag(format: "catalog") {
+                id: ID!
+                name(ctx: String @fromContext(field: "$productCtx { id }")): String!
+                items(first: Int): [String!]!
+                    @listSize(assumedSize: 10, slicingArguments: ["first"], sizedFields: ["name"], requireOneSlicingArgument: false)
+            }
+
+            type Query {
+                products(filter: ProductFilter): [Product!]!
+                search: SearchResult
+            }
+            "#,
+        )
+        .expect("federation v2.12 schema with all 8 directives should parse");
+
+        let schema = doc.validate().expect("federation v2.12 schema should validate");
+        FederationSchemaValidator::new()
+            .validate_with_metadata(&schema, Some(&doc.metadata))
+            .expect("validator should accept all imported v2 directives");
+
+        let imported = FederationHelper::imported_v2_directives(&schema);
+        assert_eq!(imported.len(), 8);
+
+        let ExtendedType::Object(product) = schema.types.get("Product").unwrap() else {
+            panic!("Product must be object");
+        };
+        let req_scopes = RequiresScopesDirective::from_ast(
+            &product.directives.get("requiresScopes").unwrap().node,
+        )
+        .expect("valid @requiresScopes");
+        assert_eq!(
+            req_scopes.scopes,
+            vec![vec!["read:products".to_owned()], vec!["admin".to_owned()]]
+        );
+        let policy =
+            PolicyDirective::from_ast(&product.directives.get("policy").unwrap().node)
+                .expect("valid @policy");
+        assert_eq!(policy.policies, vec![vec!["catalog:view".to_owned()]]);
+        let contexts: Vec<String> = product
+            .directives
+            .get_all("context")
+            .map(|d| ContextDirective::from_ast(&d.node).unwrap().name)
+            .collect();
+        assert_eq!(contexts, vec!["productCtx", "tenantCtx"]);
+        let cost = CostDirective::from_ast(&product.directives.get("cost").unwrap().node)
+            .expect("valid @cost");
+        assert_eq!(cost.weight, 5);
+        let cache_tags: Vec<String> = product
+            .directives
+            .get_all("cacheTag")
+            .map(|d| CacheTagDirective::from_ast(&d.node).unwrap().format)
+            .collect();
+        assert_eq!(cache_tags, vec!["product-{$key.id}", "catalog"]);
+
+        let from_ctx = FromContextDirective::from_ast(
+            product.fields["name"].arguments[0]
+                .directives
+                .get("fromContext")
+                .unwrap(),
+        )
+        .expect("valid @fromContext");
+        assert_eq!(from_ctx.field.as_deref(), Some("$productCtx { id }"));
+
+        let list_size = ListSizeDirective::from_ast(
+            product.fields["items"].directives.get("listSize").unwrap(),
+        )
+        .expect("valid @listSize");
+        assert_eq!(list_size.assumed_size, Some(10));
+        assert_eq!(list_size.slicing_arguments, vec!["first"]);
+        assert_eq!(list_size.sized_fields, vec!["name"]);
+        assert!(!list_size.require_one_slicing_argument);
+    }
+
+    #[test]
+    fn federation_v2_directives_require_link_import_unless_app_defined() {
+        let unimported_cases = [
+            ("authenticated", r#"type Query { secret: String @authenticated }"#),
+            (
+                "requiresScopes",
+                r#"type Query { secret: String @requiresScopes(scopes: [["read"]]) }"#,
+            ),
+            (
+                "policy",
+                r#"type Query { secret: String @policy(policies: [["admin"]]) }"#,
+            ),
+            (
+                "context",
+                r#"type User @context(name: "u") { id: ID! } type Query { u: User }"#,
+            ),
+            (
+                "fromContext",
+                r#"type Query { f(x: String @fromContext(field: "$u { id }")): String }"#,
+            ),
+            ("cost", r#"type Query { f: String @cost(weight: 3) }"#),
+            (
+                "listSize",
+                r#"type Query { f: [String!]! @listSize(assumedSize: 5) }"#,
+            ),
+            (
+                "cacheTag",
+                r#"type Query { f: String @cacheTag(format: "items") }"#,
+            ),
+            // v2.3 @link importing only @key must still reject unimported @authenticated
+            (
+                "authenticated",
+                r#"
+                extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+                type User @key(fields: "id") { id: ID! secret: String @authenticated }
+                type Query { user: User }
+                "#,
+            ),
+            // Renamed import does not import the original directive name
+            (
+                "policy",
+                r#"
+                extend schema @link(url: "https://specs.apollo.dev/federation/v2.6", import: [{ name: "@policy", as: "@otherPolicy" }])
+                type Query { secret: String @policy(policies: [["admin"]]) }
+                "#,
+            ),
+            // Non-Apollo URL does not count as a Federation v2 import
+            (
+                "authenticated",
+                r#"
+                extend schema @link(url: "https://example.com/custom/v2.0", import: ["@authenticated"])
+                type Query { secret: String @authenticated }
+                "#,
+            ),
+            // Custom directive argument carrying unimported @cost
+            (
+                "cost",
+                r#"
+                directive @myCustom(arg: String @cost(weight: 1)) on FIELD_DEFINITION
+                type Query { ping: String @myCustom(arg: "a") }
+                "#,
+            ),
+        ];
+
+        for (expected_name, sdl) in unimported_cases {
+            let doc = DocumentAST::from_sdl(sdl).expect("parses");
+            let schema = doc.validate().expect("apollo validates");
+            let err = FederationSchemaValidator::new()
+                .validate_with_metadata(&schema, Some(&doc.metadata))
+                .expect_err(&format!("expected missing import error for @{expected_name}"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("@{expected_name}")) && msg.contains("@link"),
+                "unexpected error for @{expected_name}: {msg}"
+            );
+        }
+
+        // Singleton @link import syntax works.
+        for sdl in [
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.5", import: "@authenticated")
+            type User @key(fields: "id") { id: ID! secret: String @authenticated }
+            type Query { user: User }
+            "#,
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.6", import: { name: "@policy" })
+            type User @key(fields: "id") { id: ID! secret: String @policy(policies: [["admin"]]) }
+            type Query { user: User }
+            "#,
+        ] {
+            let doc = DocumentAST::from_sdl(sdl).expect("parses singleton import");
+            let schema = doc.validate().expect("validates singleton import");
+            FederationSchemaValidator::new()
+                .validate_with_metadata(&schema, Some(&doc.metadata))
+                .expect("singleton import passes validation");
+        }
+
+        // Invalid arguments on imported v2 directives fail validation cleanly.
+        for bad_sdl in [
+            r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.8", import: ["@context"])
+               type User @context(name: "") { id: ID! } type Query { u: User }"#,
+            r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.12", import: ["@cacheTag"])
+               type Query { f: String @cacheTag(format: "  ") }"#,
+            r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.5", import: ["@requiresScopes"])
+               type Query { f: String @requiresScopes(scopes: [[""]]) }"#,
+            r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.6", import: ["@policy"])
+               type Query { f: String @policy(policies: [[" "]]) }"#,
+            r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.8", import: ["@fromContext"])
+               type Query { f(x: String @fromContext(field: "")): String }"#,
+            r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@listSize"])
+               type Query { f: [String!]! @listSize(slicingArguments: [""]) }"#,
+        ] {
+            let doc = DocumentAST::from_sdl(bad_sdl).expect("parses");
+            let schema = doc.validate().expect("apollo validates");
+            assert!(
+                FederationSchemaValidator::new()
+                    .validate_with_metadata(&schema, Some(&doc.metadata))
+                    .is_err(),
+                "expected invalid v2 directive args error for:\n{bad_sdl}"
+            );
+        }
+
+        // App-defined directive sharing a name with a Federation v2 directive is allowed & preserved.
+        let app_doc = DocumentAST::from_sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            directive @policy(role: String!) on FIELD_DEFINITION
+
+            type User @key(fields: "id") {
+                id: ID!
+                email: String! @policy(role: "admin")
+            }
+
+            type Query {
+                user: User
+            }
+            "#,
+        )
+        .expect("app-defined @policy parses");
+        let app_schema = app_doc.validate().expect("app-defined @policy validates");
+        FederationSchemaValidator::new()
+            .validate_with_metadata(&app_schema, Some(&app_doc.metadata))
+            .expect("app-defined @policy must be allowed without @link import");
+
+        let printed = FederationPrinter::print_with_metadata(
+            &app_schema,
+            FederationPrintOptions::default(),
+            Some(&app_doc.metadata),
+        );
+        assert!(
+            printed.contains("directive @policy(role: String!) on FIELD_DEFINITION"),
+            "app-defined @policy definition must be preserved:\n{printed}"
+        );
+        assert!(
+            printed.contains("@policy(role: \"admin\")"),
+            "app-defined @policy application must be preserved:\n{printed}"
+        );
+    }
+
+    #[test]
+    fn federation_printer_prints_v2_directives_in_all_sdl_locations() {
+        let mut doc = DocumentAST::from_sdl(
+            r#"
+            extend schema
+                @link(
+                    url: "https://specs.apollo.dev/federation/v2.12",
+                    import: [
+                        "@authenticated",
+                        "@requiresScopes",
+                        "@policy",
+                        "@context",
+                        "@fromContext",
+                        "@cost",
+                        "@listSize",
+                        "@cacheTag",
+                        "@key",
+                        "@tag"
+                    ]
+                )
+                @tag(name: "schema-tag")
+
+            directive @customAttr(val: String @cost(weight: 4)) on FIELD_DEFINITION
+
+            scalar Timestamp @authenticated @cost(weight: 1)
+
+            enum AccessLevel @requiresScopes(scopes: [["read:access"]]) @cost(weight: 2) {
+                HIGH @tag(name: "restricted")
+                LOW
+            }
+
+            interface Entity @authenticated @context(name: "entityCtx") {
+                id: ID!
+            }
+
+            type Item @key(fields: "id") @cacheTag(format: "item-{$key.id}") {
+                id: ID!
+                name(ctx: String @fromContext(field: "$entityCtx { id }")): String!
+                    @customAttr(val: "ok")
+                    @policy(policies: [["items:read"]])
+                related(first: Int): [Item!]! @listSize(assumedSize: 5, slicingArguments: ["first"])
+            }
+
+            union Result @context(name: "resCtx") = Item
+            extend union Result @tag(name: "union-ext-tag")
+
+            input ItemInput @tag(name: "input-tag") {
+                title: String @cost(weight: 3)
+            }
+
+            type Query {
+                items(input: ItemInput): [Item!]! @guard
+                result: Result
+            }
+            "#,
+        )
+        .expect("parses");
+
+        ASTManipulator::new()
+            .manipulate(&mut doc)
+            .expect("manipulates");
+        let valid = doc.validate().expect("validates");
+        let sdl = FederationPrinter::print_with_metadata(
+            &valid,
+            FederationPrintOptions::default(),
+            Some(&doc.metadata),
+        );
+
+        for expected in [
+            "@tag(name: \"schema-tag\")",
+            "directive @customAttr(",
+            "val: String @cost(weight: 4)",
+            "scalar Timestamp @authenticated @cost(weight: 1)",
+            "enum AccessLevel @requiresScopes(scopes: [[\"read:access\"]]) @cost(weight: 2)",
+            "HIGH @tag(name: \"restricted\")",
+            "interface Entity @authenticated @context(name: \"entityCtx\")",
+            "@cacheTag(format: \"item-{$key.id}\")",
+            "@fromContext(field: \"$entityCtx { id }\")",
+            "@policy(policies: [[\"items:read\"]])",
+            "@listSize(assumedSize: 5, slicingArguments: [\"first\"])",
+            "union Result",
+            "@context(name: \"resCtx\")",
+            "@tag(name: \"union-ext-tag\")",
+            "input ItemInput @tag(name: \"input-tag\")",
+            "title: String @cost(weight: 3)",
+        ] {
+            assert!(
+                sdl.contains(expected),
+                "expected `{expected}` in printed Federation SDL:\n{sdl}"
+            );
+        }
+
+        for stripped in [
+            "@guard",
+            "federation__Scope",
+            "federation__Policy",
+            "federation__ContextFieldValue",
+            "directive @authenticated",
+            "directive @requiresScopes",
+            "directive @policy",
+            "directive @context",
+            "directive @fromContext",
+            "directive @cost",
+            "directive @listSize",
+            "directive @cacheTag",
+        ] {
+            assert!(
+                !sdl.contains(stripped),
+                "unexpected `{stripped}` in printed Federation SDL:\n{sdl}"
+            );
+        }
+
+        DocumentAST::from_sdl(&sdl)
+            .expect("printed v2 SDL re-parses")
+            .validate()
+            .expect("printed v2 SDL re-validates");
+    }
+
+    #[test]
+    fn federation_v2_app_defined_directive_survives_ast_cache_roundtrip() {
+        use std::sync::Arc;
+        use meridias_beacon::ast::ASTCache;
+        use meridias_beacon::schema::{InMemorySchemaSourceProvider, SchemaBuilder};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "meridias_fed_v2_cache_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        let sdl = r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            directive @policy(role: String!) on FIELD_DEFINITION
+
+            type User @key(fields: "id") {
+                id: ID!
+                email: String! @policy(role: "admin")
+            }
+
+            type Query {
+                user: User
+            }
+        "#;
+
+        let builder = SchemaBuilder::new(Arc::new(InMemorySchemaSourceProvider::new(
+            "schema.graphql",
+            sdl,
+        )))
+        .with_cache(ASTCache::file(tmp.clone()));
+
+        let first = builder.build_document_sync().expect("cold build succeeds");
+        assert!(!first.from_cache);
+        let second = builder.build_document_sync().expect("cached build succeeds");
+        assert!(second.from_cache);
+
+        let printed = FederationPrinter::print_with_metadata(
+            &second.valid_schema,
+            FederationPrintOptions::default(),
+            Some(&second.document.metadata),
+        );
+        assert!(printed.contains("directive @policy(role: String!) on FIELD_DEFINITION"));
+        assert!(printed.contains("@policy(role: \"admin\")"));
+
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[cfg(feature = "database")]

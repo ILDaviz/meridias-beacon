@@ -175,18 +175,23 @@ pub use feature_flags::{
 };
 #[cfg(feature = "federation")]
 pub use federation::{
-    ASTManipulator, BatchedEntityResolver, BatchedEntityResolverFn, BoxBatchedEntityFuture,
-    BoxEntityFuture, COMPOSE_DIRECTIVE_SDL, ComposeDirective, EXTENDS_DIRECTIVE_SDL,
+    ASTManipulator, AUTHENTICATED_DIRECTIVE_SDL, AuthenticatedDirective, BatchedEntityResolver,
+    BatchedEntityResolverFn, BoxBatchedEntityFuture, BoxEntityFuture, CACHE_TAG_DIRECTIVE_SDL,
+    COMPOSE_DIRECTIVE_SDL, CONTEXT_DIRECTIVE_SDL, COST_DIRECTIVE_SDL, CacheTagDirective,
+    ComposeDirective, ContextDirective, CostDirective, EXTENDS_DIRECTIVE_SDL,
     EXTERNAL_DIRECTIVE_SDL, EntityKey, EntityResolver, EntityResolverProvider, ExtendsDirective,
     ExternalDirective, FEDERATION_DIRECTIVE_NAMES, FEDERATION_V1_DIRECTIVE_NAMES,
-    FEDERATION_V2_ONLY_DIRECTIVE_NAMES, FederationHelper, FederationPrintOptions,
-    FederationPrinter, FederationSchemaValidator, FederationVersion, FieldSelection, FieldSet,
-    INACCESSIBLE_DIRECTIVE_SDL, INTERFACE_OBJECT_DIRECTIVE_SDL, InaccessibleDirective,
-    InterfaceObjectDirective, KEY_DIRECTIVE_SDL, KeyDirective, LINK_DIRECTIVE_SDL, LinkDirective,
-    LinkImport, LinkPurpose, OVERRIDE_DIRECTIVE_SDL, OverrideDirective, PROVIDES_DIRECTIVE_SDL,
-    ProvidesDirective, REQUIRES_DIRECTIVE_SDL, RequiresDirective, SHAREABLE_DIRECTIVE_SDL,
-    ShareableDirective, SingleEntityResolverFn, TAG_DIRECTIVE_SDL, TagDirective,
-    all_federation_directives, is_federation_directive,
+    FEDERATION_V2_DIRECTIVE_NAMES, FEDERATION_V2_ONLY_DIRECTIVE_NAMES, FROM_CONTEXT_DIRECTIVE_SDL,
+    FederationHelper, FederationPrintOptions, FederationPrinter, FederationSchemaValidator,
+    FederationVersion, FieldSelection, FieldSet, FromContextDirective, INACCESSIBLE_DIRECTIVE_SDL,
+    INTERFACE_OBJECT_DIRECTIVE_SDL, InaccessibleDirective, InterfaceObjectDirective,
+    KEY_DIRECTIVE_SDL, KeyDirective, LINK_DIRECTIVE_SDL, LIST_SIZE_DIRECTIVE_SDL, LinkDirective,
+    LinkImport, LinkPurpose, ListSizeDirective, OVERRIDE_DIRECTIVE_SDL, OverrideDirective,
+    POLICY_DIRECTIVE_SDL, PROVIDES_DIRECTIVE_SDL, PolicyDirective, ProvidesDirective,
+    REQUIRES_DIRECTIVE_SDL, REQUIRES_SCOPES_DIRECTIVE_SDL, RequiresDirective,
+    RequiresScopesDirective, SHAREABLE_DIRECTIVE_SDL, ShareableDirective, SingleEntityResolverFn,
+    TAG_DIRECTIVE_SDL, TagDirective, all_federation_directives, all_federation_v2_directives,
+    is_federation_directive, is_federation_v2_directive,
 };
 #[cfg(feature = "global-id")]
 pub use global_id::{

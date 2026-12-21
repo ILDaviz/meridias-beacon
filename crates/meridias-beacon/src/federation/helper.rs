@@ -1,6 +1,6 @@
 //! Federation version detection, `FieldSet` parsing, and entity key extraction utilities.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use apollo_compiler::Schema;
 use apollo_compiler::ast::{self, Selection};
@@ -9,7 +9,9 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::error::{MeridiasBeaconError, Result};
 
-use super::directives::{FEDERATION_V2_ONLY_DIRECTIVE_NAMES, KeyDirective, LinkDirective};
+use super::directives::{
+    FEDERATION_V2_DIRECTIVE_NAMES, FEDERATION_V2_ONLY_DIRECTIVE_NAMES, KeyDirective, LinkDirective,
+};
 
 /// Detected Apollo Federation specification version for a subgraph schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -300,6 +302,71 @@ impl FederationHelper {
         Self::link_directives(schema)
             .into_iter()
             .find(LinkDirective::is_federation_spec)
+    }
+
+    /// Returns the names (without `@`) of import-gated Apollo Federation v2 directives
+    /// explicitly imported via a Federation v2 `@link` directive.
+    ///
+    /// Renamed imports (e.g. `{ name: "@policy", as: "@customPolicy" }`) do not register
+    /// the original Federation directive name as imported.
+    #[must_use]
+    pub fn imported_v2_directives(schema: &Schema) -> Vec<String> {
+        let mut imported = Vec::new();
+        for link in Self::link_directives(schema) {
+            if !link.is_federation_v2_spec() {
+                continue;
+            }
+            for entry in link.import {
+                let raw_name = entry.name.trim_start_matches('@');
+                let alias_matches = entry
+                    .alias
+                    .as_deref()
+                    .is_none_or(|a| a.trim_start_matches('@') == raw_name);
+                if alias_matches
+                    && FEDERATION_V2_DIRECTIVE_NAMES.contains(&raw_name)
+                    && !imported.iter().any(|existing: &String| existing == raw_name)
+                {
+                    imported.push(raw_name.to_owned());
+                }
+            }
+        }
+        imported
+    }
+
+    /// Returns directive names that are explicitly defined by the application rather than
+    /// coming from `default-schema.graphql`.
+    ///
+    /// When `metadata` contains `crate::ast::document::USER_DIRECTIVES_METADATA_KEY`, it is
+    /// consulted directly (preserving accuracy across `ASTCache` round-trips). Otherwise,
+    /// `schema.sources` is inspected for definitions originating outside `default-schema.graphql`.
+    #[must_use]
+    pub fn app_defined_directives(
+        schema: &Schema,
+        metadata: Option<&BTreeMap<String, JsonValue>>,
+    ) -> HashSet<String> {
+        if let Some(meta) = metadata
+            && let Some(JsonValue::Array(arr)) =
+                meta.get(crate::ast::document::USER_DIRECTIVES_METADATA_KEY)
+        {
+            return arr
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+
+        let mut app_defined = HashSet::new();
+        for (name, def) in &schema.directive_definitions {
+            if let Some(loc) = def.location()
+                && schema.sources.get(&loc.file_id()).is_some_and(|src| {
+                    src.path().file_name().and_then(|n| n.to_str())
+                        != Some("default-schema.graphql")
+                })
+            {
+                app_defined.insert(name.as_str().to_owned());
+            }
+        }
+        app_defined
     }
 
     /// Returns all object type names carrying at least one `@key` directive (sorted deterministically).

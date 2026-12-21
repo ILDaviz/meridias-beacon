@@ -181,10 +181,18 @@ Requires the `federation` feature. See [Federation, Global ID, Search, Feature F
 | `@shareable` | `OBJECT`, `FIELD_DEFINITION` | — | Allow multiple subgraphs to resolve this field/type (`repeatable`) |
 | `@inaccessible` | Most schema definitions | — | Omit element from composed public supergraph |
 | `@override` | `FIELD_DEFINITION` | `from!`, `label` | Migrate field ownership from another subgraph |
-| `@tag` | Most schema definitions | `name!` | Attach contract metadata tag (`repeatable`) |
+| `@tag` | Most schema definitions, `SCHEMA` | `name!` | Attach contract metadata tag (`repeatable`) |
 | `@link` | `SCHEMA` | `url!`, `as`, `for`, `import` | Link Federation v2 spec into subgraph schema (`repeatable`) |
 | `@composeDirective` | `SCHEMA` | `name!` | Preserve custom directive in composed supergraph (`repeatable`) |
 | `@interfaceObject` | `OBJECT` | — | Represent a federated entity interface as an object (v2.3+) |
+| `@authenticated` | `FIELD_DEFINITION`, `OBJECT`, `INTERFACE`, `SCALAR`, `ENUM` | — | Require authenticated user at Apollo Router (v2.5+; must be imported via `@link`) |
+| `@requiresScopes` | `FIELD_DEFINITION`, `OBJECT`, `INTERFACE`, `SCALAR`, `ENUM` | `scopes!` | Require JWT scopes at Apollo Router (v2.5+; must be imported via `@link`) |
+| `@policy` | `FIELD_DEFINITION`, `OBJECT`, `INTERFACE`, `SCALAR`, `ENUM` | `policies!` | Require authorization policies at Apollo Router (v2.6+; must be imported via `@link`) |
+| `@context` | `OBJECT`, `INTERFACE`, `UNION` | `name!` | Declare named context for descendant arguments (v2.8+; `repeatable`, `@link`) |
+| `@fromContext` | `ARGUMENT_DEFINITION` | `field` | Read argument value from a named context (v2.8+; must be imported via `@link`) |
+| `@cost` | `ARGUMENT_DEFINITION`, `ENUM`, `FIELD_DEFINITION`, `INPUT_FIELD_DEFINITION`, `OBJECT`, `SCALAR` | `weight!` | Assign demand-control weight for router (v2.9+; must be imported via `@link`) |
+| `@listSize` | `FIELD_DEFINITION` | `assumedSize`, `slicingArguments`, `sizedFields`, `requireOneSlicingArgument` | Declare list cardinality for router cost analysis (v2.9+; `@link`) |
+| `@cacheTag` | `FIELD_DEFINITION`, `OBJECT` | `format!` | Attach router cache invalidation tag template (v2.12+; `repeatable`, `@link`) |
 
 <a name="relay-global-id-search-feature-flags--tracing"></a>
 ## Relay Global ID, Search, Feature Flags & Tracing
