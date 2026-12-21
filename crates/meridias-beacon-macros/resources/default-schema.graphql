@@ -467,6 +467,8 @@ directive @paginate(
     defaultCount: Int
     "Maximum permitted page size."
     maxCount: Int
+    "Allow clients to fetch all items at once by passing `first: null`. Requires `maxCount` to be `null`."
+    allowUnlimited: Boolean
     "Optional custom edge type name for `CONNECTION` pagination."
     edgeType: String
 ) on FIELD_DEFINITION
@@ -499,6 +501,8 @@ directive @hasMany(
     defaultCount: Int
     "Maximum permitted page size when paginated."
     maxCount: Int
+    "Allow clients to fetch all items at once by passing `first: null`. Requires `maxCount` to be `null`."
+    allowUnlimited: Boolean
     "Optional custom edge type name when `type: CONNECTION`."
     edgeType: String
 ) on FIELD_DEFINITION
@@ -515,6 +519,8 @@ directive @belongsToMany(
     defaultCount: Int
     "Maximum permitted page size when paginated."
     maxCount: Int
+    "Allow clients to fetch all items at once by passing `first: null`. Requires `maxCount` to be `null`."
+    allowUnlimited: Boolean
     "Optional custom edge type name when `type: CONNECTION`."
     edgeType: String
 ) on FIELD_DEFINITION
@@ -539,6 +545,8 @@ directive @hasManyThrough(
     defaultCount: Int
     "Maximum permitted page size when paginated."
     maxCount: Int
+    "Allow clients to fetch all items at once by passing `first: null`. Requires `maxCount` to be `null`."
+    allowUnlimited: Boolean
     "Optional custom edge type name when `type: CONNECTION`."
     edgeType: String
 ) on FIELD_DEFINITION
@@ -569,6 +577,8 @@ directive @morphMany(
     defaultCount: Int
     "Maximum permitted page size when paginated."
     maxCount: Int
+    "Allow clients to fetch all items at once by passing `first: null`. Requires `maxCount` to be `null`."
+    allowUnlimited: Boolean
     "Optional custom edge type name when `type: CONNECTION`."
     edgeType: String
 ) on FIELD_DEFINITION
@@ -585,6 +595,8 @@ directive @morphToMany(
     defaultCount: Int
     "Maximum permitted page size when paginated."
     maxCount: Int
+    "Allow clients to fetch all items at once by passing `first: null`. Requires `maxCount` to be `null`."
+    allowUnlimited: Boolean
     "Optional custom edge type name when `type: CONNECTION`."
     edgeType: String
 ) on FIELD_DEFINITION
@@ -601,6 +613,8 @@ directive @morphedByMany(
     defaultCount: Int
     "Maximum permitted page size when paginated."
     maxCount: Int
+    "Allow clients to fetch all items at once by passing `first: null`. Requires `maxCount` to be `null`."
+    allowUnlimited: Boolean
     "Optional custom edge type name when `type: CONNECTION`."
     edgeType: String
 ) on FIELD_DEFINITION

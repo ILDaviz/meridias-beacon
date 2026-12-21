@@ -260,12 +260,25 @@ type Query {
 <a name="paginating-relationships"></a>
 ### Paginating relationships
 
-All list relationship directives (`@hasMany`, `@belongsToMany`, `@hasManyThrough`, `@morphMany`, `@morphToMany`, `@morphedByMany`) accept `type`, `defaultCount`, `maxCount`, and `edgeType`:
+All list relationship directives (`@hasMany`, `@belongsToMany`, `@hasManyThrough`, `@morphMany`, `@morphToMany`, `@morphedByMany`) accept `type`, `defaultCount`, `maxCount`, `allowUnlimited`, and `edgeType`:
 
 ```graphql
 type User {
     id: ID!
     posts: [Post!]! @hasMany(type: PAGINATOR, defaultCount: 5, maxCount: 20)
     roles: [Role!]! @belongsToMany(type: CONNECTION, edgeType: "CustomRoleEdge")
+}
+```
+
+<a name="unlimited-pagination"></a>
+### Unlimited results (`allowUnlimited`)
+
+Enable `allowUnlimited: true` on `@paginate` or a paginated relation directive (or set `PaginationConfig::allow_unlimited` / `BEACON_PAGINATION_ALLOW_UNLIMITED=true`) to generate a nullable `first: Int` argument instead of `first: Int!`. Passing `first: null` returns all matching items on a single page without running a `COUNT(*)` query (and batch-loads all children in a single unwindowed query for nested relations).
+
+Combining `allowUnlimited: true` with a non-null `maxCount` is rejected at schema build time (and `first: null` is rejected at runtime if `max_count` is set after schema caching). Because `PaginationConfig::default()` sets `max_count: Some(100)`, either configure `max_count: None` or explicitly override it per field with `maxCount: null`:
+
+```graphql
+type Query {
+    allPosts: [Post!]! @paginate(allowUnlimited: true, maxCount: null)
 }
 ```

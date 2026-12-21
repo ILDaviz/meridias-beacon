@@ -1248,9 +1248,11 @@ impl ModelsLoader for PaginatedModelsLoader {
                 .collect());
         }
 
-        // Fast SQL window-function path (`ROW_NUMBER() OVER (PARTITION BY ...)`): avoids loading
-        // all children per parent into memory when paginating relations.
-        if let Some(windowed) = self.try_load_windowed_sql(parents, models).await? {
+        // Unlimited mode (`first: null` with `allowUnlimited`): skip windowed SQL and COUNT queries,
+        // loading all children for all parents in a single batched query.
+        if !self.pagination.is_unlimited()
+            && let Some(windowed) = self.try_load_windowed_sql(parents, models).await?
+        {
             return Ok(windowed);
         }
 

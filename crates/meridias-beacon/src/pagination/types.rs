@@ -125,6 +125,8 @@ pub struct PaginationArgs {
     pub needs_total: bool,
     /// Cursor mode for `PaginationType::Connection` (`Offset` default, `Keyset` opt-in).
     pub cursor_mode: CursorMode,
+    /// Whether unlimited results (`first: null`) are allowed for this field.
+    pub allow_unlimited: bool,
 }
 
 impl PaginationArgs {
@@ -142,6 +144,25 @@ impl PaginationArgs {
             max_count: None,
             needs_total: true,
             cursor_mode: CursorMode::Offset,
+            allow_unlimited: false,
+        }
+    }
+
+    /// Creates a [`PaginationArgs`] requesting all items in a single page (`first: null`).
+    #[must_use]
+    pub const fn unlimited(pagination_type: PaginationType) -> Self {
+        Self {
+            pagination_type,
+            first: None,
+            page: 1,
+            after: None,
+            last: None,
+            before: None,
+            default_count: None,
+            max_count: None,
+            needs_total: false,
+            cursor_mode: CursorMode::Offset,
+            allow_unlimited: true,
         }
     }
 
@@ -164,6 +185,7 @@ impl PaginationArgs {
             max_count: None,
             needs_total: true,
             cursor_mode: CursorMode::Offset,
+            allow_unlimited: false,
         }
     }
 
@@ -181,6 +203,13 @@ impl PaginationArgs {
         self
     }
 
+    /// Enables or disables unlimited (`first: null`) pagination mode.
+    #[must_use]
+    pub const fn with_allow_unlimited(mut self, allow_unlimited: bool) -> Self {
+        self.allow_unlimited = allow_unlimited;
+        self
+    }
+
     /// Extracts and validates [`PaginationArgs`] from coerced GraphQL field arguments,
     /// directive overrides (`defaultCount`, `maxCount`), and global [`PaginationConfig`].
     pub fn from_args(
@@ -190,11 +219,41 @@ impl PaginationArgs {
         directive_max_count: Option<usize>,
         config: &PaginationConfig,
     ) -> Result<Self> {
-        let default_count =
-            directive_default_count.or_else(|| config.default_count.and_then(|v| usize::try_from(v).ok()));
-        let max_count =
-            directive_max_count.or_else(|| config.max_count.and_then(|v| usize::try_from(v).ok()));
+        Self::from_args_with_options(
+            pagination_type,
+            args,
+            directive_default_count.map(Some),
+            directive_max_count.map(Some),
+            None,
+            config,
+        )
+    }
 
+    /// Variant of [`Self::from_args`] preserving explicit `null` overrides on `defaultCount` /
+    /// `maxCount` and per-directive `allowUnlimited`.
+    ///
+    /// - `None`: argument omitted on the directive (falls back to `config`).
+    /// - `Some(None)`: argument explicitly set to `null` (overrides `config`).
+    /// - `Some(Some(n))`: argument explicitly set to `n`.
+    pub fn from_args_with_options(
+        pagination_type: PaginationType,
+        args: &BTreeMap<String, JsonValue>,
+        directive_default_count: Option<Option<usize>>,
+        directive_max_count: Option<Option<usize>>,
+        directive_allow_unlimited: Option<bool>,
+        config: &PaginationConfig,
+    ) -> Result<Self> {
+        let default_count = match directive_default_count {
+            Some(explicit) => explicit,
+            None => config.default_count.and_then(|v| usize::try_from(v).ok()),
+        };
+        let max_count = match directive_max_count {
+            Some(explicit) => explicit,
+            None => config.max_count.and_then(|v| usize::try_from(v).ok()),
+        };
+        let allow_unlimited = directive_allow_unlimited.unwrap_or(config.allow_unlimited);
+
+        let explicit_null_first = args.get("first").is_some_and(JsonValue::is_null);
         let raw_first = parse_optional_non_negative_int(args.get("first"), "first")?;
         let raw_last = parse_optional_non_negative_int(args.get("last"), "last")?;
         let raw_page = parse_optional_non_negative_int(args.get("page"), "page")?;
@@ -216,16 +275,53 @@ impl PaginationArgs {
             ));
         }
 
-        let first = match pagination_type {
-            PaginationType::Connection => {
-                if raw_last.is_some() {
-                    None
-                } else {
-                    raw_first.or(default_count)
-                }
-            }
-            PaginationType::Paginator | PaginationType::Simple => raw_first.or(default_count),
+        let is_backward_connection =
+            pagination_type == PaginationType::Connection && raw_last.is_some();
+        let first = if is_backward_connection || explicit_null_first {
+            None
+        } else {
+            raw_first.or(default_count)
         };
+
+        if !is_backward_connection && first.is_none() {
+            if let Some(max) = max_count
+                && (allow_unlimited || explicit_null_first)
+            {
+                return Err(MeridiasBeaconError::Execution(format!(
+                    "Maximum count of {max} items requested exceeded (requested unlimited)."
+                )));
+            }
+
+            if allow_unlimited {
+                // All items fit on a single page, so requested page/cursors are irrelevant.
+                return Ok(Self {
+                    pagination_type,
+                    first: None,
+                    page: 1,
+                    after: None,
+                    last: None,
+                    before: None,
+                    default_count,
+                    max_count: None,
+                    needs_total: false,
+                    cursor_mode: config.cursor_mode,
+                    allow_unlimited: true,
+                });
+            }
+
+            if explicit_null_first {
+                return Err(MeridiasBeaconError::Execution(
+                    "Unlimited pagination (`first: null`) is not allowed on this field.".to_owned(),
+                ));
+            }
+
+            if pagination_type != PaginationType::Connection {
+                return Err(MeridiasBeaconError::Execution(
+                    "Pagination requires a `first` argument or a configured `defaultCount`."
+                        .to_owned(),
+                ));
+            }
+        }
 
         let effective_count = first.or(raw_last);
         if let (Some(count), Some(max)) = (effective_count, max_count)
@@ -234,12 +330,6 @@ impl PaginationArgs {
             return Err(MeridiasBeaconError::Execution(format!(
                 "Maximum count of {max} items requested exceeded (requested {count})."
             )));
-        }
-
-        if pagination_type != PaginationType::Connection && first.is_none() {
-            return Err(MeridiasBeaconError::Execution(
-                "Pagination requires a `first` argument or a configured `defaultCount`.".to_owned(),
-            ));
         }
 
         let page = raw_page.unwrap_or(1).max(1);
@@ -255,6 +345,7 @@ impl PaginationArgs {
             max_count,
             needs_total: !matches!(pagination_type, PaginationType::Simple),
             cursor_mode: config.cursor_mode,
+            allow_unlimited: allow_unlimited && !is_backward_connection,
         })
     }
 
@@ -273,9 +364,24 @@ impl PaginationArgs {
         self.first == Some(0) || self.last == Some(0)
     }
 
+    /// Returns `true` when unlimited results (`first: null` with `allow_unlimited`) were requested.
+    #[must_use]
+    pub const fn is_unlimited(&self) -> bool {
+        self.allow_unlimited && self.first.is_none() && self.last.is_none()
+    }
+
     /// Computes the exact 0-based offset & limit window, optionally using `total` for
     /// backward Relay (`last`/`before`) cursor calculations.
     pub fn resolve_window(&self, total: Option<usize>) -> Result<PaginationWindow> {
+        if self.is_unlimited() {
+            return Ok(PaginationWindow {
+                offset: 0,
+                limit: total.unwrap_or(usize::MAX),
+                current_page: 1,
+                is_backward: false,
+                has_previous_page: false,
+            });
+        }
         match self.pagination_type {
             PaginationType::Paginator | PaginationType::Simple => {
                 let limit = self.first.or(self.default_count).unwrap_or(10);

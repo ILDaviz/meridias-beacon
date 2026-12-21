@@ -1494,6 +1494,18 @@ pub fn directive_usize_arg(directive: &Directive, arg_name: &str) -> Option<usiz
     }
 }
 
+/// Helper to read an optional non-negative `usize` directive argument, distinguishing
+/// omitted (`None`), explicit `null` (`Some(None)`), and explicit integer (`Some(Some(n))`).
+#[must_use]
+pub fn directive_optional_usize_arg(directive: &Directive, arg_name: &str) -> Option<Option<usize>> {
+    let val = directive.specified_argument_by_name(arg_name)?;
+    match val.as_ref() {
+        apollo_compiler::ast::Value::Null => Some(None),
+        apollo_compiler::ast::Value::Int(i) => i.as_str().parse::<usize>().ok().map(Some),
+        _ => None,
+    }
+}
+
 /// Helper to read a list of string arguments from an AST directive (e.g. `@all(scopes: ["..."])`).
 #[must_use]
 pub fn directive_string_list_arg(directive: &Directive, arg_name: &str) -> Vec<String> {
