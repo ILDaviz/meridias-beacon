@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-21
+
+### Fixed
+
+- **GraphQL `ID` scalar serialization**: `ID` and `ID!` fields backed by integer values (`i64`/`u64`) now always serialize as JSON strings (per the GraphQL specification) across both the generic and hoisted fast paths.
+- **Paginated query complexity DoS protection**: `MaxQueryComplexityRule` now multiplies `child_complexity` by `first`/`last` (falling back to `defaultCount`/arg default, with saturating arithmetic and `first: 0` costing `1`) on `@paginate` and paginated relation fields (`hasMany`, `belongsToMany`, `hasManyThrough`, `morphMany`, `morphToMany`, `morphedByMany` with `type:`). Explicit `@complexity(...)` directives continue to override the default multiplier.
+- **Generator stubs**: Fixed minor stub issues alongside docs/reference updates.
+
+### Performance
+
+- **SQL pushdown & keyset cursors**: Pushed `@orderBy` relation/aggregate clauses and `PaginatedModelsLoader` window queries (`ROW_NUMBER()`/`COUNT(*) OVER`) down to SQL, completed `COUNT(*)` elision across fragments/aliases/`@skip`/`@include`/`first: 0`, and added opt-in `CursorMode::Keyset` (`@paginate(cursorMode: KEYSET)` / `BEACON_PAGINATION_CURSOR_MODE`).
+- **Auth, cache & scalar hot paths**: Memoized auth guards per request, skipped guards on unprotected scalars, optimized Redis subscription storage (`MGET`/pipeline), reduced `QueryCache` lock contention, bounded query/subscription logs, and added zero-copy hoisted scalar execution.
+
+### Changed
+
+- **Console CLI commands**: Renamed `beacon:*` console commands to `meridias:*`.
+- **Documentation**: Completed user guides, rustdoc, and directives quick reference.
+
 ## [0.1.1] - 2026-12-17
 
 ### Added

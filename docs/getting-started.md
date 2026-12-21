@@ -34,7 +34,7 @@ rust-version = "1.99"
 
 [dependencies]
 laravel-rust = { version = "0.3.0", default-features = false, features = ["database-sqlite"] }
-meridias-beacon = { version = "0.1.1", default-features = false, features = ["database-sqlite"] }
+meridias-beacon = { version = "0.1.2", default-features = false, features = ["database-sqlite"] }
 serde_json = "1"
 ```
 

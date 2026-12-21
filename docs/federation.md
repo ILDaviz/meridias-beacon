@@ -17,7 +17,7 @@
 Enable the `federation` feature on `meridias-beacon`:
 
 ```toml
-meridias-beacon = { version = "0.1.1", default-features = false, features = ["federation", "database-sqlite"] }
+meridias-beacon = { version = "0.1.2", default-features = false, features = ["federation", "database-sqlite"] }
 ```
 
 <a name="federated-sdl--directives"></a>

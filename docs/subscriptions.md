@@ -22,7 +22,7 @@ Enable the `subscriptions` feature on `meridias-beacon` (and `reverb` on `larave
 
 ```toml
 laravel-rust = { version = "0.3.0", default-features = false, features = ["database-sqlite", "reverb"] }
-meridias-beacon = { version = "0.1.1", default-features = false, features = ["database-sqlite", "subscriptions"] }
+meridias-beacon = { version = "0.1.2", default-features = false, features = ["database-sqlite", "subscriptions"] }
 ```
 
 Configure `SubscriptionsConfig` on `MeridiasBeaconServiceProvider`:
