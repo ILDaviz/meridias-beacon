@@ -150,7 +150,7 @@ const DEFAULT_MAX_LOGGED_QUERIES: usize = 1024;
 
 /// Thread-safe bounded in-memory log of GraphQL HTTP requests recorded by [`LogGraphQLQueries`].
 ///
-/// Retains the most recent [`DEFAULT_MAX_LOGGED_QUERIES`] entries (`1024`) to prevent unbounded
+/// Retains the most recent `DEFAULT_MAX_LOGGED_QUERIES` entries (`1024`) to prevent unbounded
 /// memory growth under long-running production workloads.
 #[derive(Debug, Clone, Default)]
 pub struct GraphQLQueryLog {
