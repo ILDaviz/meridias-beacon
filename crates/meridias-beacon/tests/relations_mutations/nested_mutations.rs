@@ -1464,3 +1464,198 @@ async fn resolve_nested_from_args_and_many_operations(app: Application) {
     assert_eq!(upserted.len(), 2);
     assert_eq!(query::<P7User>().count().await.unwrap(), 4);
 }
+
+#[laravel::test(app = sqlite_nested_app)]
+async fn nested_mutations_scope_to_parent_rejects_foreign_and_missing_ids(app: Application) {
+    setup_tables(&app).await;
+
+    let models = test_registry();
+    let user_model = models.get("P7User").unwrap().as_ref();
+    let role_model = models.get("P7Role").unwrap().as_ref();
+    let tx = TransactionalMutations::new(true);
+    let expected_err = "Cannot modify a model that is not related to the given parent.";
+
+    let alice = ResolveNested::create(
+        &models,
+        user_model,
+        &json_map(json!({
+            "name": "Alice",
+            "email": "alice-scope@example.com",
+            "profile": { "create": { "bio": "Alice bio" } },
+            "posts": { "create": [{ "title": "Alice Post" }] },
+            "roles": { "create": [{ "title": "Alice Role" }] }
+        })),
+        &tx,
+    )
+    .await
+    .unwrap();
+    let alice_id = field_i64(alice.as_ref(), "id");
+    let alice_profile_id = query::<P7Profile>()
+        .filter(col("user_id").eq(alice_id))
+        .first()
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let alice_post_id = query::<P7Post>()
+        .filter(col("author_id").eq(alice_id))
+        .first()
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let alice_role_id = query::<P7Role>()
+        .filter(col("title").eq("Alice Role"))
+        .first()
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+
+    let bob = ResolveNested::create(
+        &models,
+        user_model,
+        &json_map(json!({
+            "name": "Bob",
+            "email": "bob-scope@example.com",
+            "profile": { "create": { "bio": "Bob bio" } },
+            "posts": { "create": [{ "title": "Bob Post" }] },
+            "roles": { "create": [{ "title": "Bob Role" }] }
+        })),
+        &tx,
+    )
+    .await
+    .unwrap();
+    let bob_id = field_i64(bob.as_ref(), "id");
+    let bob_profile_id = query::<P7Profile>()
+        .filter(col("user_id").eq(bob_id))
+        .first()
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let bob_post_id = query::<P7Post>()
+        .filter(col("author_id").eq(bob_id))
+        .first()
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let bob_role_id = query::<P7Role>()
+        .filter(col("title").eq("Bob Role"))
+        .first()
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+
+    let orphan_role = ResolveNested::create(
+        &models,
+        role_model,
+        &json_map(json!({ "title": "Orphan Role" })),
+        &tx,
+    )
+    .await
+    .unwrap();
+    let orphan_role_id = field_i64(orphan_role.as_ref(), "id");
+    let missing_id = 999_999_i64;
+
+    // HasOne: update/upsert/delete reject foreign and missing IDs with identical error
+    for payload in [
+        json!({ "id": alice_id, "profile": { "update": { "id": bob_profile_id, "bio": "Hijacked" } } }),
+        json!({ "id": alice_id, "profile": { "update": { "id": missing_id, "bio": "Ghost" } } }),
+        json!({ "id": alice_id, "profile": { "upsert": { "id": bob_profile_id, "bio": "Hijacked" } } }),
+        json!({ "id": alice_id, "profile": { "upsert": { "id": missing_id, "bio": "Wrong ID" } } }),
+        json!({ "id": alice_id, "profile": { "delete": bob_profile_id } }),
+        json!({ "id": alice_id, "profile": { "delete": missing_id } }),
+    ] {
+        let err = ResolveNested::update(&models, user_model, &json_map(payload), &tx)
+            .await
+            .expect_err("HasOne foreign/missing ID must fail");
+        assert_eq!(err.to_string(), expected_err);
+    }
+
+    // HasMany: update/upsert/delete/disconnect reject foreign & missing IDs atomically
+    for payload in [
+        json!({ "id": alice_id, "posts": { "update": [{ "id": bob_post_id, "title": "Hijacked" }] } }),
+        json!({ "id": alice_id, "posts": { "update": [{ "id": missing_id, "title": "Ghost" }] } }),
+        json!({ "id": alice_id, "posts": { "upsert": [{ "id": bob_post_id, "title": "Hijacked" }] } }),
+        json!({ "id": alice_id, "posts": { "delete": [alice_post_id, bob_post_id] } }),
+        json!({ "id": alice_id, "posts": { "delete": [missing_id] } }),
+        json!({ "id": alice_id, "posts": { "disconnect": [alice_post_id, bob_post_id] } }),
+        json!({ "id": alice_id, "posts": { "disconnect": [missing_id] } }),
+    ] {
+        let err = ResolveNested::update(&models, user_model, &json_map(payload), &tx)
+            .await
+            .expect_err("HasMany foreign/missing ID must fail");
+        assert_eq!(err.to_string(), expected_err);
+    }
+    // Verify nothing was mutated or partially deleted/disconnected
+    assert_eq!(query::<P7Post>().find(alice_post_id).await.unwrap().unwrap().author_id, Some(alice_id));
+    assert_eq!(query::<P7Post>().find(bob_post_id).await.unwrap().unwrap().author_id, Some(bob_id));
+    assert_eq!(query::<P7Post>().find(bob_post_id).await.unwrap().unwrap().title, "Bob Post");
+
+    // ManyToMany: update/upsert/delete/disconnect reject unattached & missing IDs atomically
+    for payload in [
+        json!({ "id": alice_id, "roles": { "update": [{ "id": bob_role_id, "title": "Hijacked" }] } }),
+        json!({ "id": alice_id, "roles": { "update": [{ "id": missing_id, "title": "Ghost" }] } }),
+        json!({ "id": alice_id, "roles": { "upsert": [{ "id": bob_role_id, "title": "Hijacked" }] } }),
+        json!({ "id": alice_id, "roles": { "upsert": [{ "id": orphan_role_id, "title": "Hijacked Orphan" }] } }),
+        json!({ "id": alice_id, "roles": { "delete": [alice_role_id, bob_role_id] } }),
+        json!({ "id": alice_id, "roles": { "delete": [missing_id] } }),
+        json!({ "id": alice_id, "roles": { "disconnect": [alice_role_id, bob_role_id] } }),
+        json!({ "id": alice_id, "roles": { "disconnect": [missing_id] } }),
+    ] {
+        let err = ResolveNested::update(&models, user_model, &json_map(payload), &tx)
+            .await
+            .expect_err("ManyToMany foreign/missing ID must fail");
+        assert_eq!(err.to_string(), expected_err);
+    }
+    assert_eq!(query::<P7Role>().find(alice_role_id).await.unwrap().unwrap().title, "Alice Role");
+    assert_eq!(query::<P7Role>().find(bob_role_id).await.unwrap().unwrap().title, "Bob Role");
+    assert_eq!(query::<P7Role>().find(orphan_role_id).await.unwrap().unwrap().title, "Orphan Role");
+    assert_eq!(query::<P7Profile>().find(alice_profile_id).await.unwrap().unwrap().bio, "Alice bio");
+    assert_eq!(query::<P7Profile>().find(bob_profile_id).await.unwrap().unwrap().bio, "Bob bio");
+
+    // Upsert with a brand-new client-generated ID still creates & attaches cleanly
+    let charlie = ResolveNested::create(
+        &models,
+        user_model,
+        &json_map(json!({
+            "name": "Charlie",
+            "email": "charlie-scope@example.com",
+            "profile": { "upsert": { "id": 50_001, "bio": "Client ID profile" } },
+            "posts": { "upsert": [{ "id": 50_002, "title": "Client ID post" }] },
+            "roles": { "upsert": [{ "id": 50_003, "title": "Client ID role" }] }
+        })),
+        &tx,
+    )
+    .await
+    .unwrap();
+    let charlie_id = field_i64(charlie.as_ref(), "id");
+    assert_eq!(query::<P7Profile>().find(50_001).await.unwrap().unwrap().user_id, charlie_id);
+    assert_eq!(query::<P7Post>().find(50_002).await.unwrap().unwrap().author_id, Some(charlie_id));
+    assert_eq!(query::<P7Role>().find(50_003).await.unwrap().unwrap().title, "Client ID role");
+    let charlie_roles: Vec<RoleUserRow> = table("p7_role_user")
+        .filter(col("user_id").eq(charlie_id))
+        .get()
+        .await
+        .unwrap();
+    assert_eq!(charlie_roles.len(), 1);
+    assert_eq!(charlie_roles[0].role_id, 50_003);
+
+    // Non-canonical ID string ("01") must not match integer key 1
+    let alice_profile_padded = format!("0{alice_profile_id}");
+    let err = ResolveNested::update(
+        &models,
+        user_model,
+        &json_map(json!({
+            "id": alice_id,
+            "profile": { "update": { "id": alice_profile_padded, "bio": "Padded" } }
+        })),
+        &tx,
+    )
+    .await
+    .expect_err("non-canonical padded ID must fail");
+    assert_eq!(err.to_string(), expected_err);
+}

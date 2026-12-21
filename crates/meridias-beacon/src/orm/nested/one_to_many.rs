@@ -13,7 +13,8 @@ use super::super::relations::{RelationSpec, extract_object_field_json, key_to_st
 use super::super::{ErasedModel, ModelRegistry};
 use super::{
     ParentChildBinding, ResolveNested, build_parent_child_binding, expect_object_list,
-    extract_id_list, find_children_for_binding, find_record_by_pk, resolve_target_model,
+    extract_id_list, find_children_for_binding, find_record_by_pk, not_related_error,
+    resolve_target_model,
 };
 
 /// Nested mutation handler for `HasMany` and `MorphMany` relations
@@ -89,7 +90,7 @@ impl NestedOneToMany {
         Ok(created)
     }
 
-    /// Updates one or more child records bound to `binding`.
+    /// Updates one or more child records bound to `binding`, rejecting any ID not related to the parent.
     pub async fn update(
         models: &ModelRegistry,
         target: &dyn ErasedModel,
@@ -98,15 +99,48 @@ impl NestedOneToMany {
         binding: &ParentChildBinding,
     ) -> Result<Vec<Arc<dyn GraphQLObject>>> {
         let items = expect_object_list(val, &spec.name, "update")?;
-        let mut updated = Vec::with_capacity(items.len());
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let target_pk = target.primary_key();
+        let current = find_children_for_binding(target, binding).await?;
+        let child_by_key: BTreeMap<String, JsonValue> = current
+            .into_iter()
+            .map(|c| {
+                let pk_val = extract_object_field_json(c.as_ref(), target_pk);
+                (key_to_string(&pk_val), pk_val)
+            })
+            .collect();
+
+        let mut validated = Vec::with_capacity(items.len());
         for mut item in items {
+            let given_id = item
+                .get(target_pk)
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| {
+                    MeridiasBeaconError::Execution(format!(
+                        "@update on model [{}] requires primary key argument `{target_pk}`.",
+                        target.model_name()
+                    ))
+                })?;
+            let pk_val = child_by_key
+                .get(&key_to_string(given_id))
+                .ok_or_else(not_related_error)?;
+            item.insert(target_pk.to_owned(), pk_val.clone());
             binding.apply_to_map(&mut item);
+            validated.push(item);
+        }
+
+        let mut updated = Vec::with_capacity(validated.len());
+        for item in validated {
             updated.push(ResolveNested::update_in_tx(models, target, &item).await?);
         }
         Ok(updated)
     }
 
-    /// Upserts one or more child records bound to `binding`.
+    /// Upserts one or more child records bound to `binding`, rejecting any explicit ID that
+    /// already exists outside this parent relation (including soft-deleted rows).
     pub async fn upsert(
         models: &ModelRegistry,
         target: &dyn ErasedModel,
@@ -115,9 +149,38 @@ impl NestedOneToMany {
         binding: &ParentChildBinding,
     ) -> Result<Vec<Arc<dyn GraphQLObject>>> {
         let items = expect_object_list(val, &spec.name, "upsert")?;
-        let mut saved = Vec::with_capacity(items.len());
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let target_pk = target.primary_key();
+        let current = find_children_for_binding(target, binding).await?;
+        let child_by_key: BTreeMap<String, JsonValue> = current
+            .into_iter()
+            .map(|c| {
+                let pk_val = extract_object_field_json(c.as_ref(), target_pk);
+                (key_to_string(&pk_val), pk_val)
+            })
+            .collect();
+
+        let mut validated = Vec::with_capacity(items.len());
         for mut item in items {
+            if let Some(given_id) = item.get(target_pk).filter(|v| !v.is_null()) {
+                if let Some(pk_val) = child_by_key.get(&key_to_string(given_id)) {
+                    item.insert(target_pk.to_owned(), pk_val.clone());
+                } else if find_record_by_pk(target, given_id, TrashedMode::With)
+                    .await?
+                    .is_some()
+                {
+                    return Err(not_related_error());
+                }
+            }
             binding.apply_to_map(&mut item);
+            validated.push(item);
+        }
+
+        let mut saved = Vec::with_capacity(validated.len());
+        for item in validated {
             saved.push(ResolveNested::upsert_in_tx(models, target, &item, None).await?);
         }
         Ok(saved)
@@ -145,11 +208,17 @@ impl NestedOneToMany {
             })
             .collect();
 
-        let mut deleted = Vec::new();
+        let mut resolved_pks = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(pk_val) = child_by_key.get(&key_to_string(&id))
-                && let Some(removed) = target.delete_record(pk_val, false).await?
-            {
+            let pk_val = child_by_key
+                .get(&key_to_string(&id))
+                .ok_or_else(not_related_error)?;
+            resolved_pks.push(pk_val.clone());
+        }
+
+        let mut deleted = Vec::with_capacity(resolved_pks.len());
+        for pk_val in resolved_pks {
+            if let Some(removed) = target.delete_record(&pk_val, false).await? {
                 deleted.push(removed);
             }
         }
@@ -213,14 +282,20 @@ impl NestedOneToMany {
             })
             .collect();
 
+        let mut resolved_pks = Vec::with_capacity(ids.len());
+        for id in ids {
+            let pk_val = child_by_key
+                .get(&key_to_string(&id))
+                .ok_or_else(not_related_error)?;
+            resolved_pks.push(pk_val.clone());
+        }
+
         let mut clear_map = JsonMap::new();
         binding.clear_in_map(&mut clear_map);
 
-        let mut disconnected = Vec::new();
-        for id in ids {
-            if let Some(pk_val) = child_by_key.get(&key_to_string(&id))
-                && let Some(updated) = target.update_record(pk_val, &clear_map).await?
-            {
+        let mut disconnected = Vec::with_capacity(resolved_pks.len());
+        for pk_val in resolved_pks {
+            if let Some(updated) = target.update_record(&pk_val, &clear_map).await? {
                 disconnected.push(updated);
             }
         }
