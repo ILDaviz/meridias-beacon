@@ -308,9 +308,100 @@ pub fn json_to_db_value(value: &JsonValue) -> DbValue<'static> {
     }
 }
 
+/// Parses a JSON value into an exact integer [`DbValue`] suitable for integer primary-key
+/// comparisons (preventing PostgreSQL `SQLSTATE[22P02]` errors on non-numeric IDs).
+///
+/// Accepts JSON integers and canonical decimal strings (e.g. `"42"`, `"-7"`), and rejects
+/// non-numeric strings, floats, booleans, objects, and non-canonical spellings (e.g. `"01"`).
+#[must_use]
+pub fn parse_integer_key_db_value(value: &JsonValue) -> Option<DbValue<'static>> {
+    match value {
+        JsonValue::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(DbValue::BigInteger(Some(i)))
+            } else {
+                n.as_u64().map(|u| DbValue::UnsignedInteger(Some(u)))
+            }
+        }
+        JsonValue::String(s) => {
+            if s.is_empty() {
+                return None;
+            }
+            if let Ok(i) = s.parse::<i64>() {
+                return (i.to_string() == *s).then_some(DbValue::BigInteger(Some(i)));
+            }
+            if let Ok(u) = s.parse::<u64>() {
+                return (u.to_string() == *s).then_some(DbValue::UnsignedInteger(Some(u)));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn empty_match_condition(column: &str) -> Condition {
+    col(column).is_in(Vec::<DbValue<'static>>::new())
+}
+
+fn always_true_condition(column: &str) -> Condition {
+    col(column).is_not_in(Vec::<DbValue<'static>>::new())
+}
+
+fn pk_eq_condition(column: &str, value: &JsonValue, has_integer_key: bool) -> Condition {
+    if value.is_null() {
+        return col(column).is_null();
+    }
+    if has_integer_key {
+        match parse_integer_key_db_value(value) {
+            Some(db_val) => col(column).eq(db_val),
+            None => empty_match_condition(column),
+        }
+    } else {
+        eq_condition(column, value)
+    }
+}
+
+fn pk_neq_condition(column: &str, value: &JsonValue, has_integer_key: bool) -> Condition {
+    if value.is_null() {
+        return col(column).is_not_null();
+    }
+    if has_integer_key {
+        match parse_integer_key_db_value(value) {
+            Some(db_val) => col(column).ne(db_val),
+            None => always_true_condition(column),
+        }
+    } else {
+        neq_condition(column, value)
+    }
+}
+
+fn pk_in_condition(column: &str, values: &[JsonValue], has_integer_key: bool) -> Condition {
+    let db_vals: Vec<DbValue<'static>> = if has_integer_key {
+        values
+            .iter()
+            .filter_map(parse_integer_key_db_value)
+            .collect()
+    } else {
+        values.iter().map(json_to_db_value).collect()
+    };
+    col(column).is_in(db_vals)
+}
+
+fn pk_not_in_condition(column: &str, values: &[JsonValue], has_integer_key: bool) -> Condition {
+    let db_vals: Vec<DbValue<'static>> = if has_integer_key {
+        values
+            .iter()
+            .filter_map(parse_integer_key_db_value)
+            .collect()
+    } else {
+        values.iter().map(json_to_db_value).collect()
+    };
+    col(column).is_not_in(db_vals)
+}
+
 /// Converts a single [`ModelFilter`] into a [`laravel::db::Condition`].
 pub fn filter_to_condition(filter: &ModelFilter, primary_key: &str) -> Result<Condition> {
-    filter_to_condition_qualified(filter, primary_key, None)
+    filter_to_condition_qualified_for_model(filter, primary_key, None, false)
 }
 
 fn qualify_col<'a>(column: &'a str, table_name: Option<&str>) -> std::borrow::Cow<'a, str> {
@@ -323,29 +414,32 @@ fn qualify_col<'a>(column: &'a str, table_name: Option<&str>) -> std::borrow::Co
     std::borrow::Cow::Borrowed(column)
 }
 
-pub(crate) fn filter_to_condition_qualified(
+pub(crate) fn filter_to_condition_qualified_for_model(
     filter: &ModelFilter,
     primary_key: &str,
     table_name: Option<&str>,
+    has_integer_key: bool,
 ) -> Result<Condition> {
     match filter {
         ModelFilter::Eq { column, value } => {
             let c = qualify_col(column, table_name);
-            Ok(eq_condition(c.as_ref(), value))
+            let is_int_pk = has_integer_key && column == primary_key;
+            Ok(pk_eq_condition(c.as_ref(), value, is_int_pk))
         }
         ModelFilter::Neq { column, value } => {
             let c = qualify_col(column, table_name);
-            Ok(neq_condition(c.as_ref(), value))
+            let is_int_pk = has_integer_key && column == primary_key;
+            Ok(pk_neq_condition(c.as_ref(), value, is_int_pk))
         }
         ModelFilter::In { column, values } => {
             let c = qualify_col(column, table_name);
-            let db_vals: Vec<DbValue<'static>> = values.iter().map(json_to_db_value).collect();
-            Ok(col(c.as_ref()).is_in(db_vals))
+            let is_int_pk = has_integer_key && column == primary_key;
+            Ok(pk_in_condition(c.as_ref(), values, is_int_pk))
         }
         ModelFilter::NotIn { column, values } => {
             let c = qualify_col(column, table_name);
-            let db_vals: Vec<DbValue<'static>> = values.iter().map(json_to_db_value).collect();
-            Ok(col(c.as_ref()).is_not_in(db_vals))
+            let is_int_pk = has_integer_key && column == primary_key;
+            Ok(pk_not_in_condition(c.as_ref(), values, is_int_pk))
         }
         ModelFilter::Like {
             column,
@@ -366,15 +460,42 @@ pub(crate) fn filter_to_condition_qualified(
             clause,
         } => {
             let c = qualify_col(column, table_name);
+            if has_integer_key && column == primary_key {
+                let op = operator.trim().to_ascii_lowercase();
+                let clause_lc = clause.as_deref().map(str::to_ascii_lowercase);
+                match (clause_lc.as_deref(), op.as_str()) {
+                    (Some("wherein"), _) | (None | Some("where" | "orwhere"), "in") => {
+                        let slice = match value {
+                            JsonValue::Array(items) => items.as_slice(),
+                            other => std::slice::from_ref(other),
+                        };
+                        return Ok(pk_in_condition(c.as_ref(), slice, true));
+                    }
+                    (Some("wherenotin"), _)
+                    | (None | Some("where" | "orwhere"), "not in" | "not_in") => {
+                        let slice = match value {
+                            JsonValue::Array(items) => items.as_slice(),
+                            other => std::slice::from_ref(other),
+                        };
+                        return Ok(pk_not_in_condition(c.as_ref(), slice, true));
+                    }
+                    (None | Some("where" | "orwhere"), "=" | "==") => {
+                        return Ok(pk_eq_condition(c.as_ref(), value, true));
+                    }
+                    (None | Some("where" | "orwhere"), "!=" | "<>") => {
+                        return Ok(pk_neq_condition(c.as_ref(), value, true));
+                    }
+                    _ => {}
+                }
+            }
             where_condition(c.as_ref(), operator, value, clause.as_deref())
         }
         ModelFilter::WhereKey { value } => {
             let c = qualify_col(primary_key, table_name);
             if let JsonValue::Array(items) = value {
-                let db_vals: Vec<DbValue<'static>> = items.iter().map(json_to_db_value).collect();
-                Ok(col(c.as_ref()).is_in(db_vals))
+                Ok(pk_in_condition(c.as_ref(), items, has_integer_key))
             } else {
-                Ok(eq_condition(c.as_ref(), value))
+                Ok(pk_eq_condition(c.as_ref(), value, has_integer_key))
             }
         }
         ModelFilter::WhereBetween { column, from, to } => {
@@ -417,16 +538,18 @@ pub fn apply_filters<M>(
     filters: &[ModelFilter],
     primary_key: &str,
 ) -> Result<Builder<M>> {
-    apply_filters_qualified(query, filters, primary_key, None)
+    apply_filters_qualified_for_model(query, filters, primary_key, None, false)
 }
 
 /// Applies all filters in `filters` onto `query`, optionally qualifying bare column names with
-/// `table_name` so `LEFT JOIN`s never introduce ambiguous column references.
-pub(crate) fn apply_filters_qualified<M>(
+/// `table_name` so `LEFT JOIN`s never introduce ambiguous column references, and coercing/filtering
+/// integer primary-key comparisons when `has_integer_key` is `true`.
+pub(crate) fn apply_filters_qualified_for_model<M>(
     mut query: Builder<M>,
     filters: &[ModelFilter],
     primary_key: &str,
     table_name: Option<&str>,
+    has_integer_key: bool,
 ) -> Result<Builder<M>> {
     let mut pending_condition: Option<Condition> = None;
 
@@ -438,7 +561,12 @@ pub(crate) fn apply_filters_qualified<M>(
                 ..
             } if c.eq_ignore_ascii_case("orWhere")
         );
-        let cond = filter_to_condition_qualified(filter, primary_key, table_name)?;
+        let cond = filter_to_condition_qualified_for_model(
+            filter,
+            primary_key,
+            table_name,
+            has_integer_key,
+        )?;
 
         pending_condition = match pending_condition {
             None => Some(cond),

@@ -33,7 +33,7 @@ pub use filters::{
     BuilderInvocation, ModelFilter, QueryExtractContext, QuerySpec, ScopeInvocation,
     append_where_conditions_to_spec, apply_filters, extract_query_spec,
     extract_query_spec_with_context, filter_to_condition, json_to_db_value,
-    normalize_auth_user_id, resolve_where_conditions_into_spec,
+    normalize_auth_user_id, parse_integer_key_db_value, resolve_where_conditions_into_spec,
 };
 pub use model::{
     AggregateFunction, ArgScopeFn, BoxedBuilder, BuilderFn, BuilderRegistration, ColumnDescriptor,

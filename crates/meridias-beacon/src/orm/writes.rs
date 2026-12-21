@@ -11,8 +11,16 @@ use crate::directives::TrashedMode;
 use crate::error::{MeridiasBeaconError, Result};
 use crate::execution::{GraphQLObject, ResolvedValue};
 
-use super::filters::{ModelFilter, QuerySpec, json_to_db_value};
+use super::filters::{ModelFilter, QuerySpec, json_to_db_value, parse_integer_key_db_value};
 use super::model::{ErasedModel, GraphQLModel};
+
+fn pk_db_value<M: GraphQLModel>(id: &JsonValue) -> Option<DbValue<'static>> {
+    if M::has_integer_key() {
+        parse_integer_key_db_value(id)
+    } else {
+        Some(json_to_db_value(id))
+    }
+}
 
 pub(crate) async fn insert_record<M: GraphQLModel>(
     adapter: &dyn ErasedModel,
@@ -67,8 +75,11 @@ pub(crate) async fn update_record<M: GraphQLModel>(
     let (row, has_values) = build_write_values::<M>(values, false, false);
     if has_values {
         let pk = M::primary_key();
+        let Some(pk_val) = pk_db_value::<M>(id) else {
+            return Ok(None);
+        };
         table_for_model::<M>()
-            .filter(col(pk).eq(json_to_db_value(id)))
+            .filter(col(pk).eq(pk_val))
             .update(row)
             .await
             .map_err(|err| {
@@ -159,8 +170,11 @@ pub(crate) async fn delete_record<M: GraphQLModel>(
             row = append_updated_at::<M>(row, now_str);
         }
 
+        let Some(pk_val) = pk_db_value::<M>(id) else {
+            return Ok(None);
+        };
         table_for_model::<M>()
-            .filter(col(pk).eq(json_to_db_value(id)))
+            .filter(col(pk).eq(pk_val))
             .update(row)
             .await
             .map_err(|err| {
@@ -182,8 +196,11 @@ pub(crate) async fn delete_record<M: GraphQLModel>(
         return Ok(None);
     };
 
+    let Some(pk_val) = pk_db_value::<M>(id) else {
+        return Ok(None);
+    };
     table_for_model::<M>()
-        .filter(col(pk).eq(json_to_db_value(id)))
+        .filter(col(pk).eq(pk_val))
         .delete()
         .await
         .map_err(|err| {
@@ -220,8 +237,11 @@ pub(crate) async fn restore_record<M: GraphQLModel>(
     }
 
     let pk = M::primary_key();
+    let Some(pk_val) = pk_db_value::<M>(id) else {
+        return Ok(None);
+    };
     table_for_model::<M>()
-        .filter(col(pk).eq(json_to_db_value(id)))
+        .filter(col(pk).eq(pk_val))
         .update(row)
         .await
         .map_err(|err| {

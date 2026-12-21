@@ -123,6 +123,11 @@ pub trait GraphQLModel: Model + GraphQLObject + Sized + 'static {
         Self::META.key.name()
     }
 
+    /// Returns `true` when this model's primary key field has a Rust integer type.
+    fn has_integer_key() -> bool {
+        false
+    }
+
     /// Returns the configured database connection name, or `None` for the default connection.
     fn connection_name() -> Option<&'static str> {
         Self::META.connection
@@ -398,6 +403,11 @@ pub trait ErasedModel: Send + Sync + fmt::Debug {
 
     /// Returns the primary key column name.
     fn primary_key(&self) -> &'static str;
+
+    /// Returns `true` when this model's primary key field has a Rust integer type.
+    fn has_integer_key(&self) -> bool {
+        false
+    }
 
     /// Returns the optional database connection name (`None` = default connection).
     fn connection_name(&self) -> Option<&'static str>;
