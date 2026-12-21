@@ -11,11 +11,16 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use laravel::context::Context;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
-use crate::directives::Directive;
+use crate::directives::{Directive, TrashedMode};
 use crate::error::{MeridiasBeaconError, Result};
 use crate::execution::{GraphQLObject, ResolvedValue};
 
 use super::ErasedModel;
+use super::nested::{
+    assert_all_pending_connects, has_active_pending_connects, restore_pending_connects,
+    scope_pending_connects, snapshot_pending_connects,
+};
+use super::relations::{extract_object_field_json, key_to_string};
 
 /// SDL definition of `@create`.
 pub const CREATE_DIRECTIVE_SDL: &str = "directive @create(model: String, relation: String) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION";
@@ -75,34 +80,84 @@ impl TransactionalMutations {
             return work().await;
         }
 
-        let mut tx = laravel::db::begin().await.map_err(|err| {
-            MeridiasBeaconError::internal(format!("Failed to begin mutation transaction: {err}"))
-        })?;
+        if has_active_pending_connects() {
+            let snapshot = snapshot_pending_connects();
+            let mut tx = laravel::db::begin().await.map_err(|err| {
+                MeridiasBeaconError::internal(format!(
+                    "Failed to begin mutation transaction: {err}"
+                ))
+            })?;
 
-        let scoped = tx
-            .scope(async move |_| Ok::<Result<T>, laravel::Error>(work().await))
-            .await;
+            let scoped = tx
+                .scope(async move |_| Ok::<Result<T>, laravel::Error>(work().await))
+                .await;
 
-        match scoped {
-            Ok(Ok(val)) => {
-                tx.commit().await.map_err(|err| {
-                    MeridiasBeaconError::internal(format!(
-                        "Failed to commit mutation transaction: {err}"
-                    ))
-                })?;
-                Ok(val)
-            }
-            Ok(Err(lh_err)) => {
-                let _ = tx.rollback().await;
-                Err(lh_err)
-            }
-            Err(db_err) => {
-                let _ = tx.rollback().await;
-                Err(MeridiasBeaconError::internal(format!(
-                    "Mutation transaction failed: {db_err}"
-                )))
-            }
+            return match scoped {
+                Ok(Ok(val)) => {
+                    tx.commit().await.map_err(|err| {
+                        MeridiasBeaconError::internal(format!(
+                            "Failed to commit mutation transaction: {err}"
+                        ))
+                    })?;
+                    Ok(val)
+                }
+                Ok(Err(lh_err)) => {
+                    let _ = tx.rollback().await;
+                    restore_pending_connects(snapshot);
+                    Err(lh_err)
+                }
+                Err(db_err) => {
+                    let _ = tx.rollback().await;
+                    restore_pending_connects(snapshot);
+                    Err(MeridiasBeaconError::internal(format!(
+                        "Mutation transaction failed: {db_err}"
+                    )))
+                }
+            };
         }
+
+        scope_pending_connects(async move {
+            let mut tx = laravel::db::begin().await.map_err(|err| {
+                MeridiasBeaconError::internal(format!(
+                    "Failed to begin mutation transaction: {err}"
+                ))
+            })?;
+
+            let scoped = tx
+                .scope(async move |_| {
+                    let res = match work().await {
+                        Ok(val) => match assert_all_pending_connects().await {
+                            Ok(()) => Ok(val),
+                            Err(err) => Err(err),
+                        },
+                        Err(err) => Err(err),
+                    };
+                    Ok::<Result<T>, laravel::Error>(res)
+                })
+                .await;
+
+            match scoped {
+                Ok(Ok(val)) => {
+                    tx.commit().await.map_err(|err| {
+                        MeridiasBeaconError::internal(format!(
+                            "Failed to commit mutation transaction: {err}"
+                        ))
+                    })?;
+                    Ok(val)
+                }
+                Ok(Err(lh_err)) => {
+                    let _ = tx.rollback().await;
+                    Err(lh_err)
+                }
+                Err(db_err) => {
+                    let _ = tx.rollback().await;
+                    Err(MeridiasBeaconError::internal(format!(
+                        "Mutation transaction failed: {db_err}"
+                    )))
+                }
+            }
+        })
+        .await
     }
 }
 
@@ -373,10 +428,45 @@ impl ManyModelMutationDirective {
                     };
                     results.push(obj);
                 }
-                Ok(results)
+                refresh_batch_results(model, results).await
             })
             .await
     }
+}
+
+/// Refreshes every record returned by `@createMany`, `@updateMany`, or `@upsertMany`
+/// once after the entire batch so repeated IDs reflect the final state (#2848).
+///
+/// Queries without global scopes and includes soft-deleted rows. If a later input
+/// hard-deleted a record, the state left by its own input is preserved.
+pub(crate) async fn refresh_batch_results(
+    model: &dyn ErasedModel,
+    results: Vec<Arc<dyn GraphQLObject>>,
+) -> Result<Vec<Arc<dyn GraphQLObject>>> {
+    let pk = model.primary_key();
+    let mut cache: BTreeMap<String, Option<Arc<dyn GraphQLObject>>> = BTreeMap::new();
+    let mut refreshed = Vec::with_capacity(results.len());
+
+    for result in results {
+        let pk_val = extract_object_field_json(result.as_ref(), pk);
+        if pk_val.is_null() {
+            refreshed.push(result);
+            continue;
+        }
+        let key = key_to_string(&pk_val);
+        let latest = if let Some(cached) = cache.get(&key) {
+            cached.clone()
+        } else {
+            let fetched = model
+                .find_by_pk_with_trashed(&pk_val, TrashedMode::With)
+                .await?;
+            cache.insert(key, fetched.clone());
+            fetched
+        };
+        refreshed.push(latest.unwrap_or(result));
+    }
+
+    Ok(refreshed)
 }
 
 impl Directive for ManyModelMutationDirective {
