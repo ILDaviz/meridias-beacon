@@ -26,8 +26,8 @@ use super::arguments::{ArgumentSet, ArgumentSetFactory};
 use super::context::GraphQLContext;
 use super::executor::{collect_fields, is_field_visible, prepare_field_arguments, resolve_runtime_type};
 use super::schema::{
-    ArgumentMap, ExecutableSchema, QueryAuthContext, directive_string_arg,
-    directive_string_list_arg, directive_usize_arg,
+    ArgumentMap, ExecutableSchema, QueryAuthContext, directive_bool_arg,
+    directive_optional_usize_arg, directive_string_arg, directive_string_list_arg,
 };
 use super::value::{GraphQLObject, ResolvedValue};
 
@@ -434,21 +434,25 @@ pub(crate) async fn resolve_paginate_directive(
         Some(raw) => PaginationType::from_graphql_name(&raw)?,
         None => PaginationType::Paginator,
     };
-    let directive_default = directive_usize_arg(paginate_dir, "defaultCount");
-    let directive_max = directive_usize_arg(paginate_dir, "maxCount");
+    let directive_default = directive_optional_usize_arg(paginate_dir, "defaultCount");
+    let directive_max = directive_optional_usize_arg(paginate_dir, "maxCount");
+    let directive_allow_unlimited = directive_bool_arg(paginate_dir, "allowUnlimited");
     let directive_cursor_mode = super::schema::directive_enum_or_string_arg(paginate_dir, "cursorMode")
         .map(|raw| CursorMode::from_graphql_name(&raw))
         .transpose()?;
     let pag_cfg = schema.effective_pagination();
     let effective_args = sanitize_connection_args(pag_type, field, args);
-    let mut pag_args = PaginationArgs::from_args(
+    let mut pag_args = PaginationArgs::from_args_with_options(
         pag_type,
         effective_args.as_ref(),
         directive_default,
         directive_max,
+        directive_allow_unlimited,
         &pag_cfg,
-    )?
-    .with_needs_total(selection_needs_total(pag_type, doc, field, variables));
+    )?;
+    let needs_total =
+        !pag_args.is_unlimited() && selection_needs_total(pag_type, doc, field, variables);
+    pag_args = pag_args.with_needs_total(needs_total);
     if let Some(mode) = directive_cursor_mode {
         pag_args = pag_args.with_cursor_mode(mode);
     }
@@ -722,23 +726,22 @@ fn build_relation_loader(
         .transpose()?;
 
     if let Some(pag_type) = pag_type_opt {
-        let directive_default = directive_usize_arg(rel_dir, "defaultCount");
-        let directive_max = directive_usize_arg(rel_dir, "maxCount");
+        let directive_default = directive_optional_usize_arg(rel_dir, "defaultCount");
+        let directive_max = directive_optional_usize_arg(rel_dir, "maxCount");
+        let directive_allow_unlimited = directive_bool_arg(rel_dir, "allowUnlimited");
         let pag_cfg = schema.effective_pagination();
         let effective_args = sanitize_connection_args(pag_type, field, args);
-        let pag_args = PaginationArgs::from_args(
+        let mut pag_args = PaginationArgs::from_args_with_options(
             pag_type,
             effective_args.as_ref(),
             directive_default,
             directive_max,
+            directive_allow_unlimited,
             &pag_cfg,
-        )?
-        .with_needs_total(selection_needs_total(
-            pag_type,
-            doc,
-            field,
-            variables,
-        ));
+        )?;
+        let needs_total =
+            !pag_args.is_unlimited() && selection_needs_total(pag_type, doc, field, variables);
+        pag_args = pag_args.with_needs_total(needs_total);
         let loader: Arc<dyn ModelsLoader> = Arc::new(PaginatedModelsLoader::new(
             parent_model_name,
             spec,

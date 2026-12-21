@@ -542,6 +542,17 @@ pub fn paginate_slice(
 ) -> Result<ResolvedValue> {
     let total = all_items.len();
 
+    if args.is_unlimited() {
+        let per_page = total.max(1);
+        return Ok(match args.pagination_type {
+            PaginationType::Paginator => PaginatorField::build(all_items, total, per_page, 1),
+            PaginationType::Simple => SimplePaginatorField::build(all_items, false, per_page, 1),
+            PaginationType::Connection => {
+                ConnectionField::build(all_items, 0, total, per_page, 1, false, false)
+            }
+        });
+    }
+
     if args.is_zero_per_page() {
         return Ok(match args.pagination_type {
             PaginationType::Simple => ZeroPerPagePaginator::new(args.page).to_resolved_value(),

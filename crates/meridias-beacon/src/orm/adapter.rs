@@ -308,6 +308,25 @@ impl<M: GraphQLModel> ModelAdapter<M> {
         count_spec.order_by.clear();
         count_spec.limit = None;
 
+        if pagination.is_unlimited() {
+            let rows: Vec<M> = ordered_query.get().await.map_err(|err| {
+                MeridiasBeaconError::internal(format!("Database unlimited pagination failed: {err}"))
+            })?;
+            let total = rows.len();
+            let per_page = total.max(1);
+            let items: Vec<ResolvedValue> = rows
+                .into_iter()
+                .map(|r| ResolvedValue::Object(Arc::new(r)))
+                .collect();
+            return Ok(match pagination.pagination_type {
+                PaginationType::Paginator => PaginatorField::build(items, total, per_page, 1),
+                PaginationType::Simple => SimplePaginatorField::build(items, false, per_page, 1),
+                PaginationType::Connection => {
+                    ConnectionField::build(items, 0, total, per_page, 1, false, false)
+                }
+            });
+        }
+
         match pagination.pagination_type {
             PaginationType::Simple => {
                 let window = pagination.resolve_window(None)?;
@@ -617,6 +636,33 @@ impl<M: GraphQLModel> ModelAdapter<M> {
                 SortDirection::Asc => query.order_by(col(qcol).asc()),
                 SortDirection::Desc => query.order_by(col(qcol).desc()),
             };
+        }
+
+        if pagination.is_unlimited() {
+            let rows: Vec<M> = query.get().await.map_err(|err| {
+                MeridiasBeaconError::internal(format!(
+                    "Database keyset connection pagination failed: {err}"
+                ))
+            })?;
+            let total = rows.len();
+            let mut items_with_cursors = Vec::with_capacity(total);
+            for row in rows {
+                let obj: Arc<dyn GraphQLObject> = Arc::new(row);
+                let mut key_vals = Vec::with_capacity(sort_cols.len());
+                for (col_name, _) in &sort_cols {
+                    key_vals.push(extract_object_field_json(obj.as_ref(), col_name));
+                }
+                let encoded = Cursor::encode_keyset(&key_vals)?;
+                items_with_cursors.push((encoded, ResolvedValue::Object(obj)));
+            }
+            return Ok(ConnectionField::build_with_cursors(
+                items_with_cursors,
+                total,
+                total.max(1),
+                1,
+                false,
+                false,
+            ));
         }
 
         let fetch_limit = requested.saturating_add(1) as u64;
@@ -1121,6 +1167,26 @@ impl<M: GraphQLModel> ErasedModel for ModelAdapter<M> {
             && pagination.cursor_mode == CursorMode::Keyset
         {
             return self.fetch_keyset_connection(&base_spec, pagination).await;
+        }
+
+        // Unlimited mode (`first: null` with `allowUnlimited`): single query with no LIMIT/OFFSET or COUNT(*).
+        if pagination.is_unlimited() {
+            let rows: Vec<M> = self.build_query(&base_spec)?.get().await.map_err(|err| {
+                MeridiasBeaconError::internal(format!("Database unlimited pagination failed: {err}"))
+            })?;
+            let total = rows.len();
+            let per_page = total.max(1);
+            let items: Vec<ResolvedValue> = rows
+                .into_iter()
+                .map(|r| ResolvedValue::Object(Arc::new(r)))
+                .collect();
+            return Ok(match pagination.pagination_type {
+                PaginationType::Paginator => PaginatorField::build(items, total, per_page, 1),
+                PaginationType::Simple => SimplePaginatorField::build(items, false, per_page, 1),
+                PaginationType::Connection => {
+                    ConnectionField::build(items, 0, total, per_page, 1, false, false)
+                }
+            });
         }
 
         match pagination.pagination_type {

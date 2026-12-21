@@ -109,6 +109,7 @@ impl MeridiasBeaconConfig {
             pagination: PaginationConfig {
                 default_count: Some(25),
                 max_count: Some(100),
+                allow_unlimited: false,
                 cursor_mode: crate::pagination::CursorMode::Offset,
             },
             query_cache: QueryCacheConfig {
@@ -377,6 +378,10 @@ pub struct PaginationConfig {
     pub default_count: Option<u64>,
     /// Maximum allowed page size (`None` means unlimited).
     pub max_count: Option<u64>,
+    /// Allow clients to fetch all items at once by passing `first: null`.
+    /// Requires `max_count` to be `None` unless fields explicitly set `maxCount: null`.
+    #[serde(default)]
+    pub allow_unlimited: bool,
     /// Default Relay connection cursor mode (`Offset` default, `Keyset` opt-in).
     #[serde(default)]
     pub cursor_mode: crate::pagination::CursorMode,
@@ -387,6 +392,7 @@ impl Default for PaginationConfig {
         Self {
             default_count: None,
             max_count: Some(100),
+            allow_unlimited: false,
             cursor_mode: crate::pagination::CursorMode::Offset,
         }
     }
@@ -403,6 +409,10 @@ impl PaginationConfig {
         }
         if let Some(v) = parse_env_override::<u64>(env, "BEACON_PAGINATION_MAX_COUNT") {
             cfg.max_count = Some(v);
+            changed = true;
+        }
+        if let Some(v) = parse_env_override::<bool>(env, "BEACON_PAGINATION_ALLOW_UNLIMITED") {
+            cfg.allow_unlimited = v;
             changed = true;
         }
         if let Some(raw) = env.get::<String>("BEACON_PAGINATION_CURSOR_MODE")

@@ -123,6 +123,14 @@ fn schema_validator_validates_fase6_directives_and_rejects_invalid_usages() {
             "type User { id: ID! } type Query { users: [User!]! @paginate(defaultCount: 20, maxCount: 5) }",
         ),
         (
+            "@paginate allowUnlimited with maxCount",
+            "type User { id: ID! } type Query { users: [User!]! @paginate(allowUnlimited: true, maxCount: 50) }",
+        ),
+        (
+            "@hasMany allowUnlimited with maxCount",
+            "type Post { id: ID! } type User { id: ID! posts: [Post!]! @hasMany(type: PAGINATOR, allowUnlimited: true, maxCount: 10) } type Query { ping: String! }",
+        ),
+        (
             "@belongsTo on list field",
             "type User { id: ID! } type Post { id: ID! users: [User!]! @belongsTo } type Query { ping: String! }",
         ),
@@ -587,6 +595,7 @@ mod db_tests {
             posts(published: Boolean @eq, limit: Int @limit): [PostView!]! @hasMany
             publishedPosts: [PostView!]! @hasMany(relation: "posts", scopes: ["published"])
             postsPaginated: [PostView!]! @hasMany(relation: "posts", type: PAGINATOR, defaultCount: 2, maxCount: 5)
+            postsUnlimited: [PostView!]! @hasMany(relation: "posts", type: PAGINATOR, allowUnlimited: true, maxCount: null)
             postsConn: [PostView!]! @hasMany(relation: "posts", type: CONNECTION)
             roles: [RoleView!]! @belongsToMany
             rolesConn: [RoleView!]! @belongsToMany(relation: "roles", type: CONNECTION, edgeType: "RoleEdge")
@@ -614,6 +623,14 @@ mod db_tests {
                 @paginate(model: "P6iUser", type: SIMPLE, defaultCount: 3, maxCount: 5)
             usersConn: [UserView!]!
                 @paginate(model: "P6iUser", type: CONNECTION, defaultCount: 3, maxCount: 10)
+            usersUnlimited: [UserView!]!
+                @paginate(model: "P6iUser", allowUnlimited: true, maxCount: null)
+            usersUnlimitedDefaulted: [UserView!]!
+                @paginate(model: "P6iUser", allowUnlimited: true, maxCount: null, defaultCount: 3)
+            usersSimpleUnlimited: [UserView!]!
+                @paginate(model: "P6iUser", type: SIMPLE, allowUnlimited: true, maxCount: null)
+            usersConnUnlimited: [UserView!]!
+                @paginate(model: "P6iUser", type: CONNECTION, allowUnlimited: true, maxCount: null)
             customUsers: [UserView!]!
                 @paginate(model: "P6iUser", builder: "p6_custom_users", defaultCount: 2, maxCount: 10)
             customUsersConn: [UserView!]!
@@ -1304,5 +1321,162 @@ mod db_tests {
         assert_eq!(cc["pageInfo"]["count"], json!(2));
         assert_eq!(cc["edges"][0]["node"]["id"], json!(104));
         assert_eq!(cc["edges"][1]["node"]["id"], json!(105));
+    }
+
+    #[laravel::test(app = sqlite_phase6_app)]
+    async fn allow_unlimited_returns_all_items_without_count_or_window_and_enforces_cached_max_count(
+        app: Application,
+    ) {
+        setup_schema_and_seed(&app).await;
+        let counter = QueryCounter::attach_app(&app).await;
+
+        // 1. Root PAGINATOR with `first: null` -> 1 SQL query, no COUNT(*), all 10 users on page 1
+        counter.reset();
+        let pag_resp = app
+            .graphql(
+                r#"{
+                    usersUnlimited(first: null) {
+                        paginatorInfo { total count currentPage perPage lastPage firstItem lastItem hasMorePages }
+                        data { id name }
+                    }
+                }"#,
+            )
+            .await;
+        let p = &pag_resp.assert_graphql_ok().graphql_data()["usersUnlimited"];
+        assert_eq!(p["data"].as_array().unwrap().len(), 10);
+        assert_eq!(
+            p["paginatorInfo"],
+            json!({
+                "total": 10,
+                "count": 10,
+                "currentPage": 1,
+                "perPage": 10,
+                "lastPage": 1,
+                "firstItem": 1,
+                "lastItem": 10,
+                "hasMorePages": false
+            })
+        );
+        assert_eq!(counter.count(), 1, "queries: {:?}", counter.queries());
+        let sql = counter.queries()[0].to_ascii_uppercase();
+        assert!(!sql.contains("COUNT("), "unexpected count query: {sql}");
+        assert!(!sql.contains("LIMIT"), "unexpected limit query: {sql}");
+
+        // 2. Omitted `first` on `allowUnlimited` field with `defaultCount: 3` uses default; explicit `first: null` fetches all
+        let defaulted = app
+            .graphql("{ usersUnlimitedDefaulted { paginatorInfo { count perPage hasMorePages } data { id } } }")
+            .await;
+        let d = &defaulted.assert_graphql_ok().graphql_data()["usersUnlimitedDefaulted"];
+        assert_eq!(d["data"].as_array().unwrap().len(), 3);
+        assert_eq!(d["paginatorInfo"]["hasMorePages"], json!(true));
+
+        counter.reset();
+        let overridden = app
+            .graphql("{ usersUnlimitedDefaulted(first: null) { paginatorInfo { total count hasMorePages } data { id } } }")
+            .await;
+        let o = &overridden.assert_graphql_ok().graphql_data()["usersUnlimitedDefaulted"];
+        assert_eq!(o["data"].as_array().unwrap().len(), 10);
+        assert_eq!(o["paginatorInfo"]["total"], json!(10));
+        assert_eq!(o["paginatorInfo"]["hasMorePages"], json!(false));
+        assert_eq!(counter.count(), 1, "queries: {:?}", counter.queries());
+
+        // 3. SIMPLE & CONNECTION with `first: null` -> 1 SQL query each
+        counter.reset();
+        let simple_resp = app
+            .graphql("{ usersSimpleUnlimited(first: null) { paginatorInfo { count perPage hasMorePages } data { id } } }")
+            .await;
+        let s = &simple_resp.assert_graphql_ok().graphql_data()["usersSimpleUnlimited"];
+        assert_eq!(s["data"].as_array().unwrap().len(), 10);
+        assert_eq!(s["paginatorInfo"]["hasMorePages"], json!(false));
+        assert_eq!(counter.count(), 1, "queries: {:?}", counter.queries());
+
+        counter.reset();
+        let conn_resp = app
+            .graphql("{ usersConnUnlimited(first: null) { pageInfo { total count lastPage hasNextPage hasPreviousPage } edges { node { id } } } }")
+            .await;
+        let c = &conn_resp.assert_graphql_ok().graphql_data()["usersConnUnlimited"];
+        assert_eq!(c["edges"].as_array().unwrap().len(), 10);
+        assert_eq!(c["pageInfo"]["total"], json!(10));
+        assert_eq!(c["pageInfo"]["lastPage"], json!(1));
+        assert_eq!(c["pageInfo"]["hasNextPage"], json!(false));
+        assert_eq!(c["pageInfo"]["hasPreviousPage"], json!(false));
+        assert_eq!(counter.count(), 1, "queries: {:?}", counter.queries());
+
+        // 4. Nested relation `@hasMany(type: PAGINATOR, allowUnlimited: true, maxCount: null)` with `first: null`
+        //    -> strictly 2 SQL queries (1 users + 1 batched unwindowed posts query, no COUNT/ROW_NUMBER)
+        counter.reset();
+        let rel_resp = app
+            .graphql(
+                r#"{
+                    users {
+                        id
+                        postsUnlimited(first: null) {
+                            paginatorInfo { total count perPage lastPage hasMorePages }
+                            data { id }
+                        }
+                    }
+                }"#,
+            )
+            .await;
+        let users = rel_resp.assert_graphql_ok().graphql_data()["users"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(users.len(), 10);
+        assert_eq!(users[0]["postsUnlimited"]["paginatorInfo"]["total"], json!(3));
+        assert_eq!(users[0]["postsUnlimited"]["paginatorInfo"]["hasMorePages"], json!(false));
+        assert_eq!(users[0]["postsUnlimited"]["data"].as_array().unwrap().len(), 3);
+        assert_eq!(counter.count(), 2, "queries: {:?}", counter.queries());
+        let rel_sql = counter.queries()[1].to_ascii_uppercase();
+        assert!(!rel_sql.contains("ROW_NUMBER"), "unexpected window query: {rel_sql}");
+        assert!(!rel_sql.contains("COUNT("), "unexpected count query: {rel_sql}");
+
+        // 5. Runtime rejection when config `max_count` is set after schema build/caching
+        let sdl = r#"
+            type UserView @model(class: "P6iUser") { id: Int! name: String! }
+            type Query { users: [UserView!]! @paginate(model: "P6iUser") }
+        "#;
+        let reg = app
+            .resolve::<meridias_beacon::provider::MeridiasBeaconRegistry>()
+            .await;
+        let mut build_reg = (*reg).clone();
+        build_reg.pagination = PaginationConfig {
+            default_count: None,
+            max_count: None,
+            allow_unlimited: true,
+            ..Default::default()
+        };
+        let source = std::sync::Arc::new(
+            meridias_beacon::schema::InMemorySchemaSourceProvider::new("cached.graphql", sdl),
+        );
+        let mut cached_schema = meridias_beacon::schema::SchemaBuilder::new(source)
+            .with_registry(build_reg)
+            .build()
+            .await
+            .expect("build schema allowing unlimited");
+        // Simulate config change after schema caching: enforce max_count = 5 at runtime.
+        cached_schema.set_pagination(PaginationConfig {
+            default_count: None,
+            max_count: Some(5),
+            allow_unlimited: true,
+            ..Default::default()
+        });
+        let exec_res = meridias_beacon::execution::execute_query(
+            &cached_schema,
+            "{ users(first: null) { data { id } } }",
+            None,
+            None,
+            false,
+        )
+        .await;
+        assert!(
+            !exec_res.errors.is_empty(),
+            "expected runtime rejection for first: null when max_count is set after schema caching, got: {exec_res:?}"
+        );
+        let msg = exec_res.errors[0].message.as_str();
+        assert!(
+            msg.contains("Maximum count of 5") && msg.contains("unlimited"),
+            "unexpected error message: {msg}"
+        );
     }
 }

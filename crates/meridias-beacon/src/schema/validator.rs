@@ -828,6 +828,26 @@ fn validate_pagination_args_on_directive(dir: &Directive, coord: &str) -> Result
         )));
     }
 
+    if let Some(au_val) = dir.specified_argument_by_name("allowUnlimited") {
+        let allow_unlimited = match au_val.as_ref() {
+            apollo_compiler::ast::Value::Boolean(b) => Some(*b),
+            apollo_compiler::ast::Value::Null => None,
+            other => {
+                return Err(MeridiasBeaconError::directive(format!(
+                    "@{} `allowUnlimited` on `{coord}` expects a Boolean, got {other:?}",
+                    dir.name
+                )));
+            }
+        };
+        if allow_unlimited == Some(true)
+            && let Some(max) = max_count
+        {
+            return Err(MeridiasBeaconError::directive(format!(
+                "Can not allow unlimited results on `{coord}` when the maximum count is {max}. Set either `allowUnlimited: false` or `maxCount: null`."
+            )));
+        }
+    }
+
     if let Some(cm_val) = dir.specified_argument_by_name("cursorMode") {
         let raw = match cm_val.as_ref() {
             apollo_compiler::ast::Value::Enum(name) => Some(name.as_str().to_owned()),

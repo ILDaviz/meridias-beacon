@@ -103,6 +103,9 @@ pub struct PaginationManipulator {
     pub default_count: Option<usize>,
     /// Global maximum page size used when `@paginate(maxCount: ...)` is omitted.
     pub max_count: Option<usize>,
+    /// Global flag allowing clients to fetch all items via `first: null` when
+    /// `allowUnlimited` is omitted on the directive.
+    pub allow_unlimited: bool,
 }
 
 impl PaginationManipulator {
@@ -118,6 +121,7 @@ impl PaginationManipulator {
         Self {
             default_count: config.default_count.and_then(|v| usize::try_from(v).ok()),
             max_count: config.max_count.and_then(|v| usize::try_from(v).ok()),
+            allow_unlimited: config.allow_unlimited,
         }
     }
 
@@ -137,7 +141,7 @@ impl PaginationManipulator {
         parent_type: &str,
         field_name: &str,
     ) -> Result<()> {
-        let (directive_name, pagination_type, default_count, edge_type, item_type) = {
+        let (directive_name, pagination_type, default_count, max_count, allow_unlimited, edge_type, item_type) = {
             let field = lookup_field(document, parent_type, field_name)?;
 
             // Locate `@paginate` or a paginated collection relation directive (`type:` specified).
@@ -149,22 +153,40 @@ impl PaginationManipulator {
                         .map(|s| PaginationType::from_graphql_name(&s))
                         .transpose()?
                         .unwrap_or(PaginationType::Paginator);
-                    let dc = extract_int_arg(dir, "defaultCount")?.or(self.default_count);
+                    let dc = match extract_optional_int_arg(dir, "defaultCount")? {
+                        Some(explicit) => explicit,
+                        None => self.default_count,
+                    };
+                    let mc = match extract_optional_int_arg(dir, "maxCount")? {
+                        Some(explicit) => explicit,
+                        None => self.max_count,
+                    };
+                    let au = extract_optional_bool_arg(dir, "allowUnlimited")?
+                        .unwrap_or(self.allow_unlimited);
                     let et = extract_string_arg(dir, "edgeType");
-                    found = Some((dname.to_owned(), ty, dc, et));
+                    found = Some((dname.to_owned(), ty, dc, mc, au, et));
                     break;
                 } else if PAGINATION_DIRECTIVES.contains(&dname)
                     && let Some(raw_ty) = extract_enum_or_string_arg(dir, "type")
                 {
                     let ty = PaginationType::from_graphql_name(&raw_ty)?;
-                    let dc = extract_int_arg(dir, "defaultCount")?.or(self.default_count);
+                    let dc = match extract_optional_int_arg(dir, "defaultCount")? {
+                        Some(explicit) => explicit,
+                        None => self.default_count,
+                    };
+                    let mc = match extract_optional_int_arg(dir, "maxCount")? {
+                        Some(explicit) => explicit,
+                        None => self.max_count,
+                    };
+                    let au = extract_optional_bool_arg(dir, "allowUnlimited")?
+                        .unwrap_or(self.allow_unlimited);
                     let et = extract_string_arg(dir, "edgeType");
-                    found = Some((dname.to_owned(), ty, dc, et));
+                    found = Some((dname.to_owned(), ty, dc, mc, au, et));
                     break;
                 }
             }
 
-            let Some((dname, ty, dc, et)) = found else {
+            let Some((dname, ty, dc, mc, au, et)) = found else {
                 return Ok(());
             };
 
@@ -177,8 +199,16 @@ impl PaginationManipulator {
                 return Ok(());
             }
 
-            (dname, ty, dc, et, item_type)
+            (dname, ty, dc, mc, au, et, item_type)
         };
+
+        if allow_unlimited
+            && let Some(max) = max_count
+        {
+            return Err(MeridiasBeaconError::definition(format!(
+                "Can not allow unlimited results on `{parent_type}.{field_name}` when the maximum count is {max}. Set either `allowUnlimited: false` or `maxCount: null`."
+            )));
+        }
 
         let wrapper_type_name = match pagination_type {
             PaginationType::Paginator => {
@@ -189,7 +219,12 @@ impl PaginationManipulator {
                 );
                 ensure_type_sdl(document, &paginator_name, &paginator_sdl)?;
 
-                add_arg_if_missing(document, parent_type, field_name, first_arg_def(default_count, true))?;
+                add_arg_if_missing(
+                    document,
+                    parent_type,
+                    field_name,
+                    first_arg_def(default_count, !allow_unlimited),
+                )?;
                 add_arg_if_missing(document, parent_type, field_name, nullable_int_arg("page"))?;
                 paginator_name
             }
@@ -201,7 +236,12 @@ impl PaginationManipulator {
                 );
                 ensure_type_sdl(document, &paginator_name, &paginator_sdl)?;
 
-                add_arg_if_missing(document, parent_type, field_name, first_arg_def(default_count, true))?;
+                add_arg_if_missing(
+                    document,
+                    parent_type,
+                    field_name,
+                    first_arg_def(default_count, !allow_unlimited),
+                )?;
                 add_arg_if_missing(document, parent_type, field_name, nullable_int_arg("page"))?;
                 paginator_name
             }
@@ -239,6 +279,7 @@ impl PaginationManipulator {
                 "type": pagination_type.as_graphql_name(),
                 "itemType": item_type,
                 "wrapperType": wrapper_type_name,
+                "allowUnlimited": allow_unlimited,
             }),
         );
 
@@ -393,7 +434,9 @@ fn extract_enum_or_string_arg(dir: &ast::Directive, arg_name: &str) -> Option<St
     }
 }
 
-fn extract_int_arg(dir: &ast::Directive, arg_name: &str) -> Result<Option<usize>> {
+/// Distinguishes an omitted directive argument (`Ok(None)`), an explicit `null`
+/// (`Ok(Some(None))`), and an explicit non-negative integer (`Ok(Some(Some(n)))`).
+fn extract_optional_int_arg(dir: &ast::Directive, arg_name: &str) -> Result<Option<Option<usize>>> {
     let Some(val) = dir.specified_argument_by_name(arg_name) else {
         return Ok(None);
     };
@@ -410,11 +453,24 @@ fn extract_int_arg(dir: &ast::Directive, arg_name: &str) -> Result<Option<usize>
                     "`{arg_name}` must be non-negative."
                 )));
             }
-            Ok(Some(parsed as usize))
+            Ok(Some(Some(parsed as usize)))
         }
-        ast::Value::Null => Ok(None),
+        ast::Value::Null => Ok(Some(None)),
         other => Err(MeridiasBeaconError::directive(format!(
             "`{arg_name}` expects an Int, got {other:?}"
+        ))),
+    }
+}
+
+fn extract_optional_bool_arg(dir: &ast::Directive, arg_name: &str) -> Result<Option<bool>> {
+    let Some(val) = dir.specified_argument_by_name(arg_name) else {
+        return Ok(None);
+    };
+    match val.as_ref() {
+        ast::Value::Boolean(b) => Ok(Some(*b)),
+        ast::Value::Null => Ok(None),
+        other => Err(MeridiasBeaconError::directive(format!(
+            "`{arg_name}` expects a Boolean, got {other:?}"
         ))),
     }
 }
