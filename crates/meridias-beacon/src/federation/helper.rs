@@ -336,7 +336,7 @@ impl FederationHelper {
     /// Returns directive names that are explicitly defined by the application rather than
     /// coming from `default-schema.graphql`.
     ///
-    /// When `metadata` contains [`crate::ast::document::USER_DIRECTIVES_METADATA_KEY`], it is
+    /// When `metadata` contains `crate::ast::document::USER_DIRECTIVES_METADATA_KEY`, it is
     /// consulted directly (preserving accuracy across `ASTCache` round-trips). Otherwise,
     /// `schema.sources` is inspected for definitions originating outside `default-schema.graphql`.
     #[must_use]
