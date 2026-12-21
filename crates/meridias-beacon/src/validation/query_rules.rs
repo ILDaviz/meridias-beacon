@@ -462,8 +462,71 @@ impl MaxQueryComplexityRule {
             return complexity_dir.complexity(child_complexity, &args);
         }
 
+        if let Some(multiplier) = field_def.and_then(|def| {
+            paginated_field_multiplier(def, field, ctx.variables)
+        }) {
+            return Ok(1usize.saturating_add(child_complexity.saturating_mul(multiplier)));
+        }
+
         Ok(1usize.saturating_add(child_complexity))
     }
+}
+
+fn paginated_field_multiplier(
+    field_def: &apollo_compiler::ast::FieldDefinition,
+    field: &Field,
+    variables: &JsonMap<String, JsonValue>,
+) -> Option<usize> {
+    let is_paginated = field_def.directives.has("paginate")
+        || [
+            "hasMany",
+            "belongsToMany",
+            "hasManyThrough",
+            "morphMany",
+            "morphToMany",
+            "morphedByMany",
+        ]
+        .iter()
+        .any(|name| {
+            field_def
+                .directives
+                .get(name)
+                .is_some_and(|dir| dir.arguments.iter().any(|arg| arg.name == "type"))
+        });
+
+    if !is_paginated {
+        return None;
+    }
+
+    let args = collect_field_args(field, variables);
+    let requested = args
+        .get("first")
+        .or_else(|| args.get("last"))
+        .and_then(JsonValue::as_i64);
+
+    if let Some(count) = requested {
+        return Some(usize::try_from(count.max(0)).unwrap_or(usize::MAX));
+    }
+
+    // Fall back to the field's SDL default value on `first` (set by PaginationManipulator)
+    // or `@paginate(defaultCount: ...)`.
+    let default_from_arg = field_def
+        .arguments
+        .iter()
+        .find(|arg| arg.name == "first")
+        .and_then(|arg| arg.default_value.as_ref())
+        .and_then(|val| ast_value_to_json(val.as_ref(), variables))
+        .and_then(|v| v.as_i64());
+
+    let default_from_dir = field_def
+        .directives
+        .get("paginate")
+        .and_then(|dir| dir.arguments.iter().find(|arg| arg.name == "defaultCount"))
+        .and_then(|arg| ast_value_to_json(arg.value.as_ref(), variables))
+        .and_then(|v| v.as_i64());
+
+    let resolved = default_from_arg.or(default_from_dir).unwrap_or(1);
+    Some(usize::try_from(resolved.max(0)).unwrap_or(usize::MAX))
 }
 
 impl QueryValidationRule for MaxQueryComplexityRule {

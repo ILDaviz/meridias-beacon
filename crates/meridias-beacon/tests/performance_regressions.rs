@@ -805,7 +805,7 @@ mod database_perf_regressions {
         assert_eq!(data[0]["author"]["name"], json!("Alice"));
         assert_eq!(data[1]["author"]["name"], json!("Alice"));
         assert_eq!(data[2]["author"]["name"], json!("Alice"));
-        assert_eq!(data[0]["id"], json!(5));
+        assert_eq!(data[0]["id"], json!("5"));
         assert_eq!(resp["data"]["posts"]["paginatorInfo"]["hasMorePages"], json!(true));
         let queries = counter.queries();
         assert_eq!(
@@ -1058,7 +1058,7 @@ mod database_perf_regressions {
             for edge in edges {
                 let c = edge["cursor"].as_str().unwrap();
                 assert!(meridias_beacon::pagination::Cursor::is_keyset(c));
-                collected_ids.push(edge["node"]["id"].as_i64().unwrap());
+                collected_ids.push(edge["node"]["id"].as_str().unwrap().parse::<i64>().unwrap());
             }
             if page_count == 0 {
                 assert_eq!(conn["pageInfo"]["hasPreviousPage"], json!(false));
@@ -1108,7 +1108,7 @@ mod database_perf_regressions {
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|e| e["node"]["id"].as_i64().unwrap())
+                .map(|e| e["node"]["id"].as_str().unwrap().parse::<i64>().unwrap())
                 .collect();
             backward_pages.push(ids);
             if !conn["pageInfo"]["hasPreviousPage"].as_bool().unwrap() {

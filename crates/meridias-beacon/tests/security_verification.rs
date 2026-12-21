@@ -1194,3 +1194,186 @@ async fn prob_03_find_and_first_db_errors_redact_sql_when_debug_disabled() {
     }
 }
 
+#[tokio::test]
+async fn id_scalar_always_serializes_integers_as_strings() {
+    let mut schema = ExecutableSchema::parse(
+        r#"
+        type Item {
+            id: ID!
+            nullableId: ID
+        }
+        type Query {
+            item: Item!
+        }
+        "#,
+    )
+    .expect("schema parses");
+    schema.register_resolver("Query.item", |_root, _info| async {
+        Ok(meridias_beacon::execution::ResolvedValue::from_json(
+            json!({ "id": 42, "nullableId": 7 }),
+        ))
+    });
+
+    let resp = execute_query(&schema, "{ item { id nullableId } }", None, None, false).await;
+    assert!(resp.errors.is_empty(), "unexpected errors: {:?}", resp.errors);
+    assert_eq!(
+        resp.data,
+        Some(json!({ "item": { "id": "42", "nullableId": "7" } }))
+    );
+}
+
+#[tokio::test]
+async fn max_query_complexity_multiplies_paginated_fields_by_first_last_and_default_count() {
+    let mut schema = meridias_beacon::schema::SchemaBuilder::new(Arc::new(
+        meridias_beacon::schema::InMemorySchemaSourceProvider::new(
+            "paginate_complexity.graphql",
+            r#"
+            type Post {
+                id: ID!
+                title: String!
+                body: String!
+                tags: [Tag!]! @hasMany(type: PAGINATOR, defaultCount: 5)
+            }
+            type Tag {
+                id: ID!
+                name: String!
+            }
+            type Query {
+                posts: [Post!]! @paginate(defaultCount: 10, maxCount: 100)
+                postsConn: [Post!]! @paginate(type: CONNECTION, defaultCount: 10, maxCount: 100)
+                postsCustomCost: [Post!]! @paginate(defaultCount: 10, maxCount: 100) @complexity(cost: 2)
+            }
+            "#,
+        ),
+    ))
+    .build_sync()
+    .expect("schema builds");
+    schema.set_security(SecurityConfig {
+        max_query_complexity: 100,
+        ..Default::default()
+    });
+    for field in ["Query.posts", "Query.postsConn", "Query.postsCustomCost"] {
+        schema.register_resolver(field, |_root, _info| async {
+            Ok(meridias_beacon::execution::ResolvedValue::from_json(
+                json!({ "data": [], "edges": [] }),
+            ))
+        });
+    }
+
+    // `first: 2` * `data { id title }` (3) + 1 = 7 <= 100 -> allowed
+    let ok = execute_query(&schema, "{ posts(first: 2) { data { id title } } }", None, None, false).await;
+    assert!(
+        !ok.errors.iter().any(|e| e.message.contains("Max query complexity")),
+        "small paginated query should pass complexity: {:?}",
+        ok.errors
+    );
+
+    // `first: 50` * `data { id title body }` (4) + 1 = 201 > 100 -> rejected
+    let blocked = execute_query(
+        &schema,
+        "{ posts(first: 50) { data { id title body } } }",
+        None,
+        None,
+        false,
+    )
+    .await;
+    assert!(
+        blocked
+            .errors
+            .iter()
+            .any(|e| e.message.contains("Max query complexity")),
+        "expected complexity rejection for first: 50, got {:?}",
+        blocked.errors
+    );
+
+    // `last: 40` on CONNECTION * `edges { node { id title } }` (4) + 1 = 161 > 100 -> rejected
+    let blocked_conn = execute_query(
+        &schema,
+        "{ postsConn(last: 40) { edges { node { id title } } } }",
+        None,
+        None,
+        false,
+    )
+    .await;
+    assert!(
+        blocked_conn
+            .errors
+            .iter()
+            .any(|e| e.message.contains("Max query complexity")),
+        "expected complexity rejection for CONNECTION last: 40, got {:?}",
+        blocked_conn.errors
+    );
+
+    // Omitted `first` falls back to `defaultCount: 10` -> 10 * 11 (nested tags defaultCount 5) > 100 -> rejected
+    let blocked_default = execute_query(
+        &schema,
+        "{ posts { data { id tags { data { id name } } } } }",
+        None,
+        None,
+        false,
+    )
+    .await;
+    assert!(
+        blocked_default
+            .errors
+            .iter()
+            .any(|e| e.message.contains("Max query complexity")),
+        "expected complexity rejection via defaultCount fallback, got {:?}",
+        blocked_default.errors
+    );
+
+    // `first: 0` -> cost = 1 -> allowed
+    let zero_ok = execute_query(
+        &schema,
+        "{ posts(first: 0) { data { id title body } } }",
+        None,
+        None,
+        false,
+    )
+    .await;
+    assert!(
+        !zero_ok.errors.iter().any(|e| e.message.contains("Max query complexity")),
+        "first: 0 should pass complexity: {:?}",
+        zero_ok.errors
+    );
+
+    // Variable `$n = 50` must also be multiplied -> rejected
+    let mut vars = serde_json::Map::new();
+    vars.insert("n".to_owned(), json!(50));
+    let var_blocked = execute_query(
+        &schema,
+        "query($n: Int!) { posts(first: $n) { data { id title body } } }",
+        None,
+        Some(vars),
+        false,
+    )
+    .await;
+    assert!(
+        var_blocked
+            .errors
+            .iter()
+            .any(|e| e.message.contains("Max query complexity")),
+        "expected complexity rejection for variable first: $n, got {:?}",
+        var_blocked.errors
+    );
+
+    // Explicit `@complexity(cost: 2)` overrides the default pagination multiplier
+    let override_ok = execute_query(
+        &schema,
+        "{ postsCustomCost(first: 100) { data { id title body } } }",
+        None,
+        None,
+        false,
+    )
+    .await;
+    assert!(
+        !override_ok
+            .errors
+            .iter()
+            .any(|e| e.message.contains("Max query complexity")),
+        "explicit @complexity should override multiplier: {:?}",
+        override_ok.errors
+    );
+}
+
+

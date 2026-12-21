@@ -992,7 +992,7 @@ mod end_to_end_search {
             orm_resp.graphql_data()["searchDbPosts"],
             json!([
                 {
-                    "id": 1,
+                    "id": "1",
                     "title": "Laravel Rust Search",
                     "category": "rust"
                 }

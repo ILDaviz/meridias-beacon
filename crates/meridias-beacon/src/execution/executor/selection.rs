@@ -1438,7 +1438,9 @@ fn validate_builtin_scalar_output_owned(scalar_name: &str, value: JsonValue) -> 
         },
         "ID" => match value {
             JsonValue::String(_) => Ok(value),
-            JsonValue::Number(ref n) if n.as_i64().is_some() || n.as_u64().is_some() => Ok(value),
+            JsonValue::Number(ref n) if n.as_i64().is_some() || n.as_u64().is_some() => {
+                Ok(JsonValue::String(n.to_string()))
+            }
             other => Err(MeridiasBeaconError::Execution(format!(
                 "ID cannot represent value: {other}"
             ))),
