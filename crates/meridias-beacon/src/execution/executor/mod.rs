@@ -56,10 +56,9 @@ pub(super) use selection::field_location;
 #[cfg(feature = "database")]
 pub(super) use selection::{is_field_visible, resolve_runtime_type};
 #[cfg(feature = "defer")]
-pub(super) use selection::{
-    SingleFieldExecParams, execute_single_field_into_map, type_matches_condition,
-};
-pub(super) use selection::{collect_fields, should_include};
+pub(super) use selection::{SingleFieldExecParams, execute_single_field_into_map};
+pub(crate) use selection::{should_include, type_matches_condition};
+pub(super) use selection::collect_fields;
 
 /// Boxed future used for recursive selection-set execution and middleware chains.
 type BoxExecFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

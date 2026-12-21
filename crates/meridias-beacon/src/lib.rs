@@ -103,6 +103,7 @@ pub mod scalars;
 pub mod schema;
 #[cfg(feature = "search")]
 pub mod search;
+pub mod select;
 #[cfg(feature = "subscriptions")]
 pub mod subscriptions;
 pub mod testing;
@@ -236,6 +237,7 @@ pub use search::{
     SearchEngineAdapter, SearchFilter, SearchFilterOperator, SearchHits, SearchQuery,
     SearchRegistry, SearchSort,
 };
+pub use select::{SELECT_DIRECTIVE_SDL, SelectColumns, SelectDirective, SelectValidator};
 #[cfg(feature = "subscriptions")]
 pub use subscriptions::{
     BROADCAST_DIRECTIVE_SDL, BroadcastDirective, BroadcastDriverManager, BroadcastExecutionFn,

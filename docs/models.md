@@ -96,8 +96,39 @@ Apply scopes in SDL using `@all(scopes: ["published"])`, `@paginate(scopes: ["pu
 | `@all` | `[Model!]!` | Fetch all matching rows |
 | `@find` | `Model` | Fetch a single row by unique filter; errors if multiple rows match (`fail: true` returns `modelNotFound` instead of `null`) |
 | `@first` | `Model` | Fetch the first matching row (`LIMIT 1`) |
+| `@select` | Field/Object | Opt-in SQL column projection for `@all`, `@find`, `@first`, and `@paginate` |
 | `@bind` | Field/Arg | Route/argument model binding before field resolution |
 | `@limit` | Argument | Applies a client-controlled `LIMIT` |
+
+<a name="column-projection--select"></a>
+### Column projection (`@select`)
+
+By default, `@all`, `@find`, `@first`, and `@paginate` select every column declared on the model (`laravel-rust` 0.3.0's default behavior). Annotating a type or any of its fields with `@select(columns: [...])` opts that type into projecting only the database columns required by the client's selection set:
+
+```graphql
+type Query {
+    users: [User!]! @all
+}
+
+type User {
+    id: ID! @select(columns: ["id"])
+    name: String! @select(columns: ["name"])
+    email: String! @select(columns: ["email"])
+    fullName: String! @select(columns: ["first_name", "last_name"])
+    posts: [Post!]! @hasMany
+}
+```
+
+Rules and automatic inclusions:
+
+- Types without `@select` keep executing `SELECT *` unchanged.
+- Once a type opts in, every field must declare `@select(columns: [...])` (use `@select(columns: [])` for fields needing no columns) unless resolved by a relation directive (`@belongsTo`, `@hasMany`, ...), `@count`, or `@aggregate` without a `builder` argument.
+- Eager-load directives (`@with`, `@withCount`, `@withRelation`, `@lazyLoad`) add their parent key columns automatically, but the field still needs `@select` for its own value.
+- The primary key, type-level `@select(columns: [...])` columns, foreign/local/morph key columns required by requested relations, and `@cacheKey` field columns on types with `@cache` fields are always included automatically.
+- Keyset pagination (`cursorMode: KEYSET`) automatically merges its sort columns so cursors encode cleanly even when the client omits sort fields from the selection set.
+- `@canRoot` / `@can(root: true)` and `@canResolved` / `@can(resolved: true)` on opted-in types require `@select` on the object type itself so policy columns are always loaded.
+- Columns are qualified with the model table name using the driver's identifier quoting (backticks for SQLite/MySQL/MariaDB, double quotes for PostgreSQL).
+- Phase 1 applies projection to `@all`, `@find`, `@first`, and `@paginate`; relation queries loaded in subsequent batches still use `SELECT *`.
 
 <a name="aggregates--limits"></a>
 ### Aggregates & limits

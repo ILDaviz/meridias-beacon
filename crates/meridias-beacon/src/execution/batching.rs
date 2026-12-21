@@ -495,7 +495,7 @@ pub(crate) async fn resolve_paginate_directive(
         ))
     })?;
 
-    let spec = build_query_spec_with_auth(
+    let mut spec = build_query_spec_with_auth(
         schema,
         Some("Query"),
         field,
@@ -504,6 +504,21 @@ pub(crate) async fn resolve_paginate_directive(
         true,
         query_auth,
     )?;
+    if schema.uses_select_projection() {
+        let items_path: &[&str] = match pag_type {
+            PaginationType::Paginator | PaginationType::Simple => &["data"],
+            PaginationType::Connection => &["edges", "node"],
+        };
+        spec.select_columns = crate::select::SelectColumns::resolve_columns_for_field(
+            schema.schema(),
+            doc,
+            field,
+            items_path,
+            model.as_ref(),
+            variables,
+            schema.has_custom_select_override(),
+        );
+    }
     model
         .fetch_paginated_with_models(&spec, &pag_args, schema.models())
         .await

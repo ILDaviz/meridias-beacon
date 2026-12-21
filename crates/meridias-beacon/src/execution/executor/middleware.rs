@@ -632,10 +632,12 @@ async fn resolve_terminal_field(params: TerminalResolveParams<'_>) -> Resolved {
             return Resolved::sync(
                 orm_resolvers::resolve_all_directive(
                     schema,
+                    doc,
                     parent_type.as_str(),
                     field,
                     all_dir,
                     &argument_set,
+                    variables,
                     &query_auth,
                     context.as_ref(),
                 )
@@ -646,10 +648,12 @@ async fn resolve_terminal_field(params: TerminalResolveParams<'_>) -> Resolved {
             return Resolved::sync(
                 orm_resolvers::resolve_find_directive(
                     schema,
+                    doc,
                     parent_type.as_str(),
                     field,
                     find_dir,
                     &argument_set,
+                    variables,
                     &query_auth,
                 )
                 .await,
@@ -659,10 +663,12 @@ async fn resolve_terminal_field(params: TerminalResolveParams<'_>) -> Resolved {
             return Resolved::sync(
                 orm_resolvers::resolve_first_directive(
                     schema,
+                    doc,
                     parent_type.as_str(),
                     field,
                     first_dir,
                     &argument_set,
+                    variables,
                     &query_auth,
                 )
                 .await,

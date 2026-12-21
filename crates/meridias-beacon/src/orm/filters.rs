@@ -171,6 +171,10 @@ pub struct QuerySpec {
     pub where_conditions: Vec<WhereConditionNode>,
     /// Dynamic sort clauses from `@orderBy`.
     pub order_by: Vec<OrderByClause>,
+    /// Optional projected SQL column names populated from `@select`.
+    ///
+    /// When `None` (default for types without `@select`), queries run `SELECT *` unchanged.
+    pub select_columns: Option<Vec<String>>,
     /// Pre-compiled SQL conditions built by [`WhereConditionsHandler`].
     #[doc(hidden)]
     pub compiled_conditions: CompiledConditions,
@@ -196,6 +200,7 @@ impl QuerySpec {
             trashed: TrashedMode::Without,
             where_conditions: Vec::new(),
             order_by: Vec::new(),
+            select_columns: None,
             compiled_conditions: CompiledConditions::default(),
         }
     }
@@ -225,6 +230,13 @@ impl QuerySpec {
     #[must_use]
     pub fn with_order_by(mut self, clause: OrderByClause) -> Self {
         self.order_by.push(clause);
+        self
+    }
+
+    /// Restricts projected SQL `SELECT` columns (populated from `@select`).
+    #[must_use]
+    pub fn with_select_columns(mut self, columns: Vec<String>) -> Self {
+        self.select_columns = Some(columns);
         self
     }
 
