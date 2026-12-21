@@ -11,6 +11,13 @@ mod one_to_many;
 mod one_to_one;
 
 pub use belongs_to::{NestedBelongsTo, NestedMorphTo};
+pub(crate) use belongs_to::{
+    assert_all_pending_connects, has_active_pending_connects, restore_pending_connects,
+    scope_pending_connects, snapshot_pending_connects,
+};
+use belongs_to::{
+    attach_unattached_connects, begin_pre_save_connects, discard_unattached_connects,
+};
 pub use many_to_many::{NestedManyToMany, PivotContext};
 pub use one_to_many::NestedOneToMany;
 pub use one_to_one::NestedOneToOne;
@@ -26,7 +33,7 @@ use crate::error::{MeridiasBeaconError, Result};
 use crate::execution::{ArgumentSet, GraphQLObject, directive_string_arg};
 
 use super::filters::{ModelFilter, QuerySpec};
-use super::mutations::TransactionalMutations;
+use super::mutations::{TransactionalMutations, refresh_batch_results};
 use super::relations::{RelationSpec, extract_object_field_json};
 use super::{ErasedModel, ModelRegistry, RelationKind};
 
@@ -171,8 +178,9 @@ impl DelegatesPreSaveArguments {
                     }
                 }
                 RelationKind::MorphTo => {
-                    NestedMorphTo::apply_pre_save(
+                    NestedMorphTo::apply_pre_save_for_parent(
                         models,
+                        parent_model,
                         &item.spec,
                         &item.payload,
                         &mut partitioned.scalar_values,
@@ -297,7 +305,7 @@ impl ResolveNested {
                 for input in inputs {
                     out.push(Self::create_in_tx(models, model, input).await?);
                 }
-                Ok(out)
+                refresh_batch_results(model, out).await
             })
             .await
     }
@@ -315,7 +323,7 @@ impl ResolveNested {
                 for input in inputs {
                     out.push(Self::update_in_tx(models, model, input).await?);
                 }
-                Ok(out)
+                refresh_batch_results(model, out).await
             })
             .await
     }
@@ -334,7 +342,7 @@ impl ResolveNested {
                 for input in inputs {
                     out.push(Self::upsert_in_tx(models, model, input, unique_by).await?);
                 }
-                Ok(out)
+                refresh_batch_results(model, out).await
             })
             .await
     }
@@ -380,15 +388,30 @@ impl ResolveNested {
     ) -> BoxNestedFuture<'a, Arc<dyn GraphQLObject>> {
         Box::pin(async move {
             let mut partitioned = DelegatesPreSaveArguments::partition(model, values)?;
-            let deferred_deletes = DelegatesPreSaveArguments::apply_pre_save(
+            let connect_mark = begin_pre_save_connects();
+            let deferred_deletes = match DelegatesPreSaveArguments::apply_pre_save(
                 models,
                 model,
                 None,
                 &mut partitioned,
             )
-            .await?;
+            .await
+            {
+                Ok(deletes) => deletes,
+                Err(err) => {
+                    discard_unattached_connects(connect_mark);
+                    return Err(err);
+                }
+            };
 
-            let saved = model.insert_record(&partitioned.scalar_values).await?;
+            let saved = match model.insert_record(&partitioned.scalar_values).await {
+                Ok(saved) => saved,
+                Err(err) => {
+                    discard_unattached_connects(connect_mark);
+                    return Err(err);
+                }
+            };
+            attach_unattached_connects(connect_mark, models, model, saved.as_ref());
             run_deferred_belongs_to_deletes(models, deferred_deletes).await?;
             apply_post_save_all(models, model, saved.as_ref(), &partitioned.post_save).await?;
 
@@ -429,26 +452,43 @@ impl ResolveNested {
                 })?;
 
             let existing_pk = extract_object_field_json(existing_parent.as_ref(), pk);
-            let deferred_deletes = DelegatesPreSaveArguments::apply_pre_save(
+            let connect_mark = begin_pre_save_connects();
+            let deferred_deletes = match DelegatesPreSaveArguments::apply_pre_save(
                 models,
                 model,
                 Some(existing_parent.as_ref()),
                 &mut partitioned,
             )
-            .await?;
+            .await
+            {
+                Ok(deletes) => deletes,
+                Err(err) => {
+                    discard_unattached_connects(connect_mark);
+                    return Err(err);
+                }
+            };
 
-            let saved = model
+            let saved = match model
                 .update_record(&existing_pk, &partitioned.scalar_values)
-                .await?
-                .ok_or_else(|| {
-                    MeridiasBeaconError::model_not_found(
+                .await
+            {
+                Ok(Some(saved)) => saved,
+                Ok(None) => {
+                    discard_unattached_connects(connect_mark);
+                    return Err(MeridiasBeaconError::model_not_found(
                         model.model_name(),
                         format!(
                             "No query results for model [{}] with `{pk}` = {existing_pk}.",
                             model.model_name()
                         ),
-                    )
-                })?;
+                    ));
+                }
+                Err(err) => {
+                    discard_unattached_connects(connect_mark);
+                    return Err(err);
+                }
+            };
+            attach_unattached_connects(connect_mark, models, model, saved.as_ref());
 
             run_deferred_belongs_to_deletes(models, deferred_deletes).await?;
             apply_post_save_all(models, model, saved.as_ref(), &partitioned.post_save).await?;
@@ -483,17 +523,33 @@ impl ResolveNested {
                 }
             }
 
-            let deferred_deletes = DelegatesPreSaveArguments::apply_pre_save(
+            let connect_mark = begin_pre_save_connects();
+            let deferred_deletes = match DelegatesPreSaveArguments::apply_pre_save(
                 models,
                 model,
                 existing_parent.as_deref(),
                 &mut partitioned,
             )
-            .await?;
+            .await
+            {
+                Ok(deletes) => deletes,
+                Err(err) => {
+                    discard_unattached_connects(connect_mark);
+                    return Err(err);
+                }
+            };
 
-            let saved = model
+            let saved = match model
                 .upsert_record(&partitioned.scalar_values, unique_by)
-                .await?;
+                .await
+            {
+                Ok(saved) => saved,
+                Err(err) => {
+                    discard_unattached_connects(connect_mark);
+                    return Err(err);
+                }
+            };
+            attach_unattached_connects(connect_mark, models, model, saved.as_ref());
             run_deferred_belongs_to_deletes(models, deferred_deletes).await?;
             apply_post_save_all(models, model, saved.as_ref(), &partitioned.post_save).await?;
 

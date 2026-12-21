@@ -1659,3 +1659,438 @@ async fn nested_mutations_scope_to_parent_rejects_foreign_and_missing_ids(app: A
     .expect_err("non-canonical padded ID must fail");
     assert_eq!(err.to_string(), expected_err);
 }
+
+fn field_str(obj: &dyn GraphQLObject, name: &str) -> String {
+    match obj.resolve_field(name).unwrap().unwrap() {
+        ResolvedValue::Scalar(v) => v.as_str().unwrap().to_owned(),
+        other => panic!("expected string for `{name}`, got {other:?}"),
+    }
+}
+
+#[laravel::test(app = sqlite_nested_app)]
+async fn deferred_belongs_to_and_morph_to_connect_forward_refs_and_rollback(app: Application) {
+    setup_tables(&app).await;
+
+    let models = test_registry();
+    let post_model = models.get("P7Post").unwrap().as_ref();
+    let user_model = models.get("P7User").unwrap().as_ref();
+    let comment_model = models.get("P7Comment").unwrap().as_ref();
+    let tx_on = TransactionalMutations::new(true);
+    let tx_off = TransactionalMutations::new(false);
+
+    // 1. Forward reference in BelongsTo via create_many (target created in a later item)
+    let created_posts = ResolveNested::create_many(
+        &models,
+        post_model,
+        &[
+            json_map(json!({
+                "title": "Forward Post",
+                "author": { "connect": 777 }
+            })),
+            json_map(json!({
+                "title": "Creator Post",
+                "author": {
+                    "create": {
+                        "id": 777,
+                        "name": "Late Author",
+                        "email": "late@example.com"
+                    }
+                }
+            })),
+        ],
+        &tx_on,
+    )
+    .await
+    .expect("forward BelongsTo connect should pass inside a transaction");
+    assert_eq!(created_posts.len(), 2);
+    assert_eq!(field_i64(created_posts[0].as_ref(), "author_id"), 777);
+    assert!(query::<P7User>().find(777).await.unwrap().is_some());
+
+    // 2. Forward reference in MorphTo inside an outer transactional mutation
+    tx_on
+        .run(|| async {
+            let comment = ResolveNested::create(
+                &models,
+                comment_model,
+                &json_map(json!({
+                    "body": "Forward MorphTo Comment",
+                    "commentable": {
+                        "connect": { "type": "p7_post", "id": 888 }
+                    }
+                })),
+                &tx_on,
+            )
+            .await?;
+            assert_eq!(field_i64(comment.as_ref(), "commentable_id"), 888);
+
+            let _late_post = ResolveNested::create(
+                &models,
+                post_model,
+                &json_map(json!({
+                    "id": 888,
+                    "title": "Late Post"
+                })),
+                &tx_on,
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+        .expect("forward MorphTo connect should pass inside a transaction");
+    assert!(query::<P7Post>().find(888).await.unwrap().is_some());
+
+    // 3. Nested BelongsTo connect with missing target rolls back cleanly when tx enabled
+    let posts_before = query::<P7Post>().count().await.unwrap();
+    let missing_err = ResolveNested::create(
+        &models,
+        post_model,
+        &json_map(json!({
+            "title": "Should Roll Back",
+            "author": { "connect": 99999 }
+        })),
+        &tx_on,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        missing_err,
+        MeridiasBeaconError::ClientSafeModelNotFound { .. }
+    ));
+    assert_eq!(query::<P7Post>().count().await.unwrap(), posts_before);
+
+    // 4. Nested MorphTo connect with missing target rolls back cleanly when tx enabled
+    let comments_before = query::<P7Comment>().count().await.unwrap();
+    let morph_missing_err = ResolveNested::create(
+        &models,
+        comment_model,
+        &json_map(json!({
+            "body": "Should Roll Back Morph",
+            "commentable": {
+                "connect": { "type": "p7_post", "id": 99999 }
+            }
+        })),
+        &tx_on,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        morph_missing_err,
+        MeridiasBeaconError::ClientSafeModelNotFound { .. }
+    ));
+    assert_eq!(query::<P7Comment>().count().await.unwrap(), comments_before);
+
+    // 5. Immediate check when transactional_mutations is disabled
+    let users_before = query::<P7User>().count().await.unwrap();
+    let immediate_err = tx_off
+        .run(|| async {
+            let _ = ResolveNested::create(
+                &models,
+                post_model,
+                &json_map(json!({
+                    "title": "Immediate Failure Post",
+                    "author": { "connect": 55555 }
+                })),
+                &tx_off,
+            )
+            .await?;
+            let _ = ResolveNested::create(
+                &models,
+                user_model,
+                &json_map(json!({
+                    "id": 55555,
+                    "name": "Never Reached",
+                    "email": "never@example.com"
+                })),
+                &tx_off,
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        immediate_err,
+        MeridiasBeaconError::ClientSafeModelNotFound { .. }
+    ));
+    assert_eq!(query::<P7User>().count().await.unwrap(), users_before);
+    assert_eq!(query::<P7Post>().count().await.unwrap(), posts_before);
+
+    // 6. Rollback when target is deleted later in the same mutation
+    let doomed_user = ResolveNested::create(
+        &models,
+        user_model,
+        &json_map(json!({ "name": "Doomed", "email": "doomed@example.com" })),
+        &tx_on,
+    )
+    .await
+    .unwrap();
+    let doomed_user_id = field_i64(doomed_user.as_ref(), "id");
+    let p_a = ResolveNested::create(
+        &models,
+        post_model,
+        &json_map(json!({ "title": "Original A" })),
+        &tx_on,
+    )
+    .await
+    .unwrap();
+    let p_b = ResolveNested::create(
+        &models,
+        post_model,
+        &json_map(json!({
+            "title": "Original B",
+            "author_id": doomed_user_id
+        })),
+        &tx_on,
+    )
+    .await
+    .unwrap();
+    let p_a_id = field_i64(p_a.as_ref(), "id");
+    let p_b_id = field_i64(p_b.as_ref(), "id");
+
+    let deleted_later_err = ResolveNested::update_many(
+        &models,
+        post_model,
+        &[
+            json_map(json!({
+                "id": p_a_id,
+                "title": "Points to deleted",
+                "author": { "connect": doomed_user_id }
+            })),
+            json_map(json!({
+                "id": p_b_id,
+                "title": "Deletes target",
+                "author": { "delete": true }
+            })),
+        ],
+        &tx_on,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        deleted_later_err,
+        MeridiasBeaconError::ClientSafeModelNotFound { .. }
+    ));
+    // Whole transaction rolled back: target still exists and posts are unchanged.
+    assert!(query::<P7User>().find(doomed_user_id).await.unwrap().is_some());
+    assert_eq!(
+        query::<P7Post>().find(p_a_id).await.unwrap().unwrap().title,
+        "Original A"
+    );
+    assert_eq!(
+        query::<P7Post>()
+            .find(p_a_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .author_id,
+        None
+    );
+    assert_eq!(
+        query::<P7Post>().find(p_b_id).await.unwrap().unwrap().title,
+        "Original B"
+    );
+
+    // 7. Connect followed by disconnect on the same child in the same transaction passes
+    tx_on
+        .run(|| async {
+            let post = ResolveNested::create(
+                &models,
+                post_model,
+                &json_map(json!({
+                    "title": "Temp Missing",
+                    "author": { "connect": 44444 }
+                })),
+                &tx_on,
+            )
+            .await?;
+            let pid = field_i64(post.as_ref(), "id");
+            let _ = ResolveNested::update(
+                &models,
+                post_model,
+                &json_map(json!({
+                    "id": pid,
+                    "author": { "disconnect": true }
+                })),
+                &tx_on,
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+        .expect("disconnected deferred connect should not fail");
+
+    // 8. Connect followed by hard-deleting the child in the same transaction passes
+    tx_on
+        .run(|| async {
+            let post = ResolveNested::create(
+                &models,
+                post_model,
+                &json_map(json!({
+                    "title": "Deleted Child",
+                    "author": { "connect": 33333 }
+                })),
+                &tx_on,
+            )
+            .await?;
+            let pid = field_i64(post.as_ref(), "id");
+            post_model.delete_record(&json!(pid), true).await?;
+            Ok(())
+        })
+        .await
+        .expect("hard-deleted child should not fail deferred connect check");
+}
+
+#[laravel::test(app = sqlite_nested_app)]
+async fn batch_many_mutations_refresh_once_after_batch(app: Application) {
+    setup_tables(&app).await;
+
+    let models = test_registry();
+    let post_model = models.get("P7Post").unwrap().as_ref();
+    let user_model = models.get("P7User").unwrap().as_ref();
+    let tx = TransactionalMutations::new(true);
+
+    // 1. update_many with repeated IDs returns the final state for every entry
+    let post = ResolveNested::create(
+        &models,
+        post_model,
+        &json_map(json!({ "title": "foo1" })),
+        &tx,
+    )
+    .await
+    .unwrap();
+    let post_id = field_i64(post.as_ref(), "id");
+
+    let updated = ResolveNested::update_many(
+        &models,
+        post_model,
+        &[
+            json_map(json!({ "id": post_id, "title": "foo2" })),
+            json_map(json!({ "id": post_id, "title": "foo3" })),
+        ],
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated.len(), 2);
+    assert_eq!(field_str(updated[0].as_ref(), "title"), "foo3");
+    assert_eq!(field_str(updated[1].as_ref(), "title"), "foo3");
+
+    // 2. upsert_many with repeated IDs returns the final state for every entry
+    let upserted = ResolveNested::upsert_many(
+        &models,
+        post_model,
+        &[
+            json_map(json!({ "id": post_id, "title": "bar1" })),
+            json_map(json!({ "id": post_id, "title": "bar2" })),
+        ],
+        None,
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(upserted.len(), 2);
+    assert_eq!(field_str(upserted[0].as_ref(), "title"), "bar2");
+    assert_eq!(field_str(upserted[1].as_ref(), "title"), "bar2");
+
+    // 3. Result hard-deleted by a later input keeps its own input's state (#2848)
+    let parent_user = ResolveNested::create(
+        &models,
+        user_model,
+        &json_map(json!({ "name": "Temp Parent", "email": "temp@example.com" })),
+        &tx,
+    )
+    .await
+    .unwrap();
+    let parent_user_id = field_i64(parent_user.as_ref(), "id");
+    let linked_post = ResolveNested::create(
+        &models,
+        post_model,
+        &json_map(json!({
+            "title": "Linked",
+            "author_id": parent_user_id
+        })),
+        &tx,
+    )
+    .await
+    .unwrap();
+    let linked_post_id = field_i64(linked_post.as_ref(), "id");
+
+    let batch_with_delete = ResolveNested::update_many(
+        &models,
+        user_model,
+        &[
+            json_map(json!({ "id": parent_user_id, "name": "removed later" })),
+            json_map(json!({
+                "id": parent_user_id,
+                "posts": {
+                    "update": [{
+                        "id": linked_post_id,
+                        "author": { "delete": true }
+                    }]
+                }
+            })),
+        ],
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch_with_delete.len(), 2);
+    assert_eq!(field_str(batch_with_delete[0].as_ref(), "name"), "removed later");
+    assert!(query::<P7User>().find(parent_user_id).await.unwrap().is_none());
+
+    // 4. Direct `ManyModelMutationDirective::execute` also refreshes once after the batch
+    let p_del = ResolveNested::create(
+        &models,
+        post_model,
+        &json_map(json!({ "title": "Initial" })),
+        &tx,
+    )
+    .await
+    .unwrap();
+    let p_del_id = field_i64(p_del.as_ref(), "id");
+
+    let direct_updated = meridias_beacon::orm::ManyModelMutationDirective::execute(
+        meridias_beacon::orm::ManyMutationKind::Update,
+        post_model,
+        &[
+            json_map(json!({ "id": p_del_id, "title": "step1" })),
+            json_map(json!({ "id": p_del_id, "title": "step2" })),
+        ],
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(field_str(direct_updated[0].as_ref(), "title"), "step2");
+    assert_eq!(field_str(direct_updated[1].as_ref(), "title"), "step2");
+
+    // 5. `create_many` reflects updates made by a later item in the same batch
+    let batch_created = ResolveNested::create_many(
+        &models,
+        user_model,
+        &[
+            json_map(json!({
+                "id": 901,
+                "name": "Initial Name",
+                "email": "u901@example.com"
+            })),
+            json_map(json!({
+                "id": 902,
+                "name": "Updater",
+                "email": "u902@example.com",
+                "posts": {
+                    "create": [{
+                        "title": "Rewriter",
+                        "author": {
+                            "update": { "id": 901, "name": "Final Name" }
+                        }
+                    }]
+                }
+            })),
+        ],
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch_created.len(), 2);
+    assert_eq!(field_str(batch_created[0].as_ref(), "name"), "Final Name");
+}
