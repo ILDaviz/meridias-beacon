@@ -1041,7 +1041,7 @@ directive @override(
 directive @tag(
     "Tag identifier."
     name: String!
-) repeatable on FIELD_DEFINITION | INTERFACE | OBJECT | UNION | ARGUMENT_DEFINITION | SCALAR | ENUM | ENUM_VALUE | INPUT_OBJECT | INPUT_FIELD_DEFINITION
+) repeatable on FIELD_DEFINITION | INTERFACE | OBJECT | UNION | ARGUMENT_DEFINITION | SCALAR | ENUM | ENUM_VALUE | INPUT_OBJECT | INPUT_FIELD_DEFINITION | SCHEMA
 
 "Link an external Apollo Federation v2 specification into this subgraph schema."
 directive @link(
@@ -1063,6 +1063,66 @@ directive @composeDirective(
 
 "Represent an entity interface defined in another subgraph as an object type in this subgraph (Federation v2.3+)."
 directive @interfaceObject on OBJECT
+
+"A JWT scope required by `@requiresScopes`."
+scalar federation__Scope
+
+"An authorization policy value required by `@policy`."
+scalar federation__Policy
+
+"A context field selection consumed by `@fromContext`."
+scalar federation__ContextFieldValue
+
+"Indicates to composition that the target element is accessible only to authenticated users (Federation v2.5+). Meridias Beacon does not enforce this, the Apollo Router does. Use `@guard` or `@can` to enforce it in the subgraph."
+directive @authenticated on FIELD_DEFINITION | OBJECT | INTERFACE | SCALAR | ENUM
+
+"Indicates to composition that the target element is accessible only to authenticated users with the appropriate JWT scopes (Federation v2.5+). Meridias Beacon does not enforce this, the Apollo Router does. Use `@guard` or `@can` to enforce it in the subgraph."
+directive @requiresScopes(
+    "Nested list of JWT scopes (outer list is AND, inner lists are OR)."
+    scopes: [[federation__Scope!]!]!
+) on FIELD_DEFINITION | OBJECT | INTERFACE | SCALAR | ENUM
+
+"Indicates to composition that the target element is restricted based on authorization policies (Federation v2.6+). Meridias Beacon does not enforce this, the Apollo Router does. Use `@guard` or `@can` to enforce it in the subgraph."
+directive @policy(
+    "Nested list of authorization policies (outer list is AND, inner lists are OR)."
+    policies: [[federation__Policy!]!]!
+) on FIELD_DEFINITION | OBJECT | INTERFACE | SCALAR | ENUM
+
+"Names a context whose fields the router can pass to descendant field arguments (Federation v2.8+)."
+directive @context(
+    "Name of the context declared on this type."
+    name: String!
+) repeatable on OBJECT | INTERFACE | UNION
+
+"Selects a value from a named context for the router to pass as this argument (Federation v2.8+)."
+directive @fromContext(
+    "Context field selection string (e.g. `\"$userContext { prop }\"`)."
+    field: federation__ContextFieldValue
+) on ARGUMENT_DEFINITION
+
+"Assigns a weight used by the router when calculating operation cost (Federation v2.9+)."
+directive @cost(
+    "Static cost weight for demand control."
+    weight: Int!
+) on ARGUMENT_DEFINITION | ENUM | FIELD_DEFINITION | INPUT_FIELD_DEFINITION | OBJECT | SCALAR
+
+"Describes list cardinality for operation cost calculations in the router (Federation v2.9+)."
+directive @listSize(
+    "Assumed size of the returned list when no slicing argument is provided."
+    assumedSize: Int
+    "Arguments that bound the size of the returned list."
+    slicingArguments: [String!]
+    "Child fields whose list size is bounded by the slicing arguments."
+    sizedFields: [String!]
+    "Whether exactly one slicing argument is required."
+    requireOneSlicingArgument: Boolean = true
+) on FIELD_DEFINITION
+
+"Defines a cache tag template for active cache invalidation in the router (Federation v2.12+)."
+directive @cacheTag(
+    "Cache tag template string (e.g. `\"product-{$key.id}\"`)."
+    format: String!
+) repeatable on FIELD_DEFINITION | OBJECT
 
 "Perform a full-text search via `laravel::search` using the annotated query argument."
 directive @search(

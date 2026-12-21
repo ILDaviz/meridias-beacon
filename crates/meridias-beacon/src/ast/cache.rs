@@ -42,6 +42,10 @@ impl CachedAST {
     pub fn into_document(&self) -> Result<DocumentAST> {
         let mut document = DocumentAST::from_raw_sdl(&self.sdl)?;
         document.metadata = self.metadata.clone();
+        document
+            .metadata
+            .entry(crate::ast::document::USER_DIRECTIVES_METADATA_KEY.to_owned())
+            .or_insert_with(|| JsonValue::Array(Vec::new()));
         Ok(document)
     }
 }

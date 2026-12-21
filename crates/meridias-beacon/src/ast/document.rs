@@ -11,6 +11,11 @@ use serde_json::Value as JsonValue;
 use crate::ast::helper::ASTHelper;
 use crate::error::{MeridiasBeaconError, Result};
 
+/// Metadata key recording directive names explicitly defined in user SDL
+/// (so cache round-trips and Federation printers preserve app-defined directives
+/// that share a name with built-in Federation v2 directives).
+pub(crate) const USER_DIRECTIVES_METADATA_KEY: &str = "federation.user_directives";
+
 /// Mutable Copy-on-Write representation of a GraphQL schema AST.
 ///
 /// Wraps `apollo_compiler::Schema`, leveraging `Node<T>::make_mut()` so
@@ -81,7 +86,16 @@ impl DocumentAST {
             .build()
             .map_err(|with_errs| diagnostics_to_error(&with_errs.errors))?;
 
-        Ok(Self::from_schema(schema))
+        let mut doc = Self::from_schema(schema);
+        if !user_directives.is_empty() {
+            let mut names: Vec<String> = user_directives.into_iter().map(str::to_owned).collect();
+            names.sort_unstable();
+            doc.metadata.insert(
+                USER_DIRECTIVES_METADATA_KEY.to_owned(),
+                JsonValue::Array(names.into_iter().map(JsonValue::String).collect()),
+            );
+        }
+        Ok(doc)
     }
 
     /// Parses a standalone SDL string without prepending [`crate::DEFAULT_SCHEMA`].

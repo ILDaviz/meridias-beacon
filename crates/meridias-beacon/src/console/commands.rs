@@ -167,7 +167,11 @@ impl PrintSchemaCommand {
         let sdl = if self.federation {
             #[cfg(feature = "federation")]
             {
-                crate::federation::FederationPrinter::print(&built.valid_schema)
+                crate::federation::FederationPrinter::print_with_metadata(
+                    &built.valid_schema,
+                    crate::federation::FederationPrintOptions::default(),
+                    Some(&built.document.metadata),
+                )
             }
             #[cfg(not(feature = "federation"))]
             {

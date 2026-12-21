@@ -435,6 +435,144 @@ mod end_to_end_federation {
         assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
     }
 
+    #[tokio::test]
+    async fn http_federation_v2_12_service_sdl_and_import_enforcement() {
+        use meridias_beacon::schema::{InMemorySchemaSourceProvider, SchemaBuilder};
+
+        // 1. Building a schema with an unimported Federation v2 directive fails clearly.
+        let unimported_sdl = r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type User @key(fields: "id") {
+                id: ID!
+                secret: String! @authenticated
+            }
+            type Query {
+                user: User
+            }
+        "#;
+        let err = SchemaBuilder::new(Arc::new(InMemorySchemaSourceProvider::new(
+            "schema.graphql",
+            unimported_sdl,
+        )))
+        .build_sync()
+        .expect_err("unimported @authenticated must fail schema build");
+        assert!(
+            err.to_string().contains("@authenticated") && err.to_string().contains("@link"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Full Federation v2.12 subgraph prints all router directives across SDL locations
+        //    and strips subgraph-only @guard (defense in depth).
+        let sdl = r#"
+            extend schema
+                @link(
+                    url: "https://specs.apollo.dev/federation/v2.12",
+                    import: [
+                        "@key",
+                        "@tag",
+                        "@authenticated",
+                        "@requiresScopes",
+                        "@policy",
+                        "@context",
+                        "@fromContext",
+                        "@cost",
+                        "@listSize",
+                        "@cacheTag"
+                    ]
+                )
+                @tag(name: "billing")
+
+            scalar Money @authenticated @cost(weight: 1)
+
+            enum Currency @cost(weight: 1) {
+                EUR @tag(name: "default")
+                USD
+            }
+
+            type Invoice
+                @key(fields: "id")
+                @authenticated
+                @context(name: "invoiceCtx")
+                @cacheTag(format: "invoice-{$key.id}") {
+                id: ID!
+                amount: Money! @policy(policies: [["billing:read"]]) @guard(with: ["web"])
+                notes(ref: String @fromContext(field: "$invoiceCtx { id }")): [String!]!
+                    @requiresScopes(scopes: [["read:invoices"], ["admin"]])
+                    @listSize(assumedSize: 10)
+            }
+
+            type Query {
+                invoice: Invoice
+            }
+        "#;
+
+        let app = Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_providers(move |providers| {
+                providers.add(MeridiasBeaconServiceProvider::new().schema_sdl(sdl));
+            })
+            .create();
+
+        let resp = app.graphql("query { _service { sdl } }").await;
+        resp.assert_graphql_ok();
+        let printed = resp.graphql_data()["_service"]["sdl"]
+            .as_str()
+            .expect("_service.sdl string")
+            .to_owned();
+
+        for expected in [
+            "@tag(name: \"billing\")",
+            "scalar Money @authenticated @cost(weight: 1)",
+            "enum Currency @cost(weight: 1)",
+            "EUR @tag(name: \"default\")",
+            "@cacheTag(format: \"invoice-{$key.id}\")",
+            "@context(name: \"invoiceCtx\")",
+            "@policy(policies: [[\"billing:read\"]])",
+            "@fromContext(field: \"$invoiceCtx { id }\")",
+            "@requiresScopes(scopes: [[\"read:invoices\"], [\"admin\"]])",
+            "@listSize(assumedSize: 10)",
+        ] {
+            assert!(
+                printed.contains(expected),
+                "expected `{expected}` in _service.sdl:\n{printed}"
+            );
+        }
+        assert!(!printed.contains("@guard"), "@guard leaked in _service.sdl:\n{printed}");
+        assert!(
+            !printed.contains("federation__"),
+            "federation__* helper scalar leaked in _service.sdl:\n{printed}"
+        );
+
+        // 3. App-defined directive sharing a name with a Federation v2 directive works end-to-end.
+        let app_defined_sdl = r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            directive @policy(role: String!) on FIELD_DEFINITION
+
+            type Account @key(fields: "id") {
+                id: ID!
+                balance: Int! @policy(role: "finance")
+            }
+
+            type Query {
+                account: Account
+            }
+        "#;
+        let app2 = Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_providers(move |providers| {
+                providers.add(MeridiasBeaconServiceProvider::new().schema_sdl(app_defined_sdl));
+            })
+            .create();
+        let resp2 = app2.graphql("query { _service { sdl } }").await;
+        resp2.assert_graphql_ok();
+        let printed2 = resp2.graphql_data()["_service"]["sdl"]
+            .as_str()
+            .expect("_service.sdl string")
+            .to_owned();
+        assert!(printed2.contains("directive @policy(role: String!) on FIELD_DEFINITION"));
+        assert!(printed2.contains("@policy(role: \"finance\")"));
+    }
+
     #[cfg(feature = "database")]
     mod orm_entities {
         use laravel::Application;

@@ -1,6 +1,7 @@
 //! Apollo Federation v1 & v2 directive descriptors (`@key`, `@external`, `@requires`,
 //! `@provides`, `@extends`, `@shareable`, `@inaccessible`, `@override`, `@tag`, `@link`,
-//! `@composeDirective`, `@interfaceObject`).
+//! `@composeDirective`, `@interfaceObject`, `@authenticated`, `@requiresScopes`, `@policy`,
+//! `@context`, `@fromContext`, `@cost`, `@listSize`, `@cacheTag`).
 
 use std::sync::Arc;
 
@@ -37,7 +38,7 @@ pub const OVERRIDE_DIRECTIVE_SDL: &str =
     "directive @override(from: String!, label: String) on FIELD_DEFINITION";
 
 /// SDL definition of `@tag`.
-pub const TAG_DIRECTIVE_SDL: &str = "directive @tag(name: String!) repeatable on FIELD_DEFINITION | OBJECT | INTERFACE | UNION | ARGUMENT_DEFINITION | SCALAR | ENUM | ENUM_VALUE | INPUT_OBJECT | INPUT_FIELD_DEFINITION";
+pub const TAG_DIRECTIVE_SDL: &str = "directive @tag(name: String!) repeatable on FIELD_DEFINITION | OBJECT | INTERFACE | UNION | ARGUMENT_DEFINITION | SCALAR | ENUM | ENUM_VALUE | INPUT_OBJECT | INPUT_FIELD_DEFINITION | SCHEMA";
 
 /// SDL definition of `@link`.
 pub const LINK_DIRECTIVE_SDL: &str = "directive @link(url: String!, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA";
@@ -48,6 +49,34 @@ pub const COMPOSE_DIRECTIVE_SDL: &str =
 
 /// SDL definition of `@interfaceObject`.
 pub const INTERFACE_OBJECT_DIRECTIVE_SDL: &str = "directive @interfaceObject on OBJECT";
+
+/// SDL definition of `@authenticated` (Federation v2.5+).
+pub const AUTHENTICATED_DIRECTIVE_SDL: &str =
+    "directive @authenticated on FIELD_DEFINITION | OBJECT | INTERFACE | SCALAR | ENUM";
+
+/// SDL definition of `@requiresScopes` (Federation v2.5+).
+pub const REQUIRES_SCOPES_DIRECTIVE_SDL: &str = "directive @requiresScopes(scopes: [[federation__Scope!]!]!) on FIELD_DEFINITION | OBJECT | INTERFACE | SCALAR | ENUM";
+
+/// SDL definition of `@policy` (Federation v2.6+).
+pub const POLICY_DIRECTIVE_SDL: &str = "directive @policy(policies: [[federation__Policy!]!]!) on FIELD_DEFINITION | OBJECT | INTERFACE | SCALAR | ENUM";
+
+/// SDL definition of `@context` (Federation v2.8+).
+pub const CONTEXT_DIRECTIVE_SDL: &str =
+    "directive @context(name: String!) repeatable on OBJECT | INTERFACE | UNION";
+
+/// SDL definition of `@fromContext` (Federation v2.8+).
+pub const FROM_CONTEXT_DIRECTIVE_SDL: &str =
+    "directive @fromContext(field: federation__ContextFieldValue) on ARGUMENT_DEFINITION";
+
+/// SDL definition of `@cost` (Federation v2.9+).
+pub const COST_DIRECTIVE_SDL: &str = "directive @cost(weight: Int!) on ARGUMENT_DEFINITION | ENUM | FIELD_DEFINITION | INPUT_FIELD_DEFINITION | OBJECT | SCALAR";
+
+/// SDL definition of `@listSize` (Federation v2.9+).
+pub const LIST_SIZE_DIRECTIVE_SDL: &str = "directive @listSize(assumedSize: Int, slicingArguments: [String!], sizedFields: [String!], requireOneSlicingArgument: Boolean = true) on FIELD_DEFINITION";
+
+/// SDL definition of `@cacheTag` (Federation v2.12+).
+pub const CACHE_TAG_DIRECTIVE_SDL: &str =
+    "directive @cacheTag(format: String!) repeatable on FIELD_DEFINITION | OBJECT";
 
 /// All 12 Apollo Federation v1 & v2 directive names (without leading `@`).
 pub const FEDERATION_DIRECTIVE_NAMES: &[&str] = &[
@@ -79,13 +108,32 @@ pub const FEDERATION_V2_ONLY_DIRECTIVE_NAMES: &[&str] = &[
     "interfaceObject",
 ];
 
-/// Returns `true` if `name` (without `@`) is one of the 12 Apollo Federation directives.
+/// Apollo Federation v2 router directives that must be explicitly imported via `@link`
+/// (unless defined by the application itself).
+pub const FEDERATION_V2_DIRECTIVE_NAMES: &[&str] = &[
+    "authenticated",
+    "requiresScopes",
+    "policy",
+    "context",
+    "fromContext",
+    "cost",
+    "listSize",
+    "cacheTag",
+];
+
+/// Returns `true` if `name` (without `@`) is one of the 12 core Apollo Federation directives.
 #[must_use]
 pub fn is_federation_directive(name: &str) -> bool {
     FEDERATION_DIRECTIVE_NAMES.contains(&name)
 }
 
-/// Returns descriptors for all 12 Apollo Federation v1 & v2 directives.
+/// Returns `true` if `name` (without `@`) is one of the 8 import-gated Apollo Federation v2 directives.
+#[must_use]
+pub fn is_federation_v2_directive(name: &str) -> bool {
+    FEDERATION_V2_DIRECTIVE_NAMES.contains(&name)
+}
+
+/// Returns descriptors for all 12 core Apollo Federation v1 & v2 directives.
 #[must_use]
 pub fn all_federation_directives() -> Vec<Arc<dyn Directive>> {
     vec![
@@ -101,6 +149,21 @@ pub fn all_federation_directives() -> Vec<Arc<dyn Directive>> {
         Arc::new(LinkDirective::default()),
         Arc::new(ComposeDirective::default()),
         Arc::new(InterfaceObjectDirective),
+    ]
+}
+
+/// Returns descriptors for all 8 import-gated Apollo Federation v2 router directives.
+#[must_use]
+pub fn all_federation_v2_directives() -> Vec<Arc<dyn Directive>> {
+    vec![
+        Arc::new(AuthenticatedDirective),
+        Arc::new(RequiresScopesDirective::default()),
+        Arc::new(PolicyDirective::default()),
+        Arc::new(ContextDirective::default()),
+        Arc::new(FromContextDirective::default()),
+        Arc::new(CostDirective::default()),
+        Arc::new(ListSizeDirective::default()),
+        Arc::new(CacheTagDirective::default()),
     ]
 }
 
@@ -572,6 +635,13 @@ impl LinkDirective {
     pub fn is_federation_spec(&self) -> bool {
         self.url.contains("specs.apollo.dev/federation/")
     }
+
+    /// Returns `true` if this `@link` targets an Apollo Federation v2 specification URL.
+    #[must_use]
+    pub fn is_federation_v2_spec(&self) -> bool {
+        self.url
+            .starts_with("https://specs.apollo.dev/federation/v2")
+    }
 }
 
 impl Directive for LinkDirective {
@@ -633,6 +703,396 @@ impl Directive for InterfaceObjectDirective {
     fn definition(&self) -> &str {
         INTERFACE_OBJECT_DIRECTIVE_SDL
     }
+}
+
+/// Apollo Federation v2 `@authenticated` directive (enforced by Apollo Router, not Meridias Beacon).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AuthenticatedDirective;
+
+impl Directive for AuthenticatedDirective {
+    fn name(&self) -> &str {
+        "authenticated"
+    }
+
+    fn definition(&self) -> &str {
+        AUTHENTICATED_DIRECTIVE_SDL
+    }
+}
+
+/// Apollo Federation v2 `@requiresScopes(scopes: [[federation__Scope!]!]!)` directive
+/// (enforced by Apollo Router, not Meridias Beacon).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequiresScopesDirective {
+    /// Conjunctive list of disjunctive scope sets.
+    pub scopes: Vec<Vec<String>>,
+}
+
+impl RequiresScopesDirective {
+    /// Parses a [`RequiresScopesDirective`] from an AST directive application.
+    pub fn from_ast(dir: &ast::Directive) -> Result<Self> {
+        let scopes = required_nested_string_list_arg(dir, "scopes", "@requiresScopes")?;
+        Ok(Self { scopes })
+    }
+
+    /// Parses a [`RequiresScopesDirective`] if valid, returning `None` otherwise.
+    #[must_use]
+    pub fn from_directive(dir: &ast::Directive) -> Option<Self> {
+        Self::from_ast(dir).ok()
+    }
+}
+
+impl Directive for RequiresScopesDirective {
+    fn name(&self) -> &str {
+        "requiresScopes"
+    }
+
+    fn definition(&self) -> &str {
+        REQUIRES_SCOPES_DIRECTIVE_SDL
+    }
+}
+
+/// Apollo Federation v2 `@policy(policies: [[federation__Policy!]!]!)` directive
+/// (enforced by Apollo Router, not Meridias Beacon).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PolicyDirective {
+    /// Conjunctive list of disjunctive policy sets.
+    pub policies: Vec<Vec<String>>,
+}
+
+impl PolicyDirective {
+    /// Parses a [`PolicyDirective`] from an AST directive application.
+    pub fn from_ast(dir: &ast::Directive) -> Result<Self> {
+        let policies = required_nested_string_list_arg(dir, "policies", "@policy")?;
+        Ok(Self { policies })
+    }
+
+    /// Parses a [`PolicyDirective`] if valid, returning `None` otherwise.
+    #[must_use]
+    pub fn from_directive(dir: &ast::Directive) -> Option<Self> {
+        Self::from_ast(dir).ok()
+    }
+}
+
+impl Directive for PolicyDirective {
+    fn name(&self) -> &str {
+        "policy"
+    }
+
+    fn definition(&self) -> &str {
+        POLICY_DIRECTIVE_SDL
+    }
+}
+
+/// Apollo Federation v2 `@context(name: String!)` directive.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContextDirective {
+    /// Context name declared on the type.
+    pub name: String,
+}
+
+impl ContextDirective {
+    /// Creates a [`ContextDirective`] with `name`.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self { name: name.into() }
+    }
+
+    /// Parses a [`ContextDirective`] from an AST directive application.
+    pub fn from_ast(dir: &ast::Directive) -> Result<Self> {
+        let name = required_non_empty_string_arg(dir, "name", "@context")?;
+        Ok(Self { name })
+    }
+
+    /// Parses a [`ContextDirective`] if valid, returning `None` otherwise.
+    #[must_use]
+    pub fn from_directive(dir: &ast::Directive) -> Option<Self> {
+        Self::from_ast(dir).ok()
+    }
+}
+
+impl Directive for ContextDirective {
+    fn name(&self) -> &str {
+        "context"
+    }
+
+    fn definition(&self) -> &str {
+        CONTEXT_DIRECTIVE_SDL
+    }
+}
+
+/// Apollo Federation v2 `@fromContext(field: federation__ContextFieldValue)` directive.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FromContextDirective {
+    /// Optional context field selection string (e.g. `"$userContext { prop }"`).
+    pub field: Option<String>,
+}
+
+impl FromContextDirective {
+    /// Parses a [`FromContextDirective`] from an AST directive application.
+    pub fn from_ast(dir: &ast::Directive) -> Result<Self> {
+        let field = match dir.specified_argument_by_name("field") {
+            None => None,
+            Some(val) if val.is_null() => None,
+            Some(val) => {
+                let s = val.as_str().map(str::trim).ok_or_else(|| {
+                    MeridiasBeaconError::directive(
+                        "@fromContext `field` argument must be a string",
+                    )
+                })?;
+                if s.is_empty() {
+                    return Err(MeridiasBeaconError::directive(
+                        "@fromContext `field` argument must not be empty",
+                    ));
+                }
+                Some(s.to_owned())
+            }
+        };
+        Ok(Self { field })
+    }
+
+    /// Parses a [`FromContextDirective`] if valid, returning `None` otherwise.
+    #[must_use]
+    pub fn from_directive(dir: &ast::Directive) -> Option<Self> {
+        Self::from_ast(dir).ok()
+    }
+}
+
+impl Directive for FromContextDirective {
+    fn name(&self) -> &str {
+        "fromContext"
+    }
+
+    fn definition(&self) -> &str {
+        FROM_CONTEXT_DIRECTIVE_SDL
+    }
+}
+
+/// Apollo Federation v2 `@cost(weight: Int!)` directive.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CostDirective {
+    /// Static cost weight assigned to the annotated schema element.
+    pub weight: i64,
+}
+
+impl CostDirective {
+    /// Parses a [`CostDirective`] from an AST directive application.
+    pub fn from_ast(dir: &ast::Directive) -> Result<Self> {
+        let val = dir.specified_argument_by_name("weight").ok_or_else(|| {
+            MeridiasBeaconError::directive("@cost requires an integer `weight` argument")
+        })?;
+        let weight = match &**val {
+            ast::Value::Int(i) => i.as_str().parse::<i64>().map_err(|err| {
+                MeridiasBeaconError::directive(format!("Invalid @cost `weight` integer: {err}"))
+            })?,
+            _ => {
+                return Err(MeridiasBeaconError::directive(
+                    "@cost `weight` argument must be an Int",
+                ));
+            }
+        };
+        Ok(Self { weight })
+    }
+
+    /// Parses a [`CostDirective`] if valid, returning `None` otherwise.
+    #[must_use]
+    pub fn from_directive(dir: &ast::Directive) -> Option<Self> {
+        Self::from_ast(dir).ok()
+    }
+}
+
+impl Directive for CostDirective {
+    fn name(&self) -> &str {
+        "cost"
+    }
+
+    fn definition(&self) -> &str {
+        COST_DIRECTIVE_SDL
+    }
+}
+
+/// Apollo Federation v2 `@listSize` directive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListSizeDirective {
+    /// Assumed list size when no slicing argument is supplied.
+    pub assumed_size: Option<i64>,
+    /// Argument names that bound the returned list size.
+    pub slicing_arguments: Vec<String>,
+    /// Child field names whose size is bounded by the slicing arguments.
+    pub sized_fields: Vec<String>,
+    /// Whether at least one slicing argument is required (`true` by default).
+    pub require_one_slicing_argument: bool,
+}
+
+impl Default for ListSizeDirective {
+    fn default() -> Self {
+        Self {
+            assumed_size: None,
+            slicing_arguments: Vec::new(),
+            sized_fields: Vec::new(),
+            require_one_slicing_argument: true,
+        }
+    }
+}
+
+impl ListSizeDirective {
+    /// Parses a [`ListSizeDirective`] from an AST directive application.
+    pub fn from_ast(dir: &ast::Directive) -> Result<Self> {
+        let assumed_size = match dir.specified_argument_by_name("assumedSize") {
+            None => None,
+            Some(val) if val.is_null() => None,
+            Some(val) => match &**val {
+                ast::Value::Int(i) => Some(i.as_str().parse::<i64>().map_err(|err| {
+                    MeridiasBeaconError::directive(format!(
+                        "Invalid @listSize `assumedSize` integer: {err}"
+                    ))
+                })?),
+                _ => {
+                    return Err(MeridiasBeaconError::directive(
+                        "@listSize `assumedSize` argument must be an Int",
+                    ));
+                }
+            },
+        };
+        let slicing_arguments = optional_non_empty_string_list_arg(dir, "slicingArguments", "@listSize")?;
+        let sized_fields = optional_non_empty_string_list_arg(dir, "sizedFields", "@listSize")?;
+        let require_one_slicing_argument = dir
+            .specified_argument_by_name("requireOneSlicingArgument")
+            .and_then(|v| v.to_bool())
+            .unwrap_or(true);
+        Ok(Self {
+            assumed_size,
+            slicing_arguments,
+            sized_fields,
+            require_one_slicing_argument,
+        })
+    }
+
+    /// Parses a [`ListSizeDirective`] if valid, returning `None` otherwise.
+    #[must_use]
+    pub fn from_directive(dir: &ast::Directive) -> Option<Self> {
+        Self::from_ast(dir).ok()
+    }
+}
+
+impl Directive for ListSizeDirective {
+    fn name(&self) -> &str {
+        "listSize"
+    }
+
+    fn definition(&self) -> &str {
+        LIST_SIZE_DIRECTIVE_SDL
+    }
+}
+
+/// Apollo Federation v2 `@cacheTag(format: String!)` directive.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CacheTagDirective {
+    /// Cache tag format template string (e.g. `"product-{$key.id}"`).
+    pub format: String,
+}
+
+impl CacheTagDirective {
+    /// Creates a [`CacheTagDirective`] with `format`.
+    #[must_use]
+    pub fn new(format: impl Into<String>) -> Self {
+        Self {
+            format: format.into(),
+        }
+    }
+
+    /// Parses a [`CacheTagDirective`] from an AST directive application.
+    pub fn from_ast(dir: &ast::Directive) -> Result<Self> {
+        let format = required_non_empty_string_arg(dir, "format", "@cacheTag")?;
+        Ok(Self { format })
+    }
+
+    /// Parses a [`CacheTagDirective`] if valid, returning `None` otherwise.
+    #[must_use]
+    pub fn from_directive(dir: &ast::Directive) -> Option<Self> {
+        Self::from_ast(dir).ok()
+    }
+}
+
+impl Directive for CacheTagDirective {
+    fn name(&self) -> &str {
+        "cacheTag"
+    }
+
+    fn definition(&self) -> &str {
+        CACHE_TAG_DIRECTIVE_SDL
+    }
+}
+
+fn required_nested_string_list_arg(
+    dir: &ast::Directive,
+    arg_name: &str,
+    directive_label: &str,
+) -> Result<Vec<Vec<String>>> {
+    let val = dir.specified_argument_by_name(arg_name).ok_or_else(|| {
+        MeridiasBeaconError::directive(format!(
+            "{directive_label} requires a `{arg_name}` nested list argument"
+        ))
+    })?;
+    let outer = val.as_list().ok_or_else(|| {
+        MeridiasBeaconError::directive(format!(
+            "{directive_label} `{arg_name}` must be a list of string lists"
+        ))
+    })?;
+    let mut groups = Vec::with_capacity(outer.len());
+    for group_val in outer {
+        let inner = group_val.as_list().ok_or_else(|| {
+            MeridiasBeaconError::directive(format!(
+                "{directive_label} `{arg_name}` entries must be lists of strings"
+            ))
+        })?;
+        let mut items = Vec::with_capacity(inner.len());
+        for item in inner {
+            let s = item
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    MeridiasBeaconError::directive(format!(
+                        "{directive_label} `{arg_name}` entries must be non-empty strings"
+                    ))
+                })?;
+            items.push(s.to_owned());
+        }
+        groups.push(items);
+    }
+    Ok(groups)
+}
+
+fn optional_non_empty_string_list_arg(
+    dir: &ast::Directive,
+    arg_name: &str,
+    directive_label: &str,
+) -> Result<Vec<String>> {
+    let Some(val) = dir.specified_argument_by_name(arg_name) else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let items = val.as_list().ok_or_else(|| {
+        MeridiasBeaconError::directive(format!(
+            "{directive_label} `{arg_name}` must be a list of strings"
+        ))
+    })?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let s = item
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                MeridiasBeaconError::directive(format!(
+                    "{directive_label} `{arg_name}` entries must be non-empty strings"
+                ))
+            })?;
+        out.push(s.to_owned());
+    }
+    Ok(out)
 }
 
 fn required_non_empty_string_arg(

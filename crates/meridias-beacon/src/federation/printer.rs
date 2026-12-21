@@ -1,13 +1,15 @@
 //! Apollo Federation subgraph SDL printer for `_service { sdl }`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 
 use apollo_compiler::Schema;
 use apollo_compiler::ast::OperationType;
 use apollo_compiler::schema::{Component, ExtendedType};
+use serde_json::Value as JsonValue;
 
 use super::directives::is_federation_directive;
+use super::helper::FederationHelper;
 
 /// Options controlling what [`FederationPrinter`] emits in the subgraph SDL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -22,10 +24,12 @@ pub struct FederationPrintOptions {
 /// Formats an `apollo_compiler::Schema` into clean Apollo Federation subgraph SDL
 /// for `_service { sdl }`.
 ///
-/// Preserves `@link` / `extend schema @link(...)`, `@composeDirective`, and all 12 Federation
-/// directive applications while stripping Lighthouse-internal directives (`@model`, `@hasMany`,
-/// `@all`, `@where`, `@guard`, `@paginate`, etc.) and `_Service`/`_Entity`/`_Any`/`_service`/`_entities`
-/// boilerplate.
+/// Preserves `@link` / `extend schema @link(...)`, `@composeDirective`, all 12 core Federation
+/// directives, any imported Federation v2 router directives (`@authenticated`, `@requiresScopes`,
+/// `@policy`, `@context`, `@fromContext`, `@cost`, `@listSize`, `@cacheTag`), and app-defined
+/// directives across all schema locations while stripping Lighthouse-internal directives
+/// (`@model`, `@hasMany`, `@all`, `@where`, `@guard`, `@paginate`, etc.) and
+/// `_Service`/`_Entity`/`_Any`/`_service`/`_entities` boilerplate.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FederationPrinter;
 
@@ -39,7 +43,23 @@ impl FederationPrinter {
     /// Prints subgraph SDL according to [`FederationPrintOptions`].
     #[must_use]
     pub fn print_with_options(schema: &Schema, options: FederationPrintOptions) -> String {
+        Self::print_with_metadata(schema, options, None)
+    }
+
+    /// Prints subgraph SDL using optional document `metadata` to identify app-defined
+    /// directives accurately even after `ASTCache` round-trips.
+    #[must_use]
+    pub fn print_with_metadata(
+        schema: &Schema,
+        options: FederationPrintOptions,
+        metadata: Option<&BTreeMap<String, JsonValue>>,
+    ) -> String {
         let mut cloned = schema.clone();
+
+        let imported_v2: HashSet<String> = FederationHelper::imported_v2_directives(&cloned)
+            .into_iter()
+            .collect();
+        let app_defined = FederationHelper::app_defined_directives(&cloned, metadata);
 
         if !options.include_builtins {
             cloned.types.retain(|name, _| {
@@ -70,30 +90,46 @@ impl FederationPrinter {
 
         // Strip Lighthouse's built-in directive definitions (and Federation directive definitions
         // declared in `default-schema.graphql`), preserving any custom user-defined directives
-        // (e.g. directives referenced by `@composeDirective`).
-        cloned
-            .directive_definitions
-            .retain(|name, _| !defaults.directives.contains(name.as_str()));
+        // (including app-defined directives sharing a name with a non-imported Federation v2 directive).
+        cloned.directive_definitions.retain(|name, _| {
+            let n = name.as_str();
+            !defaults.directives.contains(n) || (app_defined.contains(n) && !imported_v2.contains(n))
+        });
 
         // Strip Lighthouse-internal default types (e.g. `SQLOperator`, `SortOrder`, `link__Import`,
-        // `link__Purpose`) unless actually referenced by surviving user types/fields.
+        // `link__Purpose`, `federation__Scope`, `federation__Policy`, `federation__ContextFieldValue`)
+        // unless actually referenced by surviving user types/fields.
         let mut exclude_from_defaults = defaults.types.clone();
-        exclude_from_defaults.insert("link__Import".to_owned());
-        exclude_from_defaults.insert("link__Purpose".to_owned());
+        for helper_ty in FEDERATION_HELPER_TYPES {
+            exclude_from_defaults.insert((*helper_ty).to_owned());
+        }
         let referenced = collect_referenced_type_names(&cloned, &exclude_from_defaults);
         cloned.types.retain(|name, _| {
             let n = name.as_str();
-            if matches!(n, "link__Import" | "link__Purpose") {
+            if FEDERATION_HELPER_TYPES.contains(&n) {
                 return false;
             }
             !defaults.types.contains(n) || referenced.contains(n)
         });
 
-        strip_internal_directive_applications(&mut cloned, &defaults.internal_directives);
+        strip_internal_directive_applications(
+            &mut cloned,
+            &defaults.internal_directives,
+            &imported_v2,
+            &app_defined,
+        );
 
         cloned.serialize().to_string()
     }
 }
+
+const FEDERATION_HELPER_TYPES: &[&str] = &[
+    "link__Import",
+    "link__Purpose",
+    "federation__Scope",
+    "federation__Policy",
+    "federation__ContextFieldValue",
+];
 
 struct DefaultSymbols {
     directives: HashSet<String>,
@@ -261,8 +297,17 @@ fn is_spec_builtin_directive(name: &str) -> bool {
     )
 }
 
-fn should_keep_directive(name: &str, internal_directives: &HashSet<String>) -> bool {
-    if is_federation_directive(name) || is_spec_builtin_directive(name) {
+fn should_keep_directive(
+    name: &str,
+    internal_directives: &HashSet<String>,
+    imported_v2: &HashSet<String>,
+    app_defined: &HashSet<String>,
+) -> bool {
+    if is_federation_directive(name)
+        || is_spec_builtin_directive(name)
+        || imported_v2.contains(name)
+        || app_defined.contains(name)
+    {
         return true;
     }
     !internal_directives.contains(name)
@@ -271,74 +316,154 @@ fn should_keep_directive(name: &str, internal_directives: &HashSet<String>) -> b
 fn retain_directives(
     directives: &mut apollo_compiler::schema::DirectiveList,
     internal_directives: &HashSet<String>,
+    imported_v2: &HashSet<String>,
+    app_defined: &HashSet<String>,
 ) {
-    directives
-        .0
-        .retain(|d| should_keep_directive(d.name.as_str(), internal_directives));
+    directives.0.retain(|d| {
+        should_keep_directive(d.name.as_str(), internal_directives, imported_v2, app_defined)
+    });
 }
 
 fn retain_ast_directives(
     directives: &mut apollo_compiler::ast::DirectiveList,
     internal_directives: &HashSet<String>,
+    imported_v2: &HashSet<String>,
+    app_defined: &HashSet<String>,
 ) {
-    directives
-        .0
-        .retain(|d| should_keep_directive(d.name.as_str(), internal_directives));
+    directives.0.retain(|d| {
+        should_keep_directive(d.name.as_str(), internal_directives, imported_v2, app_defined)
+    });
 }
 
 fn strip_internal_directive_applications(
     schema: &mut Schema,
     internal_directives: &HashSet<String>,
+    imported_v2: &HashSet<String>,
+    app_defined: &HashSet<String>,
 ) {
     retain_directives(
         &mut schema.schema_definition.make_mut().directives,
         internal_directives,
+        imported_v2,
+        app_defined,
     );
 
     for ty in schema.types.values_mut() {
         match ty {
             ExtendedType::Scalar(node) => {
-                retain_directives(&mut node.make_mut().directives, internal_directives);
+                retain_directives(
+                    &mut node.make_mut().directives,
+                    internal_directives,
+                    imported_v2,
+                    app_defined,
+                );
             }
             ExtendedType::Object(node) => {
                 let obj = node.make_mut();
-                retain_directives(&mut obj.directives, internal_directives);
+                retain_directives(
+                    &mut obj.directives,
+                    internal_directives,
+                    imported_v2,
+                    app_defined,
+                );
                 for field in obj.fields.values_mut() {
                     let f = field.make_mut();
-                    retain_ast_directives(&mut f.directives, internal_directives);
+                    retain_ast_directives(
+                        &mut f.directives,
+                        internal_directives,
+                        imported_v2,
+                        app_defined,
+                    );
                     for arg in &mut f.arguments {
-                        retain_ast_directives(&mut arg.make_mut().directives, internal_directives);
+                        retain_ast_directives(
+                            &mut arg.make_mut().directives,
+                            internal_directives,
+                            imported_v2,
+                            app_defined,
+                        );
                     }
                 }
             }
             ExtendedType::Interface(node) => {
                 let iface = node.make_mut();
-                retain_directives(&mut iface.directives, internal_directives);
+                retain_directives(
+                    &mut iface.directives,
+                    internal_directives,
+                    imported_v2,
+                    app_defined,
+                );
                 for field in iface.fields.values_mut() {
                     let f = field.make_mut();
-                    retain_ast_directives(&mut f.directives, internal_directives);
+                    retain_ast_directives(
+                        &mut f.directives,
+                        internal_directives,
+                        imported_v2,
+                        app_defined,
+                    );
                     for arg in &mut f.arguments {
-                        retain_ast_directives(&mut arg.make_mut().directives, internal_directives);
+                        retain_ast_directives(
+                            &mut arg.make_mut().directives,
+                            internal_directives,
+                            imported_v2,
+                            app_defined,
+                        );
                     }
                 }
             }
             ExtendedType::Union(node) => {
-                retain_directives(&mut node.make_mut().directives, internal_directives);
+                retain_directives(
+                    &mut node.make_mut().directives,
+                    internal_directives,
+                    imported_v2,
+                    app_defined,
+                );
             }
             ExtendedType::Enum(node) => {
                 let enum_ty = node.make_mut();
-                retain_directives(&mut enum_ty.directives, internal_directives);
+                retain_directives(
+                    &mut enum_ty.directives,
+                    internal_directives,
+                    imported_v2,
+                    app_defined,
+                );
                 for val in enum_ty.values.values_mut() {
-                    retain_ast_directives(&mut val.make_mut().directives, internal_directives);
+                    retain_ast_directives(
+                        &mut val.make_mut().directives,
+                        internal_directives,
+                        imported_v2,
+                        app_defined,
+                    );
                 }
             }
             ExtendedType::InputObject(node) => {
                 let input = node.make_mut();
-                retain_directives(&mut input.directives, internal_directives);
+                retain_directives(
+                    &mut input.directives,
+                    internal_directives,
+                    imported_v2,
+                    app_defined,
+                );
                 for field in input.fields.values_mut() {
-                    retain_ast_directives(&mut field.make_mut().directives, internal_directives);
+                    retain_ast_directives(
+                        &mut field.make_mut().directives,
+                        internal_directives,
+                        imported_v2,
+                        app_defined,
+                    );
                 }
             }
+        }
+    }
+
+    for dir_def in schema.directive_definitions.values_mut() {
+        let def = dir_def.make_mut();
+        for arg in &mut def.arguments {
+            retain_ast_directives(
+                &mut arg.make_mut().directives,
+                internal_directives,
+                imported_v2,
+                app_defined,
+            );
         }
     }
 }

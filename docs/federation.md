@@ -2,6 +2,7 @@
 
 - [Apollo Federation v1 & v2 (`federation`)](#apollo-federation-v1--v2-federation)
   - [Federated SDL & directives](#federated-sdl--directives)
+  - [Router trust model](#router-trust-model)
   - [Entity resolvers & batching (`BatchedEntityResolver`)](#entity-resolvers--batching-batchedentityresolver)
   - [Subgraph SDL printing (`FederationPrinter`)](#subgraph-sdl-printing-federationprinter)
 - [Relay Global Object Identification (`global-id`)](#relay-global-object-identification-global-id)
@@ -23,25 +24,70 @@ meridias-beacon = { version = "0.1.2", default-features = false, features = ["fe
 <a name="federated-sdl--directives"></a>
 ### Federated SDL & directives
 
-`DEFAULT_SCHEMA` includes all 12 Apollo Federation v1 & v2 directives: `@key`, `@external`, `@requires`, `@provides`, `@extends`, `@shareable`, `@inaccessible`, `@override`, `@tag`, `@link`, `@composeDirective`, and `@interfaceObject`.
+`DEFAULT_SCHEMA` includes all 12 core Apollo Federation v1 & v2 directives (`@key`, `@external`, `@requires`, `@provides`, `@extends`, `@shareable`, `@inaccessible`, `@override`, `@tag`, `@link`, `@composeDirective`, and `@interfaceObject`) plus the 8 Apollo Federation v2 router directives (`@authenticated`, `@requiresScopes`, `@policy`, `@context`, `@fromContext`, `@cost`, `@listSize`, and `@cacheTag`). `@tag` is also supported on `SCHEMA`.
 
 ```graphql
 extend schema
     @link(
-        url: "https://specs.apollo.dev/federation/v2.3",
+        url: "https://specs.apollo.dev/federation/v2.12",
         for: EXECUTION,
-        import: ["@key", "@shareable", "@override", "@inaccessible", "@tag"]
+        import: [
+            "@authenticated",
+            "@cacheTag",
+            "@composeDirective",
+            "@context",
+            "@cost",
+            "@extends",
+            "@external",
+            "@fromContext",
+            "@inaccessible",
+            "@interfaceObject",
+            "@key",
+            "@listSize",
+            "@override",
+            "@policy",
+            "@provides",
+            "@requires",
+            "@requiresScopes",
+            "@shareable",
+            "@tag"
+        ]
     )
 
-type Product @key(fields: "id") @shareable @tag(name: "catalog") {
+type Product
+    @key(fields: "id")
+    @shareable
+    @authenticated
+    @cacheTag(format: "product-{$key.id}")
+    @tag(name: "catalog") {
     id: ID!
     sku: String!
-    price: Int! @override(from: "legacy-catalog", label: "percent(100)")
+    name: String! @requiresScopes(scopes: [["read:products"], ["admin"]])
+    price: Int! @override(from: "legacy-catalog", label: "percent(100)") @cost(weight: 2)
     secretMargin: Int @inaccessible
 }
 ```
 
-When federated types are present, `ASTManipulator` automatically injects `_Any`, `_Service`, `_Entity`, `Query._service: _Service!`, and `Query._entities(representations: [_Any!]!): [_Entity]!`. `FederationSchemaValidator` validates `@key`, `@requires`, `@provides`, `@override`, `@external`, `@extends`, `@inaccessible`, and `@interfaceObject`.
+Use Federation v2.5+ for `@authenticated` and `@requiresScopes`, v2.6+ for `@policy`, v2.7+ for `@override(label:)`, v2.8+ for `@context` and `@fromContext`, v2.9+ for `@cost` and `@listSize`, and v2.12+ for `@cacheTag`.
+
+Using any of the 8 import-gated Federation v2 directives without importing it through a Federation v2 `@link` returns a schema validation error during schema build/validation instead of silently dropping it from `_service.sdl` (which could leave a restricted field public). Application-defined directives sharing the same name remain allowed and are preserved as custom directives.
+
+When federated types are present, `ASTManipulator` automatically injects `_Any`, `_Service`, `_Entity`, `Query._service: _Service!`, and `Query._entities(representations: [_Any!]!): [_Entity]!`. `FederationSchemaValidator` validates `@key`, `@requires`, `@provides`, `@override`, `@external`, `@extends`, `@inaccessible`, `@interfaceObject`, `@link` imports, and the arguments of imported Federation v2 router directives.
+
+<a name="router-trust-model"></a>
+#### Router trust model
+
+`meridias-beacon` does **not** enforce `@authenticated`, `@requiresScopes`, or `@policy`—the Apollo Router does. The subgraph trusts that every incoming request has passed through the router. If clients can reach the subgraph directly without going through the router, none of these directives are enforced and the annotated fields are effectively public.
+
+Ensure the subgraph is only reachable by the router (for example, via network policies, mTLS, or a shared secret header), and combine Federation authorization directives with `meridias-beacon`'s own `@guard` and `@can` directives for defense in depth:
+
+```graphql
+type User @key(fields: "id") {
+    id: ID!
+    email: String! @authenticated @guard
+    salary: Int @policy(policies: [["payroll:read"]]) @can(ability: "viewSalary")
+}
+```
 
 <a name="entity-resolvers--batching-batchedentityresolver"></a>
 ### Entity resolvers & batching (`BatchedEntityResolver`)
