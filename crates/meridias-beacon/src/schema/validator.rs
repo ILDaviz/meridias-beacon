@@ -303,7 +303,7 @@ fn validate_field_directive(
             validate_non_empty_optional_string(dir, "model", coord)?;
             validate_object_return_type(schema, field_ty, &format!("@{}", dir.name), coord)
         }
-        "softDeletes" => Ok(()),
+        "softDeletes" | "void" => Ok(()),
         "guard" => validate_non_empty_present_string_list(dir, "with", coord),
         "auth" => validate_non_empty_optional_string(dir, "guard", coord),
         "whereAuth" => {

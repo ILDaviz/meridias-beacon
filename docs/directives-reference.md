@@ -1,6 +1,6 @@
 # Directives Quick Reference
 
-`meridias-beacon` ships with **118 built-in directives** in `DEFAULT_SCHEMA` (plus GraphQL's specification directives such as `@deprecated`, `@skip`, `@include`, `@specifiedBy`, and `@oneOf`). Run `cargo run -- meridias:ide-helper` to generate `schema-directives.graphql` with full SDL signatures and docstrings for IDE autocompletion.
+`meridias-beacon` ships with **119 built-in directives** in `DEFAULT_SCHEMA` (plus GraphQL's specification directives such as `@deprecated`, `@skip`, `@include`, `@specifiedBy`, and `@oneOf`). Run `cargo run -- meridias:ide-helper` to generate `schema-directives.graphql` with full SDL signatures and docstrings for IDE autocompletion.
 
 - [Schema, Resolvers & Visibility](#schema-resolvers--visibility)
 - [Argument Transforms & Context Injection](#argument-transforms--context-injection)
@@ -33,6 +33,7 @@ See [Schema & Directives](schema.md) for detailed examples.
 | `@hide` | Types, fields, args, input fields | `env!` | Hide schema element in listed environments (`repeatable`) |
 | `@show` | Types, fields, args, input fields | `env!` | Expose schema element only in listed environments (`repeatable`) |
 | `@mock` | `FIELD_DEFINITION` | `key` | Resolve field via `MockResolverService` in tests ([Testing](testing.md)) |
+| `@void` | `FIELD_DEFINITION` | — | Rewrite field return type to `Void!` and replace any successful resolver result with `"VOID"` |
 | `@deprecated` | Spec built-in | `reason` | Mark deprecated fields/args/enum values (tracked by `DetectDeprecatedUsage`) |
 
 <a name="argument-transforms--context-injection"></a>

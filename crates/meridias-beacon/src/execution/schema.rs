@@ -27,6 +27,7 @@ use crate::config::{
 use crate::directives::contracts::{ComplexityResolverDirective, FieldMiddleware, TypeResolver};
 use crate::directives::mock::MockResolverService;
 use crate::directives::soft_deletes::SoftDeletesManipulator;
+use crate::directives::void::VoidManipulator;
 use crate::directives::types::{ClientDirective, DetectDeprecatedUsage, ScalarDirective};
 use crate::error::{MeridiasBeaconError, Result};
 use crate::events::LifecycleEventBus;
@@ -1423,6 +1424,7 @@ fn parse_and_validate_document(
     let mut document = DocumentAST::from_sdl(user_sdl)?;
     let mut ast_builder = ASTBuilder::new();
     SoftDeletesManipulator::new().register_on_builder(&mut ast_builder);
+    VoidManipulator::new().register_on_builder(&mut ast_builder);
     PaginationManipulator::new().register_on_builder(&mut ast_builder);
     WhereConditionsManipulator::new().register_on_builder(&mut ast_builder);
     WhereHasConditionsManipulator::new().register_on_builder(&mut ast_builder);

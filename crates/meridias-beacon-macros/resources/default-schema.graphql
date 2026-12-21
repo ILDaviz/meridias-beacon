@@ -94,6 +94,16 @@ enum PaginationType {
     CONNECTION
 }
 
+"""
+Returned by fields that complete without a value.
+
+It is a [unit type](https://en.wikipedia.org/wiki/Unit_type), so it has only one value.
+"""
+enum Void {
+    "The field completed successfully."
+    VOID
+}
+
 "Map a GraphQL object type to a Rust model struct."
 directive @model(
     "The Rust model name (exact match) if different from the GraphQL type name."
@@ -1050,3 +1060,11 @@ directive @feature(
 
 "Enable performance tracing spans (`ApolloTracing` / `FederatedTracing` / OpenTelemetry) for this field or object."
 directive @tracing on FIELD_DEFINITION | OBJECT
+
+"""
+Mark a field that returns no value.
+
+The return type of the field will be changed to `Void!`, defined as `enum Void { VOID }`.
+Whatever result is returned from the resolver will be replaced with `VOID`.
+"""
+directive @void on FIELD_DEFINITION

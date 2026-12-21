@@ -163,6 +163,8 @@ pub use defer::{
 pub use directives::{
     Directive, FieldMiddleware, FieldResolver, FieldValue, MockDirective, MockResolverService,
     NextField, SoftDeletesDirective, SoftDeletesManipulator, TrashedDirective, TrashedMode,
+    VOID_DIRECTIVE_SDL, VOID_ENUM_NAME, VOID_ENUM_SDL, VOID_ENUM_VALUE, VoidDirective,
+    VoidManipulator,
 };
 pub use error::{ClientSafe, MeridiasBeaconError, Result};
 pub use events::{LifecycleEvent, LifecycleEventBus};

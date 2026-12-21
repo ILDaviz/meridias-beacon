@@ -173,6 +173,39 @@ impl DocumentAST {
         Ok(())
     }
 
+    /// Replaces the return type of a field on an object or interface type using `Node::make_mut()`.
+    pub fn set_field_return_type(
+        &mut self,
+        type_name: &str,
+        field_name: &str,
+        new_ty: ast::Type,
+    ) -> Result<()> {
+        let Some(ty) = self.schema.types.get_mut(type_name) else {
+            return Err(MeridiasBeaconError::definition(format!(
+                "Cannot change return type: type `{type_name}` does not exist"
+            )));
+        };
+
+        let fields = match ty {
+            ExtendedType::Object(obj_node) => &mut obj_node.make_mut().fields,
+            ExtendedType::Interface(iface_node) => &mut iface_node.make_mut().fields,
+            _ => {
+                return Err(MeridiasBeaconError::definition(format!(
+                    "Cannot change return type: type `{type_name}` has no fields"
+                )));
+            }
+        };
+
+        let Some(field_comp) = fields.get_mut(field_name) else {
+            return Err(MeridiasBeaconError::definition(format!(
+                "Cannot change return type: field `{type_name}.{field_name}` does not exist"
+            )));
+        };
+
+        field_comp.node.make_mut().ty = new_ty;
+        Ok(())
+    }
+
     /// Adds (or replaces) an argument on a field of an object or interface type using `Node::make_mut()`.
     pub fn add_argument_to_field(
         &mut self,

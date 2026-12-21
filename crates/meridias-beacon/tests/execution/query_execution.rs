@@ -648,3 +648,77 @@ async fn field_middleware_mocks_error_handlers_and_lifecycle_events_work_togethe
     ext.apply_to(&mut single);
     assert_eq!(single.extensions["traceId"], json!("abc-123"));
 }
+
+#[tokio::test]
+async fn execute_mutation_with_void_directive() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = Arc::clone(&calls);
+
+    let registry = MeridiasBeaconRegistry::default();
+    let mut schema = ExecutableSchema::from_sdl(
+        r#"
+        type Query {
+            _health: Boolean!
+        }
+        type Mutation {
+            ping(message: String!): _ @void
+        }
+        "#,
+        &registry,
+    )
+    .expect("schema with @void mutation should parse and validate");
+
+    schema.register_resolver("Mutation.ping", move |_parent, info| {
+        let calls = Arc::clone(&calls_clone);
+        async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ResolvedValue::from(format!(
+                "echo:{}",
+                info.args
+                    .get("message")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+            )))
+        }
+    });
+
+    let resp = execute_query(
+        &schema,
+        r#"mutation { ping(message: "hi") }"#,
+        None,
+        None,
+        false,
+    )
+    .await;
+    assert!(resp.errors.is_empty(), "unexpected errors: {:?}", resp.errors);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(resp.data, Some(json!({ "ping": "VOID" })));
+}
+
+#[cfg(feature = "async-mutations")]
+#[tokio::test]
+async fn execute_async_mutation_with_void_directive_returns_void() {
+    let queue = meridias_beacon::async_mutations::AsyncMutationQueue::new();
+    let registry = MeridiasBeaconRegistry::default();
+    let mut schema = ExecutableSchema::from_sdl(
+        r#"
+        type Query {
+            _health: Boolean!
+        }
+        type Mutation {
+            sendEmail: _ @async @void
+        }
+        "#,
+        &registry,
+    )
+    .expect("schema with @async @void should compile");
+    schema.set_async_mutation_queue(queue.clone());
+    schema.register_resolver("Mutation.sendEmail", |_parent, _info| async move {
+        Ok(ResolvedValue::from(true))
+    });
+
+    let resp = execute_query(&schema, "mutation { sendEmail }", None, None, false).await;
+    assert!(resp.errors.is_empty(), "unexpected errors: {:?}", resp.errors);
+    assert_eq!(resp.data, Some(json!({ "sendEmail": "VOID" })));
+    assert_eq!(queue.len(), 1);
+}

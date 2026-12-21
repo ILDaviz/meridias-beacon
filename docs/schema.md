@@ -19,7 +19,7 @@
 <a name="schema-loading"></a>
 ## Schema Loading
 
-`meridias-beacon` supports both runtime schema loading from disk (`MeridiasBeaconConfig::schema_path`) and compile-time embedding via `meridias_beacon::include_schema!`. In both modes, your user schema is automatically stitched with `meridias_beacon::DEFAULT_SCHEMA` (`crates/meridias-beacon/resources/default-schema.graphql`), which declares 118 built-in directives (plus GraphQL's built-in `@deprecated` = 119 directives total) alongside built-in scalars and enums.
+`meridias-beacon` supports both runtime schema loading from disk (`MeridiasBeaconConfig::schema_path`) and compile-time embedding via `meridias_beacon::include_schema!`. In both modes, your user schema is automatically stitched with `meridias_beacon::DEFAULT_SCHEMA` (`crates/meridias-beacon/resources/default-schema.graphql`), which declares 119 built-in directives (plus GraphQL's built-in `@deprecated` = 120 directives total) alongside built-in scalars and enums.
 
 <a name="multi-file-schemas-with-import"></a>
 ### Multi-file schemas with `#import`
@@ -153,6 +153,37 @@ enum PostSortColumn {
     VIEWS @enum(value: "views")
 }
 ```
+
+### Unit return type (`Void` & `@void`)
+
+`DEFAULT_SCHEMA` also includes the unit enum `Void` and the `@void` directive (following [`graphql/graphql-spec#906`](https://github.com/graphql/graphql-spec/issues/906) and `nuwave/lighthouse#1992`) to unify mutations and fields that complete without a meaningful return value:
+
+```graphql
+"""
+Returned by fields that complete without a value.
+
+It is a [unit type](https://en.wikipedia.org/wiki/Unit_type), so it has only one value.
+"""
+enum Void {
+    "The field completed successfully."
+    VOID
+}
+
+directive @void on FIELD_DEFINITION
+```
+
+Annotate a field with `@void` (you can use the `_` placeholder or any existing return type):
+
+```graphql
+type Mutation {
+    fireAndForget: _ @void
+}
+```
+
+`VoidManipulator` rewrites the field's return type to `Void!`. During execution, the underlying resolver and post-resolution hooks (`@canResolved`, `@event`, `@clearCache`, `@broadcast`) still run normally; any successful return value (including `null`) is replaced with `"VOID"`, while errors propagate as usual.
+
+> [!NOTE]
+> Existing schemas that explicitly declare their own `scalar Void`, `enum Void`, `type Void`, or `directive @void` continue to work unchanged: `DocumentAST::from_sdl` gives precedence to user-declared definitions over `DEFAULT_SCHEMA`.
 
 <a name="custom-resolvers--directives"></a>
 ## Custom Resolvers & Directives
